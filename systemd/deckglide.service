@@ -1,0 +1,14 @@
+[Unit]
+Description=DeckGlide lightweight Steam Deck Desktop Mode controller daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 0
+ExecStart=%h/.local/bin/deckglide
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

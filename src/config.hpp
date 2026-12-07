@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "keycodes.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+namespace deckglide {
+
+struct ButtonBindings {
+    ActionBinding a            = parse_action("KEY_ENTER");
+    ActionBinding b            = parse_action("KEY_ESC");
+    ActionBinding x            = parse_action("osk");
+    ActionBinding y            = parse_action("KEY_SPACE");
+    ActionBinding l1           = parse_action("KEY_LEFTCTRL");
+    ActionBinding r1           = parse_action("KEY_LEFTALT");
+    ActionBinding l2           = parse_action("BTN_RIGHT");
+    ActionBinding r2           = parse_action("BTN_LEFT");
+    ActionBinding l3           = parse_action("KEY_LEFTSHIFT");
+    ActionBinding r3           = parse_action("BTN_MIDDLE");
+    ActionBinding l4           = parse_action("none");       // Unbound by default (safe for dictation)
+    ActionBinding r4           = parse_action("BTN_EXTRA");
+    ActionBinding l5           = parse_action("KEY_PAGEUP");
+    ActionBinding r5           = parse_action("KEY_PAGEDOWN");
+    ActionBinding menu         = parse_action("KEY_ESC");
+    ActionBinding options      = parse_action("KEY_TAB");
+    ActionBinding quick_access = parse_action("BTN_RIGHT");
+    ActionBinding lpad_press   = parse_action("BTN_MIDDLE");
+    ActionBinding rpad_press   = parse_action("BTN_LEFT");
+};
+
+struct Config {
+    // Right trackpad pointer tuning
+    double rpad_sensitivity = 1.0;    // Base cursor speed
+    double rpad_accel       = 1.25;   // Acceleration exponent (1.0 = linear, >1.0 = accel)
+    double rpad_jitter      = 0.08;   // Micro-jitter deadband in scaled pad units
+    double rpad_decay       = 0.05;   // Trackball inertia decay per 250Hz frame (0..1; 1 = off)
+    double rpad_click_force = 0.14;   // Soft-press click threshold (0.05..0.8; 0 = firmware default)
+    double lpad_click_force = 0.18;   // Left pad soft-press click threshold
+
+    // Left trackpad scroll tuning
+    std::string lpad_scroll_mode = "circular"; // "circular" or "linear"
+    double lpad_scroll_sens      = 0.03;       // Linear scroll sensitivity
+    double lpad_circular_sens    = 1.4;        // Circular scroll sensitivity (detents per radian)
+    double lpad_decay            = 0.15;       // Inertial scroll decay
+    bool   natural_scroll        = false;      // false = wheel style, true = touchscreen style
+
+    // Right stick mouse & stick/trigger thresholds
+    double rstick_speed            = 6.0;    // Max pixels/frame at full deflection
+    double stick_deadzone          = 0.18;   // Analog stick deadzone (0..0.9)
+    double trigger_click_threshold = 0.25;   // Soft-pull L2/R2 threshold (0.05..0.9; 0 = digital full pull)
+
+    // Haptics
+    bool   haptics_enabled     = true;
+    int    haptics_click_us    = 650;
+    int    haptics_move_us     = 90;
+    int    haptics_scroll_us   = 140;
+    double haptics_move_step   = 36.0;
+    double haptics_scroll_step = 18.0;
+
+    // Steam auto-yield & shortcuts
+    bool   auto_pause_steam = true;
+    int    mode_hold_ms     = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
+    std::string osk_command =
+        "if [ \"$(qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.visible)\" = \"true\" ]; then "
+        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 0; "
+        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active false; else "
+        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 2; "
+        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active true; "
+        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.forceActivate; fi";
+
+    ButtonBindings bind;
+};
+
+inline std::filesystem::path default_config_path() {
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) {
+        return std::filesystem::path(xdg) / "deckglide" / "config.ini";
+    }
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        return std::filesystem::path(home) / ".config" / "deckglide" / "config.ini";
+    }
+    return {};
+}
+
+inline double parse_double(const std::string& val, double lo, double hi, double fallback) {
+    double v = std::stod(val);
+    if (!std::isfinite(v)) return fallback;
+    return std::clamp(v, lo, hi);
+}
+
+inline std::string trim(std::string s) {
+    auto not_space = [](unsigned char ch) { return !std::isspace(ch); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+inline bool parse_bool(const std::string& v, bool fallback) {
+    if (v == "true" || v == "1" || v == "yes" || v == "on") return true;
+    if (v == "false" || v == "0" || v == "no" || v == "off") return false;
+    return fallback;
+}
+
+inline void write_default_config(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path);
+    if (!out) return;
+    Config def;
+    out << "# DeckGlide Configuration (Apache-2.0 License)\n"
+        << "# Edits hot-reload automatically when saved!\n\n"
+        << "[Trackpads]\n"
+        << "rpad_sensitivity = " << def.rpad_sensitivity << "\n"
+        << "rpad_accel = " << def.rpad_accel << "\n"
+        << "rpad_jitter = " << def.rpad_jitter << "\n"
+        << "rpad_decay = " << def.rpad_decay << "\n"
+        << "rpad_click_force = " << def.rpad_click_force << "   # 0.05..0.8 (lower = lighter click, 0 = firmware default)\n"
+        << "lpad_click_force = " << def.lpad_click_force << "\n"
+        << "lpad_scroll_mode = " << def.lpad_scroll_mode << "   # circular or linear\n"
+        << "lpad_scroll_sens = " << def.lpad_scroll_sens << "\n"
+        << "lpad_circular_sens = " << def.lpad_circular_sens << "\n"
+        << "lpad_decay = " << def.lpad_decay << "\n"
+        << "natural_scroll = false\n\n"
+        << "[Sticks]\n"
+        << "rstick_speed = " << def.rstick_speed << "\n"
+        << "stick_deadzone = " << def.stick_deadzone << "\n"
+        << "trigger_click_threshold = " << def.trigger_click_threshold << "   # 0.05..0.9 (lower = lighter trigger pull)\n\n"
+        << "[Haptics]\n"
+        << "haptics_enabled = true\n"
+        << "haptics_click_us = " << def.haptics_click_us << "\n"
+        << "haptics_move_us = " << def.haptics_move_us << "\n"
+        << "haptics_scroll_us = " << def.haptics_scroll_us << "\n"
+        << "haptics_move_step = " << def.haptics_move_step << "\n"
+        << "haptics_scroll_step = " << def.haptics_scroll_step << "\n\n"
+        << "[General]\n"
+        << "auto_pause_steam = true\n"
+        << "mode_hold_ms = " << def.mode_hold_ms << "\n"
+        << "osk_command = " << def.osk_command << "\n\n"
+        << "[Bindings]\n"
+        << "# Values: KEY_*, BTN_*, osk, none, or cmd:<shell command>\n"
+        << "a = KEY_ENTER\n"
+        << "b = KEY_ESC\n"
+        << "x = osk\n"
+        << "y = KEY_SPACE\n"
+        << "l1 = KEY_LEFTCTRL\n"
+        << "r1 = KEY_LEFTALT\n"
+        << "l2 = BTN_RIGHT\n"
+        << "r2 = BTN_LEFT\n"
+        << "l3 = KEY_LEFTSHIFT\n"
+        << "r3 = BTN_MIDDLE\n"
+        << "l4 = none\n"
+        << "r4 = BTN_EXTRA\n"
+        << "l5 = KEY_PAGEUP\n"
+        << "r5 = KEY_PAGEDOWN\n"
+        << "menu = KEY_ESC\n"
+        << "options = KEY_TAB\n"
+        << "quick_access = BTN_RIGHT\n"
+        << "lpad_press = BTN_MIDDLE\n"
+        << "rpad_press = BTN_LEFT\n";
+}
+
+inline Config load_config(const std::filesystem::path& path) {
+    Config cfg;
+    if (path.empty()) return cfg;
+    if (!std::filesystem::exists(path)) {
+        write_default_config(path);
+        return cfg;
+    }
+
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        // Strip comments except inside osk_command / cmd:
+        if (line.find("osk_command") == std::string::npos && line.find("cmd:") == std::string::npos) {
+            auto hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+        }
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '#' || t[0] == '[') continue;
+
+        auto eq = t.find('=');
+        if (eq == std::string::npos) continue;
+
+        std::string key = trim(t.substr(0, eq));
+        std::string val = trim(t.substr(eq + 1));
+        try {
+            if (key == "rpad_sensitivity")         cfg.rpad_sensitivity    = parse_double(val, 0.05, 10.0, cfg.rpad_sensitivity);
+            else if (key == "rpad_accel")          cfg.rpad_accel          = parse_double(val, 0.5, 3.0, cfg.rpad_accel);
+            else if (key == "rpad_jitter")         cfg.rpad_jitter         = parse_double(val, 0.0, 5.0, cfg.rpad_jitter);
+            else if (key == "rpad_decay")          cfg.rpad_decay          = parse_double(val, 0.0, 1.0, cfg.rpad_decay);
+            else if (key == "rpad_click_force")    cfg.rpad_click_force    = parse_double(val, 0.0, 0.9, cfg.rpad_click_force);
+            else if (key == "lpad_click_force")    cfg.lpad_click_force    = parse_double(val, 0.0, 0.9, cfg.lpad_click_force);
+            else if (key == "lpad_scroll_mode")    cfg.lpad_scroll_mode    = (val == "linear") ? "linear" : "circular";
+            else if (key == "lpad_scroll_sens")    cfg.lpad_scroll_sens    = parse_double(val, 0.001, 5.0, cfg.lpad_scroll_sens);
+            else if (key == "lpad_circular_sens")  cfg.lpad_circular_sens  = parse_double(val, 0.05, 10.0, cfg.lpad_circular_sens);
+            else if (key == "lpad_decay")          cfg.lpad_decay          = parse_double(val, 0.0, 1.0, cfg.lpad_decay);
+            else if (key == "natural_scroll")      cfg.natural_scroll      = parse_bool(val, cfg.natural_scroll);
+            else if (key == "rstick_speed")        cfg.rstick_speed        = parse_double(val, 0.1, 40.0, cfg.rstick_speed);
+            else if (key == "stick_deadzone")          cfg.stick_deadzone          = parse_double(val, 0.0, 0.9, cfg.stick_deadzone);
+            else if (key == "trigger_click_threshold") cfg.trigger_click_threshold = parse_double(val, 0.0, 0.9, cfg.trigger_click_threshold);
+            else if (key == "haptics_enabled")     cfg.haptics_enabled     = parse_bool(val, cfg.haptics_enabled);
+            else if (key == "haptics_click_us")    cfg.haptics_click_us    = std::clamp(std::stoi(val), 0, 10000);
+            else if (key == "haptics_move_us")     cfg.haptics_move_us     = std::clamp(std::stoi(val), 0, 10000);
+            else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = std::clamp(std::stoi(val), 0, 10000);
+            else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, cfg.haptics_move_step);
+            else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, cfg.haptics_scroll_step);
+            else if (key == "auto_pause_steam")    cfg.auto_pause_steam    = parse_bool(val, cfg.auto_pause_steam);
+            else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = std::clamp(std::stoi(val), 300, 5000);
+            else if (key == "osk_command")         cfg.osk_command         = val;
+            else if (key == "a")                   cfg.bind.a              = parse_action(val);
+            else if (key == "b")                   cfg.bind.b              = parse_action(val);
+            else if (key == "x")                   cfg.bind.x              = parse_action(val);
+            else if (key == "y")                   cfg.bind.y              = parse_action(val);
+            else if (key == "l1")                  cfg.bind.l1             = parse_action(val);
+            else if (key == "r1")                  cfg.bind.r1             = parse_action(val);
+            else if (key == "l2")                  cfg.bind.l2             = parse_action(val);
+            else if (key == "r2")                  cfg.bind.r2             = parse_action(val);
+            else if (key == "l3")                  cfg.bind.l3             = parse_action(val);
+            else if (key == "r3")                  cfg.bind.r3             = parse_action(val);
+            else if (key == "l4")                  cfg.bind.l4             = parse_action(val);
+            else if (key == "r4")                  cfg.bind.r4             = parse_action(val);
+            else if (key == "l5")                  cfg.bind.l5             = parse_action(val);
+            else if (key == "r5")                  cfg.bind.r5             = parse_action(val);
+            else if (key == "menu")                cfg.bind.menu           = parse_action(val);
+            else if (key == "options")             cfg.bind.options        = parse_action(val);
+            else if (key == "quick_access")        cfg.bind.quick_access   = parse_action(val);
+            else if (key == "lpad_press")          cfg.bind.lpad_press     = parse_action(val);
+            else if (key == "rpad_press")          cfg.bind.rpad_press     = parse_action(val);
+        } catch (...) {
+            std::cerr << "[deckglide] ignoring invalid config value for " << key << "\n";
+        }
+    }
+    return cfg;
+}
+
+} // namespace deckglide

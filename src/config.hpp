@@ -41,8 +41,8 @@ struct Config {
     double rpad_accel       = 1.25;   // Acceleration exponent (1.0 = linear, >1.0 = accel)
     double rpad_jitter      = 0.08;   // Micro-jitter deadband in scaled pad units
     double rpad_decay       = 0.05;   // Trackball inertia decay per 250Hz frame (0..1; 1 = off)
-    double rpad_click_force = 0.14;   // Soft-press click threshold (0.05..0.8; 0 = firmware default)
-    double lpad_click_force = 0.18;   // Left pad soft-press click threshold
+    double rpad_click_force = 0.06;   // Soft-press click threshold (0.04..0.8; 0 = firmware default)
+    double lpad_click_force = 0.08;   // Left pad soft-press click threshold
 
     // Left trackpad scroll tuning
     std::string lpad_scroll_mode = "circular"; // "circular" or "linear"

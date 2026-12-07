@@ -49,11 +49,21 @@ In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller in
 
 ---
 
-## Building & Installing on SteamOS
+## Quick Install (Prebuilt Binary — Recommended)
 
-No `steamos-readonly disable` or `sudo` required—SteamOS already grants the `deck` user access to `/dev/hidraw*` and `/dev/uinput`.
+No `steamos-readonly disable`, `sudo`, or compiler required—SteamOS already grants the `deck` user access to `/dev/hidraw*` and `/dev/uinput`.
 
-### 1. Build
+Download the latest release from [GitHub Releases](https://github.com/delirious6423/deckglide/releases/latest) and run:
+```bash
+tar -xzf deckglide-v0.2.1-linux-x86_64.tar.gz
+cd deckglide-v0.2.1-linux-x86_64
+./install.sh
+```
+
+---
+
+## Building from Source
+
 Using any container with `g++` (C++20) and `make` (e.g., an Arch/Ubuntu Distrobox container) or directly on standard Linux:
 ```bash
 git clone https://github.com/delirious6423/deckglide.git

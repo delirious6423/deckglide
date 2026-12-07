@@ -74,6 +74,7 @@ struct Config {
     std::string osk_backend   = "builtin"; // builtin | plasma | custom | none
     int    osk_height         = 360;    // Built-in OSK height in pixels
     bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
+    bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     std::string osk_command =
         "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
@@ -176,6 +177,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "osk_backend = " << def.osk_backend << "   # builtin | plasma | custom | none\n"
         << "osk_height = " << def.osk_height << "\n"
         << "osk_exclusive_zone = true\n"
+        << "osk_split = false\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
         << "osk_command = " << def.osk_command << "\n"
         << "osk_close_command = " << def.osk_close_command << "\n\n"
@@ -261,6 +263,7 @@ inline Config load_config(const std::filesystem::path& path) {
             }
             else if (key == "osk_height")          cfg.osk_height          = std::clamp(std::stoi(val), 220, 600);
             else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
+            else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, cfg.osk_split);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);
             else if (key == "osk_command")         cfg.osk_command         = val;
             else if (key == "osk_close_command")   cfg.osk_close_command   = val;

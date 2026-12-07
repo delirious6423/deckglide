@@ -49,6 +49,8 @@ public:
         fd_ = ::open(dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd_ < 0) return false;
 
+        has_last_state_ = false;
+        last_analog_quiet_ = false;
         set_lizard_mode(false);
         return true;
     }
@@ -63,11 +65,15 @@ public:
     }
 
     bool is_open() const { return fd_ >= 0; }
+    void invalidate_cache() { has_last_state_ = false; last_analog_quiet_ = false; }
 
-    // Keep Lizard Mode keyboard & mouse emulation suppressed (also recovers after suspend/wake).
+    // Lightweight 1-packet keepalive (firmware only re-enables keyboard mappings every few seconds;
+    // full 3-packet set_lizard_mode(false) is called on open and suspend/resume).
     void keep_lizard_disabled() {
         if (fd_ < 0) return;
-        set_lizard_mode(false);
+        std::array<uint8_t, 64> pkt{};
+        pkt[0] = 0x81; // Clear keyboard mappings
+        send_feature_report(pkt);
     }
 
     void set_lizard_mode(bool enabled) {
@@ -103,22 +109,40 @@ public:
         send_feature_report(pkt);
     }
 
-    // Waits up to timeout_ms for a 64-byte Steam Deck input report.
-    // Returns 1 on new report, 0 on timeout/EINTR/EAGAIN, -1 on real error/disconnect.
-    int poll_state(DeckState& out, int timeout_ms) {
+    // Waits up to timeout_ms for a 64-byte Steam Deck input report (and optionally wakes on extra_fd).
+    // Sets payload_changed=false when bytes 8..63 match the previous frame (idle fast-path).
+    // Returns 1 on new report, 0 on timeout/EINTR/EAGAIN/extra_fd, -1 on real error/disconnect.
+    int poll_state(DeckState& out, int timeout_ms, bool& payload_changed,
+                   int extra_fd = -1, bool* extra_ready = nullptr) {
+        if (extra_ready) *extra_ready = false;
+        payload_changed = true;
         if (fd_ < 0) return -1;
 
-        pollfd pfd{};
-        pfd.fd = fd_;
-        pfd.events = POLLIN;
-        int pr = ::poll(&pfd, 1, timeout_ms);
+        pollfd pfds[2]{};
+        pfds[0].fd = fd_;
+        pfds[0].events = POLLIN;
+        int nfds = 1;
+        if (extra_fd >= 0) {
+            pfds[1].fd = extra_fd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        int pr = ::poll(pfds, nfds, timeout_ms);
         if (pr < 0) {
             return (errno == EINTR) ? 0 : -1;
         }
         if (pr == 0) return 0;
 
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (nfds == 2 && (pfds[1].revents & POLLIN) && extra_ready) {
+            *extra_ready = true;
+        }
+
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             return -1;
+        }
+        if (!(pfds[0].revents & POLLIN)) {
+            return 0;
         }
 
         std::array<uint8_t, 64> buf{};
@@ -142,6 +166,28 @@ public:
             std::memcpy(&v, &buf[off], sizeof(v));
             return v;
         };
+
+        // Fast idle check: ignore live IMU bytes (24..43) and sub-deadzone ADC noise.
+        // Only skip decoding when BOTH the previous AND current frames are analog-quiet
+        // and digital buttons/touches are unchanged (guarantees stick/trigger releases are never dropped).
+        const bool digital_same = has_last_state_ && (std::memcmp(&buf[8], last_digital_.data(), 7) == 0);
+        const bool any_touch = ((buf[10] & ((1 << 3) | (1 << 4))) != 0);
+        constexpr int16_t  kStickQuiet = 1500;  // ~4.5%
+        constexpr uint16_t kTriggQuiet = 400;   // ~1.2%
+        const uint16_t lt = rdu16(44), rt = rdu16(46);
+        const int16_t  lx = rd16(48),  ly = rd16(50), rx = rd16(52), ry = rd16(54);
+        const bool analog_quiet = (lt < kTriggQuiet && rt < kTriggQuiet &&
+                                   std::abs(lx) < kStickQuiet && std::abs(ly) < kStickQuiet &&
+                                   std::abs(rx) < kStickQuiet && std::abs(ry) < kStickQuiet);
+
+        if (digital_same && !any_touch && last_analog_quiet_ && analog_quiet) {
+            payload_changed = false;
+            return 1;
+        }
+        std::memcpy(last_digital_.data(), &buf[8], 7);
+        has_last_state_ = true;
+        last_analog_quiet_ = analog_quiet;
+        payload_changed = true;
 
         const uint8_t b0 = buf[8];
         const uint8_t b1 = buf[9];
@@ -255,6 +301,9 @@ private:
 
     int fd_ = -1;
     bool feature_err_logged_ = false;
+    bool has_last_state_ = false;
+    bool last_analog_quiet_ = false;
+    std::array<uint8_t, 7> last_digital_{};
 };
 
 } // namespace deckglide

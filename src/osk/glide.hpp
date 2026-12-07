@@ -84,7 +84,7 @@ public:
         for (const auto& r : rects) {
             if (!r.def || !r.def->lower || r.def->lower[0] == '\0' || r.def->lower[1] != '\0') continue;
             char c = r.def->lower[0];
-            if (c >= 'a' && c <= 'z') {
+            if (c >= 'a' && c <= 'z' && r.def->code == ascii_letter_to_keycode(c)) {
                 letter_pos_[c - 'a'] = {r.x + r.w * 0.5, r.y + r.h * 0.5};
                 has_letter_[c - 'a'] = true;
                 w_sum += r.w;
@@ -144,8 +144,8 @@ public:
             }
             shape_err /= static_cast<double>(kSamples);
 
-            // Combine geometric path distance + endpoint accuracy + mild frequency bias
-            const double freq_penalty = std::log1p(static_cast<double>(i)) * (avg_key_w_ * 0.055);
+            // Combine geometric path distance + endpoint accuracy + balanced frequency bias
+            const double freq_penalty = std::log1p(static_cast<double>(i)) * (avg_key_w_ * 0.075);
             const double total = shape_err + 0.45 * (d_start + d_end) + freq_penalty;
 
             if (static_cast<int>(best.size()) < top_n || total < best.back().score) {

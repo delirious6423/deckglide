@@ -40,6 +40,7 @@ struct OskInputFrame {
     int16_t  lpad_x = 0, lpad_y = 0;
     int16_t  rpad_x = 0, rpad_y = 0;
     int16_t  lstick_x = 0, lstick_y = 0;
+    uint16_t lpad_force = 0, rpad_force = 0;
 };
 
 enum class OskCmdType : uint8_t {
@@ -122,6 +123,7 @@ public:
     }
 
     bool is_connected() const { return client_fd_ >= 0; }
+    int  listen_fd()    const { return listen_fd_; }
 
     void send_frame(const OskInputFrame& frame) {
         if (client_fd_ < 0) return;

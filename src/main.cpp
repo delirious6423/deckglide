@@ -290,50 +290,62 @@ private:
     std::string filename_;
 };
 
-// Tracks rising-edge triggers for OSK / shell command bindings.
+// Tracks rising-edge triggers + per-button debounce timestamps for OSK / shell command bindings.
+struct EdgeBtn {
+    bool prev = false;
+    Clock::time_point last_fire{};
+};
+
 struct EdgeState {
-    bool dpad_up = false, dpad_down = false, dpad_left = false, dpad_right = false;
-    bool a = false, b = false, x = false, y = false;
-    bool l1 = false, r1 = false, l2 = false, r2 = false;
-    bool l3 = false, r3 = false, l4 = false, r4 = false, l5 = false, r5 = false;
-    bool options = false, quick_access = false;
-    bool lpad_press = false, rpad_press = false;
+    EdgeBtn dpad_up, dpad_down, dpad_left, dpad_right;
+    EdgeBtn a, b, x, y;
+    EdgeBtn l1, r1, l2, r2;
+    EdgeBtn l3, r3, l4, r4, l5, r5;
+    EdgeBtn options, quick_access;
+    EdgeBtn lpad_press, rpad_press;
 
     void reset() { *this = EdgeState{}; }
 
     void sync_from(const deckglide::DeckState& st, bool l2_p, bool r2_p, bool lpad_p, bool rpad_p) {
-        dpad_up = st.dpad_up; dpad_down = st.dpad_down; dpad_left = st.dpad_left; dpad_right = st.dpad_right;
-        a = st.a; b = st.b; x = st.x; y = st.y;
-        l1 = st.l1; r1 = st.r1; l2 = l2_p; r2 = r2_p;
-        l3 = st.l3; r3 = st.r3; l4 = st.l4; r4 = st.r4; l5 = st.l5; r5 = st.r5;
-        options = st.options; quick_access = st.quick_access;
-        lpad_press = lpad_p; rpad_press = rpad_p;
+        dpad_up.prev = st.dpad_up; dpad_down.prev = st.dpad_down;
+        dpad_left.prev = st.dpad_left; dpad_right.prev = st.dpad_right;
+        a.prev = st.a; b.prev = st.b; x.prev = st.x; y.prev = st.y;
+        l1.prev = st.l1; r1.prev = st.r1; l2.prev = l2_p; r2.prev = r2_p;
+        l3.prev = st.l3; r3.prev = st.r3; l4.prev = st.l4; r4.prev = st.r4;
+        l5.prev = st.l5; r5.prev = st.r5;
+        options.prev = st.options; quick_access.prev = st.quick_access;
+        lpad_press.prev = lpad_p; rpad_press.prev = rpad_p;
     }
 };
 
 void handle_button(const deckglide::Config& cfg, const deckglide::ActionBinding& act,
-                   bool pressed, bool& prev_edge, std::bitset<KEY_CNT>& frame_keys,
-                   bool& osk_maybe_open) {
+                   bool pressed, EdgeBtn& edge, std::bitset<KEY_CNT>& frame_keys,
+                   bool& osk_maybe_open, Clock::time_point now) {
+    constexpr auto kCmdDebounce = std::chrono::milliseconds(250);
     switch (act.kind) {
         case deckglide::ActionBinding::Kind::KEY:
             if (pressed && act.code < KEY_CNT) frame_keys.set(act.code);
             break;
         case deckglide::ActionBinding::Kind::OSK:
-            if (pressed && !prev_edge) {
+            if (pressed && !edge.prev && (now - edge.last_fire) >= kCmdDebounce) {
                 std::string cmd = cfg.effective_osk_command();
                 if (!cmd.empty()) {
                     spawn_command(cmd);
                     osk_maybe_open = true;
+                    edge.last_fire = now;
                 }
             }
             break;
         case deckglide::ActionBinding::Kind::CMD:
-            if (pressed && !prev_edge) spawn_command(act.cmd);
+            if (pressed && !edge.prev && (now - edge.last_fire) >= kCmdDebounce) {
+                spawn_command(act.cmd);
+                edge.last_fire = now;
+            }
             break;
         case deckglide::ActionBinding::Kind::NONE:
             break;
     }
-    prev_edge = pressed;
+    edge.prev = pressed;
 }
 
 } // namespace
@@ -342,12 +354,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
-            std::cout << "deckglide 0.3.0 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
+            std::cout << "deckglide 0.3.1 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
                       << "Config: " << deckglide::default_config_path() << "\n";
             return 0;
         }
         if (arg == "-v" || arg == "--version") {
-            std::cout << "deckglide 0.3.0\n";
+            std::cout << "deckglide 0.3.1\n";
             return 0;
         }
     }
@@ -358,7 +370,7 @@ int main(int argc, char** argv) {
     deckglide::Config cfg = deckglide::load_config(cfg_path);
     ConfigWatcher watcher(cfg_path);
 
-    std::cout << "[deckglide] v0.3.0 started (config: " << cfg_path
+    std::cout << "[deckglide] v0.3.1 started (config: " << cfg_path
               << ", scroll=" << cfg.lpad_scroll_mode
               << ", osk=" << cfg.osk_backend
               << ", auto_pause_steam=" << (cfg.auto_pause_steam ? "true" : "false")
@@ -367,6 +379,7 @@ int main(int argc, char** argv) {
     deckglide::HidDeck hid;
     deckglide::UinputDesktop desktop_dev;
     deckglide::UinputGamepad gamepad_dev;
+    deckglide::SteamWatcher steam_watcher;
     deckglide::OskServer osk_server;
     if (!osk_server.start()) {
         std::cerr << "[deckglide] warning: failed to start OSK IPC socket\n";
@@ -374,6 +387,7 @@ int main(int argc, char** argv) {
     bool was_osk_connected = false;
     bool suppress_a_after_osk = false;
     bool suppress_b_after_osk = false;
+    deckglide::DeckState st{};
     PadTracker lpad, rpad;
     TriggerTracker ltrig, rtrig;
     EdgeState edges{};
@@ -395,10 +409,12 @@ int main(int argc, char** argv) {
     Clock::time_point menu_start{};
 
     auto last_periodic    = Clock::time_point{};
+    auto last_steam_check = Clock::time_point{};
     auto last_lizard_keep = Clock::now();
     int64_t last_boot_ms  = boottime_ms();
 
     auto reset_all_inputs = [&]() {
+        hid.invalidate_cache();
         desktop_dev.release_all_keys();
         gamepad_dev.release_all();
         lpad.reset();
@@ -414,21 +430,23 @@ int main(int argc, char** argv) {
 
     while (g_running) {
         const auto now = Clock::now();
-        const int64_t boot_now = boottime_ms();
 
-        // Detect suspend/resume gap (>3s in CLOCK_BOOTTIME) and immediately re-suppress Lizard Mode
-        if (boot_now - last_boot_ms >= 3000) {
-            std::cout << "[deckglide] system resume detected — re-initializing controller state\n" << std::flush;
-            if (hid.is_open()) {
-                hid.keep_lizard_disabled();
-                last_lizard_keep = now;
-            }
-            reset_all_inputs();
-        }
-        last_boot_ms = boot_now;
-
-        // Periodic 500ms housekeeping: config hot-reload & Steam auto-pause check
+        // Periodic 500ms housekeeping: suspend/resume check & config hot-reload
         const bool periodic_due = (now - last_periodic) >= std::chrono::milliseconds(500);
+        if (periodic_due) {
+            last_periodic = now;
+            const int64_t boot_now = boottime_ms();
+            if (boot_now - last_boot_ms >= 3000) {
+                std::cout << "[deckglide] system resume detected — re-initializing controller state\n" << std::flush;
+                if (hid.is_open()) {
+                    hid.set_lizard_mode(false);
+                    last_lizard_keep = now;
+                }
+                reset_all_inputs();
+            }
+            last_boot_ms = boot_now;
+        }
+
         if (g_reload.exchange(false) || (periodic_due && watcher.poll_changed())) {
             cfg = deckglide::load_config(cfg_path);
             if (!cfg.auto_pause_steam && paused_for_steam) {
@@ -440,30 +458,28 @@ int main(int argc, char** argv) {
                       << ", lpad_sens=" << cfg.lpad_scroll_sens << ")\n" << std::flush;
         }
 
-        if (periodic_due) {
-            last_periodic = now;
-            if (cfg.auto_pause_steam) {
-                const bool steam_up = deckglide::is_steam_running();
-                if (steam_up && !paused_for_steam) {
-                    std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
-                    if (osk_server.is_connected()) {
-                        osk_server.close_client();
-                        spawn_command(cfg.effective_osk_close_command());
-                    }
-                    reset_all_inputs();
-                    desktop_dev.close_device();
-                    gamepad_dev.close_device();
-                    hid.close_device(false);
-                    paused_for_steam = true;
-                } else if (!steam_up && paused_for_steam) {
-                    std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
-                    paused_for_steam = false;
-                    osk_maybe_open = false;
-                    // Ensure OSK stays closed after Steam exits
+        // Check Steam running state every 2 seconds (with PID caching)
+        if (cfg.auto_pause_steam && (now - last_steam_check) >= std::chrono::seconds(2)) {
+            last_steam_check = now;
+            const bool steam_up = steam_watcher.is_running();
+            if (steam_up && !paused_for_steam) {
+                std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
+                if (osk_server.is_connected()) {
+                    osk_server.close_client();
                     spawn_command(cfg.effective_osk_close_command());
-                    std::this_thread::sleep_for(std::chrono::milliseconds(800));
-                    last_boot_ms = boottime_ms();
                 }
+                reset_all_inputs();
+                desktop_dev.close_device();
+                gamepad_dev.close_device();
+                hid.close_device(false);
+                paused_for_steam = true;
+            } else if (!steam_up && paused_for_steam) {
+                std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
+                paused_for_steam = false;
+                osk_maybe_open = false;
+                spawn_command(cfg.effective_osk_close_command());
+                std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                last_boot_ms = boottime_ms();
             }
         }
 
@@ -499,8 +515,15 @@ int main(int argc, char** argv) {
             last_lizard_keep = now;
         }
 
-        deckglide::DeckState st{};
-        int rc = hid.poll_state(st, 50);
+        bool payload_changed = true;
+        bool osk_accept_ready = false;
+        int rc = hid.poll_state(st, 50, payload_changed, osk_server.listen_fd(), &osk_accept_ready);
+        if (osk_accept_ready && osk_server.poll_accept()) {
+            desktop_dev.release_all_keys();
+            if (gamepad_mode) gamepad_dev.release_all();
+            was_osk_connected = true;
+            std::cout << "[deckglide] OSK overlay connected\n" << std::flush;
+        }
         if (rc < 0) {
             reset_all_inputs();
             hid.close_device(false);
@@ -509,16 +532,20 @@ int main(int argc, char** argv) {
         }
         if (rc == 0) continue;
 
+        // Idle fast-path: skip all math & key-loop work when the 250Hz HID frame is identical
+        // and no inertia, stick motion, holds, or OSK session are active.
+        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected &&
+            !steam_held && !menu_holding && !rpad.soft_pressed && !lpad.soft_pressed &&
+            rpad.dx == 0.0 && rpad.dy == 0.0 && lpad.dx == 0.0 && lpad.dy == 0.0 && lpad.ang_vel == 0.0 &&
+            apply_deadzone(st.rstick_x, cfg.stick_deadzone) == 0.0 &&
+            apply_deadzone(st.rstick_y, cfg.stick_deadzone) == 0.0) {
+            continue;
+        }
+
         const bool l2_pulled = ltrig.update(st.l2, st.l_trigg, cfg.trigger_click_threshold);
         const bool r2_pulled = rtrig.update(st.r2, st.r_trigg, cfg.trigger_click_threshold);
 
         // ---------------- NATIVE DECKGLIDE OSK MODE ----------------
-        if (osk_server.poll_accept()) {
-            desktop_dev.release_all_keys();
-            if (gamepad_mode) gamepad_dev.release_all();
-            was_osk_connected = true;
-            std::cout << "[deckglide] OSK overlay connected\n" << std::flush;
-        }
         if (osk_server.is_connected()) {
             const bool rpad_osk_press = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
             const bool lpad_osk_press = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
@@ -555,8 +582,10 @@ int main(int argc, char** argv) {
             frm.lpad_y   = st.lpad_y;
             frm.rpad_x   = st.rpad_x;
             frm.rpad_y   = st.rpad_y;
-            frm.lstick_x = st.lstick_x;
-            frm.lstick_y = st.lstick_y;
+            frm.lstick_x   = st.lstick_x;
+            frm.lstick_y   = st.lstick_y;
+            frm.lpad_force = st.lpad_force;
+            frm.rpad_force = st.rpad_force;
             osk_server.send_frame(frm);
 
             deckglide::OskCommand cmd{};
@@ -865,33 +894,33 @@ int main(int argc, char** argv) {
 
         // Pressing B dismisses external OSK if toggled open
         const bool b_active = st.b && !suppress_b_after_osk;
-        if (b_active && !edges.b && osk_maybe_open) {
+        if (b_active && !edges.b.prev && osk_maybe_open) {
             spawn_command(cfg.effective_osk_close_command());
             osk_maybe_open = false;
         }
 
-        handle_button(cfg, cfg.bind.dpad_up,      st.dpad_up,      edges.dpad_up,      frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.dpad_down,    st.dpad_down,    edges.dpad_down,    frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.dpad_left,    st.dpad_left,    edges.dpad_left,    frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.dpad_right,   st.dpad_right,   edges.dpad_right,   frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.a,            st.a && !suppress_a_after_osk, edges.a, frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.b,            b_active,        edges.b,            frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.x,            st.x,            edges.x,            frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.y,            st.y,            edges.y,            frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.l1,           st.l1,           edges.l1,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_maybe_open);
-        handle_button(cfg, cfg.bind.rpad_press,   rpad_clicked,    edges.rpad_press,   frame_keys, osk_maybe_open);
+        handle_button(cfg, cfg.bind.dpad_up,      st.dpad_up,      edges.dpad_up,      frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_down,    st.dpad_down,    edges.dpad_down,    frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_left,    st.dpad_left,    edges.dpad_left,    frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_right,   st.dpad_right,   edges.dpad_right,   frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.a,            st.a && !suppress_a_after_osk, edges.a, frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.b,            b_active,        edges.b,            frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.x,            st.x,            edges.x,            frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.y,            st.y,            edges.y,            frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l1,           st.l1,           edges.l1,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.rpad_press,   rpad_clicked,    edges.rpad_press,   frame_keys, osk_maybe_open, now);
 
         for (uint16_t code : desktop_dev.registered_keys()) {
             desktop_dev.set_key(code, frame_keys.test(code));

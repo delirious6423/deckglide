@@ -13,7 +13,12 @@ enum class SpecialKey : uint8_t {
     SHIFT,
     SYMBOLS,
     MOVE,
+    SPLIT,
     CLOSE,
+};
+
+struct PanelRect {
+    double x = 0, y = 0, w = 0, h = 0;
 };
 
 struct KeyDef {
@@ -100,31 +105,34 @@ inline const std::vector<std::vector<KeyDef>>& keyboard_rows() {
         },
         // Row 4: Bottom action & spacebar row
         {
-            {"Move", "Move", "Move", 0, 0, false, 1.7f, SpecialKey::MOVE, true, "View"},
-            {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.2f, SpecialKey::NONE, true},
-            {"Space", "Space", "Space", KEY_SPACE, KEY_SPACE, false, 5.2f, SpecialKey::NONE, false, "Y"},
+            {"Move", "Move", "Move", 0, 0, false, 1.4f, SpecialKey::MOVE, true, "View"},
+            {"Split", "Split", "Split", 0, 0, false, 1.3f, SpecialKey::SPLIT, true},
+            {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.1f, SpecialKey::NONE, true},
+            {"Space", "Space", "Space", KEY_SPACE, KEY_SPACE, false, 4.4f, SpecialKey::NONE, false, "Y"},
             {"<", "<", "<", KEY_LEFT, KEY_LEFT, false, 1.0f, SpecialKey::NONE, true},
-            {"v", "v", "v", KEY_DOWN, KEY_DOWN, false, 1.0f, SpecialKey::NONE, true},
+            {"Dn", "Dn", "Dn", KEY_DOWN, KEY_DOWN, false, 1.0f, SpecialKey::NONE, true},
             {"^", "^", "^", KEY_UP, KEY_UP, false, 1.0f, SpecialKey::NONE, true},
             {">", ">", ">", KEY_RIGHT, KEY_RIGHT, false, 1.0f, SpecialKey::NONE, true},
-            {"Close", "Close", "Close", 0, 0, false, 1.7f, SpecialKey::CLOSE, true, "B"},
+            {"Close", "Close", "Close", 0, 0, false, 1.5f, SpecialKey::CLOSE, true, "B"},
         },
     };
     return kRows;
 }
 
-inline std::vector<KeyRect> compute_layout(int width, int height, double& grid_x, double& grid_y,
+inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mode,
+                                           PanelRect& left_panel, PanelRect& right_panel,
+                                           double& grid_x, double& grid_y,
                                            double& grid_w, double& grid_h) {
     const auto& rows = keyboard_rows();
-    const double pad_x = std::max(14.0, width * 0.02);
+    const double pad_x = std::max(14.0, width * 0.018);
     const double pad_top = 42.0; // Room for top glide suggestion strip
-    const double legend_h = 10.0;
+    const double pad_bot = 14.0;
     const double gap = 6.0;
 
     grid_x = pad_x;
     grid_y = pad_top;
     grid_w = width - 2.0 * pad_x;
-    grid_h = height - pad_top - legend_h - 8.0;
+    grid_h = height - pad_top - pad_bot;
 
     const int nrows = static_cast<int>(rows.size());
     const double row_h = (grid_h - gap * (nrows - 1)) / nrows;
@@ -132,16 +140,66 @@ inline std::vector<KeyRect> compute_layout(int width, int height, double& grid_x
     std::vector<KeyRect> rects;
     rects.reserve(64);
 
+    if (!split_mode || width < 500) {
+        left_panel  = {0, 0, static_cast<double>(width), static_cast<double>(height)};
+        right_panel = {0, 0, 0, 0};
+
+        for (int r = 0; r < nrows; ++r) {
+            const auto& row = rows[r];
+            double total_w = 0.0;
+            for (const auto& k : row) total_w += k.weight;
+            const double usable_w = grid_w - gap * (row.size() - 1);
+            double cx = grid_x;
+            const double cy = grid_y + r * (row_h + gap);
+
+            for (int c = 0; c < static_cast<int>(row.size()); ++c) {
+                const double kw = usable_w * (row[c].weight / total_w);
+                rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+                cx += kw + gap;
+            }
+        }
+        return rects;
+    }
+
+    // iPad-style Split Mode: two thumb-friendly side panels with a transparent center gap
+    const double center_gap = std::max(140.0, width * 0.16);
+    const double side_panel_w = (width - center_gap - 2.0 * 10.0) * 0.5;
+    left_panel  = {10.0, 4.0, side_panel_w, static_cast<double>(height) - 8.0};
+    right_panel = {width - 10.0 - side_panel_w, 4.0, side_panel_w, static_cast<double>(height) - 8.0};
+
+    const double inner_pad = 10.0;
+    const double lx0 = left_panel.x + inner_pad;
+    const double lw  = left_panel.w - 2.0 * inner_pad;
+    const double rx0 = right_panel.x + inner_pad;
+    const double rw  = right_panel.w - 2.0 * inner_pad;
+
+    // Split index per row: rows 0..3 split 6 left / 6 right; row 4 splits 4 left / 5 right
+    static constexpr int kSplitCol[5] = {6, 6, 6, 6, 4};
+
     for (int r = 0; r < nrows; ++r) {
         const auto& row = rows[r];
-        double total_w = 0.0;
-        for (const auto& k : row) total_w += k.weight;
-        const double usable_w = grid_w - gap * (row.size() - 1);
-        double cx = grid_x;
+        const int split_c = std::min(kSplitCol[r], static_cast<int>(row.size()));
         const double cy = grid_y + r * (row_h + gap);
 
-        for (int c = 0; c < static_cast<int>(row.size()); ++c) {
-            const double kw = usable_w * (row[c].weight / total_w);
+        // Left half
+        double l_total = 0.0;
+        for (int c = 0; c < split_c; ++c) l_total += row[c].weight;
+        double l_usable = lw - gap * std::max(0, split_c - 1);
+        double cx = lx0;
+        for (int c = 0; c < split_c; ++c) {
+            double kw = l_usable * (row[c].weight / l_total);
+            rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+            cx += kw + gap;
+        }
+
+        // Right half
+        const int r_count = static_cast<int>(row.size()) - split_c;
+        double r_total = 0.0;
+        for (int c = split_c; c < static_cast<int>(row.size()); ++c) r_total += row[c].weight;
+        double r_usable = rw - gap * std::max(0, r_count - 1);
+        cx = rx0;
+        for (int c = split_c; c < static_cast<int>(row.size()); ++c) {
+            double kw = r_usable * (row[c].weight / r_total);
             rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
             cx += kw + gap;
         }

@@ -52,7 +52,13 @@ inline const std::unordered_map<std::string, uint16_t>& keycode_table() {
         {"KEY_Y", KEY_Y}, {"KEY_Z", KEY_Z},
         {"KEY_0", KEY_0}, {"KEY_1", KEY_1}, {"KEY_2", KEY_2}, {"KEY_3", KEY_3},
         {"KEY_4", KEY_4}, {"KEY_5", KEY_5}, {"KEY_6", KEY_6}, {"KEY_7", KEY_7},
-        {"KEY_8", KEY_8}, {"KEY_9", KEY_9}
+        {"KEY_8", KEY_8}, {"KEY_9", KEY_9},
+        // Punctuation & symbols (full US QWERTY coverage for DeckGlide OSK)
+        {"KEY_MINUS", KEY_MINUS}, {"KEY_EQUAL", KEY_EQUAL},
+        {"KEY_LEFTBRACE", KEY_LEFTBRACE}, {"KEY_RIGHTBRACE", KEY_RIGHTBRACE},
+        {"KEY_BACKSLASH", KEY_BACKSLASH}, {"KEY_SEMICOLON", KEY_SEMICOLON},
+        {"KEY_APOSTROPHE", KEY_APOSTROPHE}, {"KEY_GRAVE", KEY_GRAVE},
+        {"KEY_COMMA", KEY_COMMA}, {"KEY_DOT", KEY_DOT}, {"KEY_SLASH", KEY_SLASH}
     };
     return kMap;
 }

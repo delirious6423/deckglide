@@ -14,6 +14,10 @@
 namespace deckglide {
 
 struct ButtonBindings {
+    ActionBinding dpad_up      = parse_action("KEY_UP");
+    ActionBinding dpad_down    = parse_action("KEY_DOWN");
+    ActionBinding dpad_left    = parse_action("KEY_LEFT");
+    ActionBinding dpad_right   = parse_action("KEY_RIGHT");
     ActionBinding a            = parse_action("KEY_ENTER");
     ActionBinding b            = parse_action("KEY_ESC");
     ActionBinding x            = parse_action("osk");
@@ -42,7 +46,7 @@ struct Config {
     double rpad_jitter      = 0.08;   // Micro-jitter deadband in scaled pad units
     double rpad_decay       = 0.05;   // Trackball inertia decay per 250Hz frame (0..1; 1 = off)
     double rpad_click_force = 0.06;   // Soft-press click threshold (0.04..0.8; 0 = firmware default)
-    double lpad_click_force = 0.08;   // Left pad soft-press click threshold
+    double lpad_click_force = 0.06;   // Left pad soft-press click threshold
 
     // Left trackpad scroll tuning
     std::string lpad_scroll_mode = "circular"; // "circular" or "linear"
@@ -64,18 +68,44 @@ struct Config {
     double haptics_move_step   = 36.0;
     double haptics_scroll_step = 18.0;
 
-    // Steam auto-yield & shortcuts
-    bool   auto_pause_steam = true;
-    int    mode_hold_ms     = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
+    // Steam auto-yield & OSK settings
+    bool   auto_pause_steam   = true;
+    int    mode_hold_ms       = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
+    std::string osk_backend   = "builtin"; // builtin | plasma | custom | none
+    int    osk_height         = 360;    // Built-in OSK height in pixels
+    bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
+    double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     std::string osk_command =
-        "if [ \"$(qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.visible)\" = \"true\" ]; then "
-        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 0; "
-        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active false; else "
-        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 2; "
-        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active true; "
-        "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.forceActivate; fi";
+        "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
+    std::string osk_close_command =
+        "pkill -x deckglide-osk 2>/dev/null || true";
 
     ButtonBindings bind;
+
+    std::string effective_osk_command() const {
+        if (osk_backend == "none") return {};
+        if (osk_backend == "plasma") {
+            return "if [ \"$(qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.visible)\" = \"true\" ]; then "
+                   "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 0; "
+                   "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active false; else "
+                   "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 2; "
+                   "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active true; "
+                   "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.forceActivate; fi";
+        }
+        if (osk_backend == "custom") return osk_command;
+        // "builtin" (default)
+        return "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
+    }
+
+    std::string effective_osk_close_command() const {
+        if (osk_backend == "none") return {};
+        if (osk_backend == "plasma") {
+            return "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.mode 0; "
+                   "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.active false";
+        }
+        if (osk_backend == "custom") return osk_close_command;
+        return "pkill -x deckglide-osk 2>/dev/null || true";
+    }
 };
 
 inline std::filesystem::path default_config_path() {
@@ -143,9 +173,18 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "[General]\n"
         << "auto_pause_steam = true\n"
         << "mode_hold_ms = " << def.mode_hold_ms << "\n"
-        << "osk_command = " << def.osk_command << "\n\n"
+        << "osk_backend = " << def.osk_backend << "   # builtin | plasma | custom | none\n"
+        << "osk_height = " << def.osk_height << "\n"
+        << "osk_exclusive_zone = true\n"
+        << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
+        << "osk_command = " << def.osk_command << "\n"
+        << "osk_close_command = " << def.osk_close_command << "\n\n"
         << "[Bindings]\n"
         << "# Values: KEY_*, BTN_*, osk, none, or cmd:<shell command>\n"
+        << "dpad_up = KEY_UP\n"
+        << "dpad_down = KEY_DOWN\n"
+        << "dpad_left = KEY_LEFT\n"
+        << "dpad_right = KEY_RIGHT\n"
         << "a = KEY_ENTER\n"
         << "b = KEY_ESC\n"
         << "x = osk\n"
@@ -178,8 +217,10 @@ inline Config load_config(const std::filesystem::path& path) {
     std::ifstream in(path);
     std::string line;
     while (std::getline(in, line)) {
-        // Strip comments except inside osk_command / cmd:
-        if (line.find("osk_command") == std::string::npos && line.find("cmd:") == std::string::npos) {
+        // Strip comments except inside osk_command / osk_close_command / cmd:
+        if (line.find("osk_command") == std::string::npos &&
+            line.find("osk_close_command") == std::string::npos &&
+            line.find("cmd:") == std::string::npos) {
             auto hash = line.find('#');
             if (hash != std::string::npos) line.resize(hash);
         }
@@ -214,7 +255,19 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, cfg.haptics_scroll_step);
             else if (key == "auto_pause_steam")    cfg.auto_pause_steam    = parse_bool(val, cfg.auto_pause_steam);
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = std::clamp(std::stoi(val), 300, 5000);
+            else if (key == "osk_backend") {
+                if (val == "builtin" || val == "plasma" || val == "custom" || val == "none")
+                    cfg.osk_backend = val;
+            }
+            else if (key == "osk_height")          cfg.osk_height          = std::clamp(std::stoi(val), 220, 600);
+            else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
+            else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);
             else if (key == "osk_command")         cfg.osk_command         = val;
+            else if (key == "osk_close_command")   cfg.osk_close_command   = val;
+            else if (key == "dpad_up")             cfg.bind.dpad_up        = parse_action(val);
+            else if (key == "dpad_down")           cfg.bind.dpad_down      = parse_action(val);
+            else if (key == "dpad_left")           cfg.bind.dpad_left      = parse_action(val);
+            else if (key == "dpad_right")          cfg.bind.dpad_right     = parse_action(val);
             else if (key == "a")                   cfg.bind.a              = parse_action(val);
             else if (key == "b")                   cfg.bind.b              = parse_action(val);
             else if (key == "x")                   cfg.bind.x              = parse_action(val);

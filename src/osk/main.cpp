@@ -1,0 +1,1015 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../config.hpp"
+#include "../osk_ipc.hpp"
+#include "glide.hpp"
+#include "layout.hpp"
+
+#include <cairo/cairo.h>
+#include <wayland-client.h>
+#define namespace wl_namespace
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstring>
+#include <iostream>
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::atomic<bool> g_running{true};
+static_assert(std::atomic<bool>::is_always_lock_free);
+
+void on_signal(int) {
+    g_running = false;
+}
+
+void install_signals() {
+    struct sigaction sa{};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Interrupt poll() promptly on SIGINT/SIGTERM
+    sigaction(SIGINT,  &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
+struct ShmBuffer {
+    wl_buffer* buffer = nullptr;
+    void*      data   = nullptr;
+    size_t     size   = 0;
+    int        width  = 0;
+    int        height = 0;
+    bool       busy   = false;
+
+    void destroy() {
+        if (buffer) { wl_buffer_destroy(buffer); buffer = nullptr; }
+        if (data && data != MAP_FAILED) { munmap(data, size); data = nullptr; }
+        size = 0;
+        width = height = 0;
+        busy = false;
+    }
+};
+
+void wl_buf_release(void* data, wl_buffer*) {
+    static_cast<ShmBuffer*>(data)->busy = false;
+}
+
+const wl_buffer_listener kBufferListener = { wl_buf_release };
+
+bool alloc_shm_buffer(wl_shm* shm, ShmBuffer& sb, int w, int h) {
+    sb.destroy();
+    const int stride = w * 4;
+    const size_t size = static_cast<size_t>(stride) * static_cast<size_t>(h);
+
+    int fd = ::memfd_create("deckglide-osk", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    if (::ftruncate(fd, static_cast<off_t>(size)) < 0) {
+        ::close(fd);
+        return false;
+    }
+    void* mem = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        ::close(fd);
+        return false;
+    }
+
+    wl_shm_pool* pool = wl_shm_create_pool(shm, fd, static_cast<int32_t>(size));
+    ::close(fd);
+    if (!pool) {
+        ::munmap(mem, size);
+        return false;
+    }
+    sb.buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    if (!sb.buffer) {
+        ::munmap(mem, size);
+        return false;
+    }
+
+    sb.data = mem;
+    sb.size = size;
+    sb.width = w;
+    sb.height = h;
+    sb.busy = false;
+    wl_buffer_add_listener(sb.buffer, &kBufferListener, &sb);
+    return true;
+}
+
+void draw_rounded_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
+    constexpr double PI = 3.14159265358979323846;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r,     r, -PI / 2, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0,       PI / 2);
+    cairo_arc(cr, x + r,     y + h - r, r, PI / 2,  PI);
+    cairo_arc(cr, x + r,     y + r,     r, PI,      3 * PI / 2);
+    cairo_close_path(cr);
+}
+
+struct OskApp {
+    // Wayland globals
+    wl_display*           display     = nullptr;
+    wl_registry*          registry    = nullptr;
+    wl_compositor*        compositor  = nullptr;
+    wl_shm*               shm         = nullptr;
+    wl_seat*              seat        = nullptr;
+    wl_touch*             touch       = nullptr;
+    wl_pointer*           pointer     = nullptr;
+    zwlr_layer_shell_v1*  layer_shell = nullptr;
+    wl_surface*           surface     = nullptr;
+    zwlr_layer_surface_v1* layer_surf = nullptr;
+
+    ShmBuffer buffers[2];
+    int width  = 1280;
+    int height = 360;
+    bool exclusive_zone = true;
+    double pad_dpi = 1.85;
+    bool configured = false;
+    bool top_anchored = false;
+    bool needs_redraw = true;
+
+    // Pointer hover/drag & touchscreen glide state
+    double ptr_x = -1, ptr_y = -1;
+    bool   ptr_dragging = false;
+    int32_t active_touch_id = -1;
+    bool   glide_active = false;
+    double glide_len = 0.0;
+    int    glide_last_key = -1;
+    std::vector<deckglide::osk::Pt> glide_trail;
+    deckglide::osk::GlideEngine glide_engine;
+    std::vector<std::string> suggestions;
+    size_t last_glide_chars = 0; // Length of last committed word + space (for suggestion replacement)
+
+    // Layout & keyboard state
+    std::vector<deckglide::osk::KeyRect> keys;
+    double grid_x = 0, grid_y = 0, grid_w = 0, grid_h = 0;
+
+    int  focus_row = 1;
+    int  focus_col = 5;
+    bool shift_once = false;
+    bool caps_lock  = false;
+    bool symbols    = false;
+    Clock::time_point last_shift_tap{};
+
+    // Dual trackpad cursors
+    bool   lpad_active = false, rpad_active = false;
+    double lpad_cx = 0, lpad_cy = 0;
+    double rpad_cx = 0, rpad_cy = 0;
+    int    lpad_key = -1, rpad_key = -1;
+
+    // Key press visual flash
+    int flash_key = -1;
+    Clock::time_point flash_until{};
+
+    // Gamepad edge & repeat state
+    uint32_t prev_btns = 0;
+    bool     first_frame = true;
+    int      nav_dir_x = 0, nav_dir_y = 0;
+    Clock::time_point nav_next_repeat{};
+    bool     bs_holding = false;
+    Clock::time_point bs_next_repeat{};
+
+    deckglide::OskClient ipc;
+
+    void rebuild_layout() {
+        keys = deckglide::osk::compute_layout(width, height, grid_x, grid_y, grid_w, grid_h);
+        glide_engine.update_key_centers(keys);
+        needs_redraw = true;
+    }
+
+    void type_word(const std::string& word, bool capitalize_first, bool all_caps) {
+        for (size_t i = 0; i < word.size(); ++i) {
+            uint16_t code = deckglide::osk::ascii_letter_to_keycode(word[i]);
+            if (code == 0) continue;
+            bool upper = all_caps || (capitalize_first && i == 0);
+            send_key(code, upper);
+        }
+        send_key(KEY_SPACE, false);
+        last_glide_chars = word.size() + 1;
+    }
+
+    int hit_suggestion(double x, double y) const {
+        if (suggestions.empty() || y < 6.0 || y > 36.0) return -1;
+        const int n = static_cast<int>(suggestions.size());
+        const double pill_w = 170.0;
+        const double gap = 12.0;
+        const double total_w = n * pill_w + (n - 1) * gap;
+        const double start_x = (width - total_w) * 0.5;
+        for (int i = 0; i < n; ++i) {
+            double px = start_x + i * (pill_w + gap);
+            if (x >= px && x <= px + pill_w) return i;
+        }
+        return -1;
+    }
+
+    void begin_glide(double x, double y) {
+        glide_trail.clear();
+        glide_trail.push_back({x, y});
+        glide_len = 0.0;
+        glide_active = true;
+        glide_last_key = deckglide::osk::hit_test(keys, x, y);
+    }
+
+    void update_glide(double x, double y) {
+        if (!glide_active || glide_trail.empty()) return;
+        const auto& prev = glide_trail.back();
+        double d = std::hypot(x - prev.x, y - prev.y);
+        if (d < 3.0) return;
+        glide_len += d;
+        if (glide_trail.size() < 2048) {
+            glide_trail.push_back({x, y});
+        }
+        if (glide_len >= 28.0) {
+            int hit = deckglide::osk::hit_test(keys, x, y);
+            if (hit != glide_last_key && hit >= 0) {
+                send_haptic(0, 60);
+                glide_last_key = hit;
+            }
+            needs_redraw = true;
+        }
+    }
+
+    void end_glide(double x, double y) {
+        if (!glide_active) return;
+        update_glide(x, y);
+        glide_active = false;
+
+        if (glide_len < 32.0) {
+            // Normal tap: check suggestion pills first, then keys
+            int sug = hit_suggestion(x, y);
+            if (sug >= 0 && sug < static_cast<int>(suggestions.size())) {
+                for (size_t i = 0; i < last_glide_chars; ++i) {
+                    send_key(KEY_BACKSPACE, false);
+                }
+                type_word(suggestions[sug], false, caps_lock);
+                send_haptic(0, 0);
+            } else {
+                int hit = deckglide::osk::hit_test(keys, x, y);
+                if (hit >= 0) {
+                    suggestions.clear();
+                    last_glide_chars = 0;
+                    trigger_key(hit, 0);
+                }
+            }
+        } else {
+            // Glide swipe: match top candidate words
+            auto matches = glide_engine.match(glide_trail, 3);
+            if (!matches.empty()) {
+                suggestions = matches;
+                bool cap = shift_once;
+                type_word(matches[0], cap, caps_lock);
+                if (shift_once) shift_once = false;
+                send_haptic(0, 0);
+            }
+        }
+        glide_trail.clear();
+        glide_len = 0.0;
+        glide_last_key = -1;
+        needs_redraw = true;
+    }
+
+    int find_key_idx(int row, int col) const {
+        for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
+            if (keys[i].row == row && keys[i].col == col) return i;
+        }
+        return 0;
+    }
+
+    void toggle_anchor() {
+        top_anchored = !top_anchored;
+        if (layer_surf) {
+            uint32_t anchor = (top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+                                            : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
+                              ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                              ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+            zwlr_layer_surface_v1_set_anchor(layer_surf, anchor);
+            zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, exclusive_zone ? height : 0);
+            wl_surface_commit(surface);
+        }
+        needs_redraw = true;
+    }
+
+    void send_key(uint16_t code, bool shifted) {
+        if (code == 0) return;
+        deckglide::OskCommand cmd{};
+        cmd.type  = deckglide::OskCmdType::KEY_TAP;
+        cmd.flags = shifted ? 1u : 0u;
+        cmd.code  = code;
+        ipc.send_cmd(cmd);
+    }
+
+    void send_haptic(uint8_t pad, uint16_t us) {
+        deckglide::OskCommand cmd{};
+        cmd.type  = deckglide::OskCmdType::HAPTIC;
+        cmd.code  = pad;
+        cmd.value = us;
+        ipc.send_cmd(cmd);
+    }
+
+    void trigger_key(int idx, uint8_t haptic_pad = 0) {
+        if (idx < 0 || idx >= static_cast<int>(keys.size())) return;
+        const auto* k = keys[idx].def;
+        flash_key = idx;
+        flash_until = Clock::now() + std::chrono::milliseconds(110);
+        needs_redraw = true;
+        send_haptic(haptic_pad, 0); // 0 = use user's configured haptics_click_us
+
+        switch (k->special) {
+            case deckglide::osk::SpecialKey::SHIFT: {
+                auto now = Clock::now();
+                if (caps_lock) {
+                    caps_lock = false;
+                    shift_once = false;
+                } else if (shift_once &&
+                           std::chrono::duration_cast<std::chrono::milliseconds>(now - last_shift_tap).count() < 400) {
+                    caps_lock = true;
+                    shift_once = false;
+                } else {
+                    shift_once = !shift_once;
+                    last_shift_tap = now;
+                }
+                return;
+            }
+            case deckglide::osk::SpecialKey::SYMBOLS:
+                symbols = !symbols;
+                return;
+            case deckglide::osk::SpecialKey::MOVE:
+                toggle_anchor();
+                return;
+            case deckglide::osk::SpecialKey::CLOSE:
+                g_running = false;
+                return;
+            case deckglide::osk::SpecialKey::NONE:
+                break;
+        }
+
+        if (symbols) {
+            send_key(k->sym_code, k->sym_shift);
+        } else {
+            const bool upper = shift_once || caps_lock;
+            send_key(k->code, upper);
+            if (shift_once) shift_once = false;
+        }
+    }
+
+    void handle_ipc_frame(const deckglide::OskInputFrame& frm) {
+        const auto now = Clock::now();
+        const uint32_t b = frm.buttons;
+        if (first_frame) {
+            // Sync initial held buttons (e.g. X that opened the keyboard) so they don't misfire
+            prev_btns = b;
+            first_frame = false;
+            return;
+        }
+        auto rising = [&](uint32_t bit) { return (b & bit) && !(prev_btns & bit); };
+
+        // Close on B or Steam + X
+        if (rising(deckglide::OSK_BTN_B) ||
+            ((b & deckglide::OSK_BTN_STEAM) && rising(deckglide::OSK_BTN_X))) {
+            g_running = false;
+            prev_btns = b;
+            return;
+        }
+
+        // Shortcut buttons (matching Steam Deck OSK)
+        if (rising(deckglide::OSK_BTN_Y))       { suggestions.clear(); last_glide_chars = 0; send_key(KEY_SPACE, false); send_haptic(0, 350); needs_redraw = true; }
+        if (rising(deckglide::OSK_BTN_MENU))    { suggestions.clear(); last_glide_chars = 0; send_key(KEY_ENTER, false); send_haptic(0, 450); needs_redraw = true; }
+        if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 350); }
+        if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; needs_redraw = true; send_haptic(0, 300); }
+        if (rising(deckglide::OSK_BTN_L1)) {
+            if (caps_lock) {
+                caps_lock = false; shift_once = false;
+            } else if (shift_once &&
+                       std::chrono::duration_cast<std::chrono::milliseconds>(now - last_shift_tap).count() < 400) {
+                caps_lock = true; shift_once = false;
+            } else {
+                shift_once = !shift_once;
+                last_shift_tap = now;
+            }
+            send_haptic(1, 300);
+            needs_redraw = true;
+        }
+
+        // X -> Backspace with hold-to-repeat
+        if (b & deckglide::OSK_BTN_X) {
+            if (!bs_holding) {
+                bs_holding = true;
+                suggestions.clear();
+                last_glide_chars = 0;
+                needs_redraw = true;
+                send_key(KEY_BACKSPACE, false);
+                send_haptic(0, 350);
+                bs_next_repeat = now + std::chrono::milliseconds(360);
+            } else if (now >= bs_next_repeat) {
+                send_key(KEY_BACKSPACE, false);
+                send_haptic(0, 120);
+                bs_next_repeat = now + std::chrono::milliseconds(70);
+            }
+        } else {
+            bs_holding = false;
+        }
+
+        // D-Pad / Left Stick navigation
+        const int dx = ((b & deckglide::OSK_BTN_DPAD_RIGHT) || frm.lstick_x >  14000 ? 1 : 0) -
+                       ((b & deckglide::OSK_BTN_DPAD_LEFT)  || frm.lstick_x < -14000 ? 1 : 0);
+        const int dy = ((b & deckglide::OSK_BTN_DPAD_DOWN)  || frm.lstick_y < -14000 ? 1 : 0) -
+                       ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
+
+        auto step_focus = [&](int sx, int sy) {
+            const auto& rows = deckglide::osk::keyboard_rows();
+            const int nrows = static_cast<int>(rows.size());
+            if (sy != 0) {
+                int old_idx = find_key_idx(focus_row, focus_col);
+                double old_center = keys[old_idx].x + keys[old_idx].w * 0.5;
+                focus_row = (focus_row + sy + nrows) % nrows;
+                // Pick key in new row closest to old horizontal center
+                int best_col = 0;
+                double best_dist = 1e9;
+                for (const auto& kr : keys) {
+                    if (kr.row != focus_row) continue;
+                    double d = std::abs((kr.x + kr.w * 0.5) - old_center);
+                    if (d < best_dist) { best_dist = d; best_col = kr.col; }
+                }
+                focus_col = best_col;
+            }
+            if (sx != 0) {
+                int ncols = static_cast<int>(rows[focus_row].size());
+                focus_col = (focus_col + sx + ncols) % ncols;
+            }
+            send_haptic(1, 90);
+            needs_redraw = true;
+        };
+
+        if (dx != 0 || dy != 0) {
+            if (dx != nav_dir_x || dy != nav_dir_y) {
+                nav_dir_x = dx; nav_dir_y = dy;
+                step_focus(dx, dy);
+                nav_next_repeat = now + std::chrono::milliseconds(300);
+            } else if (now >= nav_next_repeat) {
+                step_focus(dx, dy);
+                nav_next_repeat = now + std::chrono::milliseconds(85);
+            }
+        } else {
+            nav_dir_x = nav_dir_y = 0;
+        }
+
+        // A -> Type D-pad focused key
+        if (rising(deckglide::OSK_BTN_A)) {
+            trigger_key(find_key_idx(focus_row, focus_col), 0);
+        }
+
+        // Dual Trackpad Typing (scaled by configurable osk_pad_dpi for effortless corner reach)
+        const double kPadSpan = 32767.0 / std::clamp(pad_dpi, 1.0, 3.0);
+        const bool lt = (b & deckglide::OSK_BTN_LPAD_TOUCH) != 0;
+        if (lt) {
+            double nx = std::clamp((static_cast<double>(frm.lpad_x) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
+            double ny = std::clamp((-static_cast<double>(frm.lpad_y) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
+            lpad_cx = grid_x + nx * (grid_w * 0.55);
+            lpad_cy = grid_y + ny * grid_h;
+            int hit = deckglide::osk::hit_test(keys, lpad_cx, lpad_cy);
+            if (hit != lpad_key && hit >= 0) send_haptic(1, 75);
+            lpad_key = hit;
+            lpad_active = true;
+            needs_redraw = true;
+        } else if (lpad_active) {
+            lpad_active = false;
+            lpad_key = -1;
+            needs_redraw = true;
+        }
+
+        const bool rt = (b & deckglide::OSK_BTN_RPAD_TOUCH) != 0;
+        if (rt) {
+            double nx = std::clamp((static_cast<double>(frm.rpad_x) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
+            double ny = std::clamp((-static_cast<double>(frm.rpad_y) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
+            rpad_cx = grid_x + grid_w * 0.45 + nx * (grid_w * 0.55);
+            rpad_cy = grid_y + ny * grid_h;
+            int hit = deckglide::osk::hit_test(keys, rpad_cx, rpad_cy);
+            if (hit != rpad_key && hit >= 0) send_haptic(0, 75);
+            rpad_key = hit;
+            rpad_active = true;
+            needs_redraw = true;
+        } else if (rpad_active) {
+            rpad_active = false;
+            rpad_key = -1;
+            needs_redraw = true;
+        }
+
+        // Left pad press / L2 types left cursor key (or Backspace if left pad not touched)
+        if (rising(deckglide::OSK_BTN_LPAD_PRESS) || rising(deckglide::OSK_BTN_L2)) {
+            if (lpad_active && lpad_key >= 0) {
+                trigger_key(lpad_key, 1);
+            } else if (rising(deckglide::OSK_BTN_L2)) {
+                send_key(KEY_BACKSPACE, false);
+                send_haptic(1, 350);
+            }
+        }
+        // Right pad press / R2 types right cursor key (or Enter if right pad not touched)
+        if (rising(deckglide::OSK_BTN_RPAD_PRESS) || rising(deckglide::OSK_BTN_R2)) {
+            if (rpad_active && rpad_key >= 0) {
+                trigger_key(rpad_key, 0);
+            } else if (rising(deckglide::OSK_BTN_R2)) {
+                send_key(KEY_ENTER, false);
+                send_haptic(0, 450);
+            }
+        }
+
+        prev_btns = b;
+    }
+
+    void render() {
+        if (!configured || !shm || !surface) return;
+        ShmBuffer* sb = !buffers[0].busy ? &buffers[0] : (!buffers[1].busy ? &buffers[1] : nullptr);
+        if (!sb) return;
+        if (!sb->buffer || sb->width != width || sb->height != height) {
+            if (!alloc_shm_buffer(shm, *sb, width, height)) return;
+        }
+
+        cairo_surface_t* cs = cairo_image_surface_create_for_data(
+            static_cast<unsigned char*>(sb->data), CAIRO_FORMAT_ARGB32, width, height, width * 4);
+        cairo_t* cr = cairo_create(cs);
+
+        // Background
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba(cr, 0.075, 0.09, 0.12, 0.96);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+        // Subtle accent border on edge facing desktop
+        cairo_set_source_rgba(cr, 0.22, 0.71, 1.0, 0.55);
+        cairo_rectangle(cr, 0, top_anchored ? (height - 2) : 0, width, 2);
+        cairo_fill(cr);
+
+        const auto now = Clock::now();
+        if (flash_key >= 0 && now >= flash_until) flash_key = -1;
+
+        const int focused_idx = find_key_idx(focus_row, focus_col);
+        const bool upper = shift_once || caps_lock;
+
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+
+        for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
+            const auto& kr = keys[i];
+            const auto* kd = kr.def;
+            const bool is_flash = (i == flash_key);
+            const bool is_pad_hover = (i == lpad_key || i == rpad_key);
+            const bool is_focus = (i == focused_idx && !lpad_active && !rpad_active);
+            const bool is_active_mod =
+                (kd->special == deckglide::osk::SpecialKey::SHIFT && (shift_once || caps_lock)) ||
+                (kd->special == deckglide::osk::SpecialKey::SYMBOLS && symbols);
+
+            // Key fill
+            draw_rounded_rect(cr, kr.x, kr.y, kr.w, kr.h, 8.0);
+            if (is_flash) {
+                cairo_set_source_rgba(cr, 0.22, 0.72, 1.0, 0.95);
+            } else if (is_active_mod) {
+                cairo_set_source_rgba(cr, 0.10, 0.56, 0.95, 0.90);
+            } else if (is_pad_hover) {
+                cairo_set_source_rgba(cr, 0.23, 0.35, 0.48, 0.98);
+            } else if (is_focus) {
+                cairo_set_source_rgba(cr, 0.22, 0.32, 0.44, 0.98);
+            } else if (kd->is_mod) {
+                cairo_set_source_rgba(cr, 0.125, 0.15, 0.195, 0.98);
+            } else {
+                cairo_set_source_rgba(cr, 0.17, 0.20, 0.255, 0.98);
+            }
+            cairo_fill_preserve(cr);
+
+            // Key border
+            if (is_focus || is_pad_hover) {
+                cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, 0.95);
+                cairo_set_line_width(cr, 2.2);
+            } else {
+                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.08);
+                cairo_set_line_width(cr, 1.0);
+            }
+            cairo_stroke(cr);
+
+            // Label (or crisp Cairo vector arrows for arrow keys — zero font fallback issues)
+            const char* lbl = symbols ? kd->sym : (upper ? kd->upper : kd->lower);
+            if (kd->special == deckglide::osk::SpecialKey::SHIFT && caps_lock) lbl = "CAPS";
+
+            if (is_flash) cairo_set_source_rgb(cr, 0.05, 0.08, 0.12);
+            else          cairo_set_source_rgb(cr, 0.93, 0.95, 0.98);
+
+            if (kd->code == KEY_LEFT || kd->code == KEY_RIGHT ||
+                kd->code == KEY_UP   || kd->code == KEY_DOWN) {
+                const double cx = kr.x + kr.w * 0.5;
+                const double cy = kr.y + kr.h * 0.5;
+                const double s = 7.0;
+                cairo_new_path(cr);
+                if (kd->code == KEY_LEFT) {
+                    cairo_move_to(cr, cx - s, cy);
+                    cairo_line_to(cr, cx + s * 0.7, cy - s * 0.85);
+                    cairo_line_to(cr, cx + s * 0.7, cy + s * 0.85);
+                } else if (kd->code == KEY_RIGHT) {
+                    cairo_move_to(cr, cx + s, cy);
+                    cairo_line_to(cr, cx - s * 0.7, cy - s * 0.85);
+                    cairo_line_to(cr, cx - s * 0.7, cy + s * 0.85);
+                } else if (kd->code == KEY_UP) {
+                    cairo_move_to(cr, cx, cy - s);
+                    cairo_line_to(cr, cx - s * 0.85, cy + s * 0.7);
+                    cairo_line_to(cr, cx + s * 0.85, cy + s * 0.7);
+                } else {
+                    cairo_move_to(cr, cx, cy + s);
+                    cairo_line_to(cr, cx - s * 0.85, cy - s * 0.7);
+                    cairo_line_to(cr, cx + s * 0.85, cy - s * 0.7);
+                }
+                cairo_close_path(cr);
+                cairo_fill(cr);
+            } else {
+                cairo_set_font_size(cr, std::strlen(lbl) > 2 ? 15.0 : 20.0);
+                cairo_text_extents_t ext{};
+                cairo_text_extents(cr, lbl, &ext);
+                double tx = kr.x + (kr.w - ext.width) * 0.5 - ext.x_bearing;
+                double ty = kr.y + (kr.h - ext.height) * 0.5 - ext.y_bearing;
+                cairo_move_to(cr, tx, ty);
+                cairo_show_text(cr, lbl);
+            }
+
+            // Draw Steam Deck-style controller button badge in the top-right corner of the key
+            if (kd->badge) {
+                cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+                cairo_set_font_size(cr, 10.5);
+                cairo_text_extents_t bext{};
+                cairo_text_extents(cr, kd->badge, &bext);
+                const bool single_char = (std::strlen(kd->badge) == 1);
+                const double bh = 18.0;
+                const double bw = single_char ? bh : std::max(24.0, bext.width + 10.0);
+                const double bx = kr.x + kr.w - bw - 6.0;
+                const double by = kr.y + 5.0;
+
+                draw_rounded_rect(cr, bx, by, bw, bh, single_char ? (bh * 0.5) : 5.0);
+                cairo_set_source_rgba(cr, 0.88, 0.92, 0.96, is_flash ? 0.35 : 0.90);
+                cairo_fill(cr);
+
+                cairo_set_source_rgb(cr, 0.08, 0.10, 0.14);
+                cairo_move_to(cr, bx + (bw - bext.width) * 0.5 - bext.x_bearing,
+                              by + (bh - bext.height) * 0.5 - bext.y_bearing);
+                cairo_show_text(cr, kd->badge);
+            }
+        }
+
+        // Draw top Glide Suggestion strip
+        if (!suggestions.empty()) {
+            const int n = static_cast<int>(suggestions.size());
+            const double pill_w = 170.0;
+            const double pill_h = 28.0;
+            const double gap = 12.0;
+            const double total_w = n * pill_w + (n - 1) * gap;
+            const double start_x = (width - total_w) * 0.5;
+            cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 15.0);
+            for (int i = 0; i < n; ++i) {
+                double px = start_x + i * (pill_w + gap);
+                double py = 8.0;
+                draw_rounded_rect(cr, px, py, pill_w, pill_h, 14.0);
+                if (i == 0) cairo_set_source_rgba(cr, 0.14, 0.45, 0.72, 0.85);
+                else        cairo_set_source_rgba(cr, 0.16, 0.19, 0.25, 0.95);
+                cairo_fill_preserve(cr);
+                cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, i == 0 ? 0.8 : 0.25);
+                cairo_set_line_width(cr, 1.2);
+                cairo_stroke(cr);
+
+                const char* w = suggestions[i].c_str();
+                cairo_text_extents_t wext{};
+                cairo_text_extents(cr, w, &wext);
+                cairo_set_source_rgb(cr, 0.94, 0.96, 0.99);
+                cairo_move_to(cr, px + (pill_w - wext.width) * 0.5 - wext.x_bearing,
+                              py + (pill_h - wext.height) * 0.5 - wext.y_bearing);
+                cairo_show_text(cr, w);
+            }
+        } else {
+            cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, 12.5);
+            const char* hint = "DeckGlide OSK  |  Dual Trackpads  |  Glide / Tap Touchscreen";
+            cairo_text_extents_t hext{};
+            cairo_text_extents(cr, hint, &hext);
+            cairo_set_source_rgba(cr, 0.52, 0.60, 0.70, 0.85);
+            cairo_move_to(cr, (width - hext.width) * 0.5, 25.0);
+            cairo_show_text(cr, hint);
+        }
+
+        // Draw glowing glide-typing trail ribbon
+        if (glide_active && glide_len >= 28.0 && glide_trail.size() >= 2) {
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            const size_t total = glide_trail.size();
+            const size_t start_i = (total > 32) ? (total - 32) : 0;
+            for (size_t i = start_i + 1; i < total; ++i) {
+                double t = static_cast<double>(i - start_i) / static_cast<double>(total - start_i);
+                cairo_set_source_rgba(cr, 0.25, 0.82, 1.0, 0.20 + 0.75 * t);
+                cairo_set_line_width(cr, 2.0 + 7.0 * t);
+                cairo_move_to(cr, glide_trail[i - 1].x, glide_trail[i - 1].y);
+                cairo_line_to(cr, glide_trail[i].x, glide_trail[i].y);
+                cairo_stroke(cr);
+            }
+        }
+
+        // Draw glowing dual-trackpad thumb cursors
+        auto draw_thumb = [&](double cx, double cy) {
+            cairo_pattern_t* grad = cairo_pattern_create_radial(cx, cy, 2.0, cx, cy, 24.0);
+            cairo_pattern_add_color_stop_rgba(grad, 0.0, 0.35, 0.85, 1.0, 0.85);
+            cairo_pattern_add_color_stop_rgba(grad, 0.5, 0.20, 0.70, 1.0, 0.30);
+            cairo_pattern_add_color_stop_rgba(grad, 1.0, 0.20, 0.70, 1.0, 0.0);
+            cairo_set_source(cr, grad);
+            cairo_arc(cr, cx, cy, 24.0, 0, 2 * 3.14159265358979323846);
+            cairo_fill(cr);
+            cairo_pattern_destroy(grad);
+
+            cairo_set_source_rgba(cr, 0.90, 0.98, 1.0, 0.95);
+            cairo_arc(cr, cx, cy, 6.0, 0, 2 * 3.14159265358979323846);
+            cairo_fill(cr);
+        };
+        if (lpad_active) draw_thumb(lpad_cx, lpad_cy);
+        if (rpad_active) draw_thumb(rpad_cx, rpad_cy);
+
+        cairo_destroy(cr);
+        cairo_surface_destroy(cs);
+
+        sb->busy = true;
+        wl_surface_attach(surface, sb->buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, width, height);
+        wl_surface_commit(surface);
+        wl_display_flush(display);
+        needs_redraw = false;
+    }
+};
+
+// ---------------- Wayland Listeners ----------------
+
+void touch_down(void* data, wl_touch*, uint32_t, uint32_t, wl_surface*, int32_t id,
+                wl_fixed_t x, wl_fixed_t y) {
+    auto* app = static_cast<OskApp*>(data);
+    if (app->active_touch_id < 0) {
+        app->active_touch_id = id;
+        app->begin_glide(wl_fixed_to_double(x), wl_fixed_to_double(y));
+    }
+}
+void touch_up(void* data, wl_touch*, uint32_t, uint32_t, int32_t id) {
+    auto* app = static_cast<OskApp*>(data);
+    if (app->active_touch_id == id) {
+        double lx = app->glide_trail.empty() ? -1.0 : app->glide_trail.back().x;
+        double ly = app->glide_trail.empty() ? -1.0 : app->glide_trail.back().y;
+        app->end_glide(lx, ly);
+        app->active_touch_id = -1;
+    }
+}
+void touch_motion(void* data, wl_touch*, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    auto* app = static_cast<OskApp*>(data);
+    if (app->active_touch_id == id) {
+        app->update_glide(wl_fixed_to_double(x), wl_fixed_to_double(y));
+    }
+}
+void touch_frame(void*, wl_touch*) {}
+void touch_cancel(void* data, wl_touch*) {
+    auto* app = static_cast<OskApp*>(data);
+    app->active_touch_id = -1;
+    app->glide_active = false;
+    app->glide_trail.clear();
+    app->needs_redraw = true;
+}
+
+const wl_touch_listener kTouchListener = {
+    touch_down, touch_up, touch_motion, touch_frame, touch_cancel, nullptr, nullptr
+};
+
+void ptr_enter(void* data, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) {
+    auto* app = static_cast<OskApp*>(data);
+    app->ptr_x = wl_fixed_to_double(x);
+    app->ptr_y = wl_fixed_to_double(y);
+}
+void ptr_leave(void* data, wl_pointer*, uint32_t, wl_surface*) {
+    auto* app = static_cast<OskApp*>(data);
+    app->ptr_x = app->ptr_y = -1;
+    if (app->ptr_dragging) {
+        app->ptr_dragging = false;
+        app->glide_active = false;
+        app->glide_trail.clear();
+        app->needs_redraw = true;
+    }
+}
+void ptr_motion(void* data, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+    auto* app = static_cast<OskApp*>(data);
+    app->ptr_x = wl_fixed_to_double(x);
+    app->ptr_y = wl_fixed_to_double(y);
+    if (app->ptr_dragging) {
+        app->update_glide(app->ptr_x, app->ptr_y);
+    }
+}
+void ptr_button(void* data, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+    auto* app = static_cast<OskApp*>(data);
+    if (button == BTN_LEFT) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            app->ptr_dragging = true;
+            app->begin_glide(app->ptr_x, app->ptr_y);
+        } else if (state == WL_POINTER_BUTTON_STATE_RELEASED && app->ptr_dragging) {
+            app->ptr_dragging = false;
+            app->end_glide(app->ptr_x, app->ptr_y);
+        }
+    }
+}
+void ptr_axis(void*, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) {}
+void ptr_frame(void*, wl_pointer*) {}
+void ptr_axis_source(void*, wl_pointer*, uint32_t) {}
+void ptr_axis_stop(void*, wl_pointer*, uint32_t, uint32_t) {}
+void ptr_axis_discrete(void*, wl_pointer*, uint32_t, int32_t) {}
+
+const wl_pointer_listener kPointerListener = {
+    .enter                   = ptr_enter,
+    .leave                   = ptr_leave,
+    .motion                  = ptr_motion,
+    .button                  = ptr_button,
+    .axis                    = ptr_axis,
+    .frame                   = ptr_frame,
+    .axis_source             = ptr_axis_source,
+    .axis_stop               = ptr_axis_stop,
+    .axis_discrete           = ptr_axis_discrete,
+    .axis_value120           = nullptr,
+    .axis_relative_direction = nullptr,
+    .warp                    = nullptr,
+};
+
+void seat_caps(void* data, wl_seat* seat, uint32_t caps) {
+    auto* app = static_cast<OskApp*>(data);
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !app->touch) {
+        app->touch = wl_seat_get_touch(seat);
+        wl_touch_add_listener(app->touch, &kTouchListener, app);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
+        app->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(app->pointer, &kPointerListener, app);
+    }
+}
+void seat_name(void*, wl_seat*, const char*) {}
+
+const wl_seat_listener kSeatListener = { seat_caps, seat_name };
+
+void layer_configure(void* data, zwlr_layer_surface_v1* ls, uint32_t serial, uint32_t w, uint32_t h) {
+    auto* app = static_cast<OskApp*>(data);
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (w > 0) app->width = static_cast<int>(w);
+    if (h > 0) app->height = static_cast<int>(h);
+    app->configured = true;
+    app->rebuild_layout();
+}
+void layer_closed(void*, zwlr_layer_surface_v1*) {
+    g_running = false;
+}
+
+const zwlr_layer_surface_v1_listener kLayerListener = { layer_configure, layer_closed };
+
+void registry_global(void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+    auto* app = static_cast<OskApp*>(data);
+    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+        app->compositor = static_cast<wl_compositor*>(wl_registry_bind(reg, name, &wl_compositor_interface, std::min(ver, 4u)));
+    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+        app->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+    } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+        app->seat = static_cast<wl_seat*>(wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 5u)));
+        wl_seat_add_listener(app->seat, &kSeatListener, app);
+    } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+        app->layer_shell = static_cast<zwlr_layer_shell_v1*>(wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, 1));
+    }
+}
+void registry_remove(void*, wl_registry*, uint32_t) {}
+
+const wl_registry_listener kRegistryListener = { registry_global, registry_remove };
+
+} // namespace
+
+int main() {
+    install_signals();
+
+    OskApp app;
+    const auto cfg = deckglide::load_config(deckglide::default_config_path());
+    app.height         = cfg.osk_height;
+    app.exclusive_zone = cfg.osk_exclusive_zone;
+    app.pad_dpi        = cfg.osk_pad_dpi;
+    app.glide_engine.load_dictionary();
+    app.display = wl_display_connect(nullptr);
+    if (!app.display) {
+        std::cerr << "[deckglide-osk] failed to connect to Wayland display\n";
+        return 1;
+    }
+
+    app.registry = wl_display_get_registry(app.display);
+    wl_registry_add_listener(app.registry, &kRegistryListener, &app);
+    wl_display_roundtrip(app.display);
+
+    if (!app.compositor || !app.shm || !app.layer_shell) {
+        std::cerr << "[deckglide-osk] compositor missing required Wayland globals (wlr-layer-shell)\n";
+        return 1;
+    }
+
+    app.surface = wl_compositor_create_surface(app.compositor);
+    app.layer_surf = zwlr_layer_shell_v1_get_layer_surface(
+        app.layer_shell, app.surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "deckglide-osk");
+
+    zwlr_layer_surface_v1_set_size(app.layer_surf, 0, static_cast<uint32_t>(app.height));
+    zwlr_layer_surface_v1_set_anchor(app.layer_surf,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.exclusive_zone ? app.height : 0);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(app.layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_add_listener(app.layer_surf, &kLayerListener, &app);
+    wl_surface_commit(app.surface);
+    wl_display_roundtrip(app.display);
+
+    // Connect to deckglide daemon IPC for dual-trackpad & gamepad input + haptics
+    if (!app.ipc.connect_daemon()) {
+        std::cerr << "[deckglide-osk] warning: could not connect to deckglide.sock (touch/mouse only)\n";
+    }
+
+    const int wl_fd = wl_display_get_fd(app.display);
+    while (g_running) {
+        if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
+            app.flash_key = -1;
+            app.needs_redraw = true;
+        }
+        if (app.needs_redraw) {
+            app.render();
+        }
+
+        while (wl_display_prepare_read(app.display) != 0) {
+            if (wl_display_dispatch_pending(app.display) < 0) {
+                g_running = false;
+                break;
+            }
+        }
+        if (!g_running) break;
+
+        if (wl_display_flush(app.display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(app.display);
+            g_running = false;
+            break;
+        }
+
+        pollfd pfds[2]{};
+        pfds[0].fd = wl_fd;
+        pfds[0].events = POLLIN;
+        int nfds = 1;
+        if (app.ipc.is_connected()) {
+            pfds[1].fd = app.ipc.fd();
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
+
+        const int timeout_ms = (app.flash_key >= 0 || app.bs_holding || app.nav_dir_x || app.nav_dir_y) ? 16 : 100;
+        int pr = ::poll(pfds, nfds, timeout_ms);
+        if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
+            wl_display_cancel_read(app.display);
+            g_running = false;
+            break;
+        }
+        if (pr > 0 && (pfds[0].revents & POLLIN)) {
+            if (wl_display_read_events(app.display) < 0 ||
+                wl_display_dispatch_pending(app.display) < 0) {
+                g_running = false;
+                break;
+            }
+        } else {
+            wl_display_cancel_read(app.display);
+        }
+
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            deckglide::OskInputFrame frm{};
+            int rc = app.ipc.recv_latest(frm);
+            if (rc > 0) {
+                app.handle_ipc_frame(frm);
+            } else if (rc < 0) {
+                g_running = false;
+            }
+        }
+    }
+
+    if (app.ipc.is_connected()) {
+        deckglide::OskCommand close_cmd{};
+        close_cmd.type = deckglide::OskCmdType::CLOSE;
+        app.ipc.send_cmd(close_cmd);
+        app.ipc.disconnect();
+    }
+
+    app.buffers[0].destroy();
+    app.buffers[1].destroy();
+    if (app.layer_surf)  zwlr_layer_surface_v1_destroy(app.layer_surf);
+    if (app.surface)     wl_surface_destroy(app.surface);
+    if (app.touch)       wl_touch_destroy(app.touch);
+    if (app.pointer)     wl_pointer_destroy(app.pointer);
+    if (app.seat)        wl_seat_destroy(app.seat);
+    if (app.layer_shell) zwlr_layer_shell_v1_destroy(app.layer_shell);
+    if (app.shm)         wl_shm_destroy(app.shm);
+    if (app.compositor)  wl_compositor_destroy(app.compositor);
+    if (app.registry)    wl_registry_destroy(app.registry);
+    if (app.display)     wl_display_disconnect(app.display);
+    return 0;
+}

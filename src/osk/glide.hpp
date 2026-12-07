@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "layout.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace deckglide::osk {
+
+struct Pt {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+inline uint16_t ascii_letter_to_keycode(char c) {
+    static constexpr uint16_t kMap[26] = {
+        KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+        KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+        KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
+    };
+    if (c >= 'a' && c <= 'z') return kMap[c - 'a'];
+    if (c >= 'A' && c <= 'Z') return kMap[c - 'A'];
+    return 0;
+}
+
+class GlideEngine {
+public:
+    static constexpr int kSamples = 20;
+
+    bool load_dictionary() {
+        words_.clear();
+        std::unordered_set<std::string> seen;
+        auto load_file = [&](const std::filesystem::path& p) -> bool {
+            std::ifstream in(p);
+            if (!in) return false;
+            std::string w;
+            size_t before = words_.size();
+            while (std::getline(in, w)) {
+                while (!w.empty() && std::isspace(static_cast<unsigned char>(w.back()))) w.pop_back();
+                if (w.size() < 2 || w.size() > 24) continue;
+                bool ok = true;
+                for (char& ch : w) {
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                    if (ch < 'a' || ch > 'z') { ok = false; break; }
+                }
+                if (ok && seen.insert(w).second) words_.push_back(std::move(w));
+            }
+            return words_.size() > before;
+        };
+
+        // Load personal user_words.txt first so custom words get top frequency priority
+        if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+            load_file(std::filesystem::path(xdg) / "deckglide/user_words.txt");
+        } else if (const char* home = std::getenv("HOME"); home && *home) {
+            load_file(std::filesystem::path(home) / ".config/deckglide/user_words.txt");
+        }
+
+        std::vector<std::filesystem::path> candidates;
+        if (const char* home = std::getenv("HOME"); home && *home) {
+            candidates.push_back(std::filesystem::path(home) / ".local/share/deckglide/words.txt");
+        }
+        candidates.push_back("data/words.txt");
+        candidates.push_back("/usr/share/deckglide/words.txt");
+
+        for (const auto& p : candidates) {
+            if (load_file(p)) return true;
+        }
+        return !words_.empty();
+    }
+
+    void update_key_centers(const std::vector<KeyRect>& rects) {
+        has_letter_.fill(false);
+        double w_sum = 0.0;
+        int w_cnt = 0;
+        for (const auto& r : rects) {
+            if (!r.def || !r.def->lower || r.def->lower[0] == '\0' || r.def->lower[1] != '\0') continue;
+            char c = r.def->lower[0];
+            if (c >= 'a' && c <= 'z') {
+                letter_pos_[c - 'a'] = {r.x + r.w * 0.5, r.y + r.h * 0.5};
+                has_letter_[c - 'a'] = true;
+                w_sum += r.w;
+                ++w_cnt;
+            }
+        }
+        avg_key_w_ = (w_cnt > 0) ? (w_sum / w_cnt) : 90.0;
+    }
+
+    std::vector<std::string> match(const std::vector<Pt>& raw_path, int top_n = 3) const {
+        if (top_n <= 0 || words_.empty() || raw_path.size() < 2) return {};
+
+        std::array<Pt, kSamples> user_pts{};
+        resample(raw_path, user_pts);
+
+        const Pt start = raw_path.front();
+        const Pt end   = raw_path.back();
+        const double endpoint_lim = avg_key_w_ * 1.65;
+
+        struct Scored {
+            double score;
+            size_t idx;
+        };
+        std::vector<Scored> best;
+        best.reserve(static_cast<size_t>(top_n) + 1);
+
+        std::vector<Pt> word_poly;
+        word_poly.reserve(24);
+        std::array<Pt, kSamples> word_pts{};
+
+        for (size_t i = 0; i < words_.size(); ++i) {
+            const std::string& w = words_[i];
+            const int c0 = w.front() - 'a';
+            const int c1 = w.back()  - 'a';
+            if (!has_letter_[c0] || !has_letter_[c1]) continue;
+
+            const double d_start = dist(start, letter_pos_[c0]);
+            const double d_end   = dist(end,   letter_pos_[c1]);
+            if (d_start > endpoint_lim || d_end > endpoint_lim) continue;
+
+            // Build deduplicated letter-center polyline
+            word_poly.clear();
+            char prev = 0;
+            for (char ch : w) {
+                if (ch == prev) continue;
+                prev = ch;
+                if (!has_letter_[ch - 'a']) { word_poly.clear(); break; }
+                word_poly.push_back(letter_pos_[ch - 'a']);
+            }
+            if (word_poly.empty()) continue;
+
+            resample(word_poly, word_pts);
+
+            double shape_err = 0.0;
+            for (int s = 0; s < kSamples; ++s) {
+                shape_err += dist(user_pts[s], word_pts[s]);
+            }
+            shape_err /= static_cast<double>(kSamples);
+
+            // Combine geometric path distance + endpoint accuracy + mild frequency bias
+            const double freq_penalty = std::log1p(static_cast<double>(i)) * (avg_key_w_ * 0.055);
+            const double total = shape_err + 0.45 * (d_start + d_end) + freq_penalty;
+
+            if (static_cast<int>(best.size()) < top_n || total < best.back().score) {
+                best.push_back({total, i});
+                std::sort(best.begin(), best.end(),
+                          [](const Scored& a, const Scored& b) { return a.score < b.score; });
+                if (static_cast<int>(best.size()) > top_n) best.pop_back();
+            }
+        }
+
+        std::vector<std::string> out;
+        out.reserve(best.size());
+        for (const auto& s : best) out.push_back(words_[s.idx]);
+        return out;
+    }
+
+private:
+    static double dist(const Pt& a, const Pt& b) {
+        return std::hypot(a.x - b.x, a.y - b.y);
+    }
+
+    static void resample(const std::vector<Pt>& in, std::array<Pt, kSamples>& out) {
+        if (in.size() == 1) {
+            out.fill(in[0]);
+            return;
+        }
+        double total_len = 0.0;
+        for (size_t i = 1; i < in.size(); ++i) total_len += dist(in[i - 1], in[i]);
+        if (total_len < 1e-6) {
+            out.fill(in[0]);
+            return;
+        }
+
+        const double step = total_len / static_cast<double>(kSamples - 1);
+        out[0] = in[0];
+        size_t seg = 1;
+        double acc = 0.0;
+        Pt prev = in[0];
+
+        for (int k = 1; k < kSamples - 1; ++k) {
+            const double target = step * k;
+            while (seg < in.size()) {
+                double d = dist(prev, in[seg]);
+                if (acc + d >= target && d > 1e-9) {
+                    double t = (target - acc) / d;
+                    Pt p{prev.x + t * (in[seg].x - prev.x), prev.y + t * (in[seg].y - prev.y)};
+                    out[k] = p;
+                    prev = p;
+                    acc = target;
+                    break;
+                }
+                acc += d;
+                prev = in[seg];
+                ++seg;
+            }
+            if (seg >= in.size()) out[k] = in.back();
+        }
+        out[kSamples - 1] = in.back();
+    }
+
+    std::vector<std::string> words_;
+    std::array<Pt, 26> letter_pos_{};
+    std::array<bool, 26> has_letter_{};
+    double avg_key_w_ = 90.0;
+};
+
+} // namespace deckglide::osk

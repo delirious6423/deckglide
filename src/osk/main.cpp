@@ -189,8 +189,10 @@ struct OskApp {
     uint32_t prev_btns = 0;
     bool     first_frame = true;
     int      nav_dir_x = 0, nav_dir_y = 0;
+    bool     nav_wait_release = false;
     Clock::time_point nav_next_repeat{};
     bool     bs_holding = false;
+    bool     bs_wait_release = false;
     Clock::time_point bs_next_repeat{};
 
     deckglide::OskClient ipc;
@@ -424,8 +426,18 @@ struct OskApp {
         const auto now = Clock::now();
         const uint32_t b = frm.buttons;
         if (first_frame) {
-            // Sync initial held buttons (e.g. X that opened the keyboard) so they don't misfire
+            // Sync initial held buttons AND seed level-based repeat states (Backspace on X,
+            // D-pad/stick navigation) so buttons already held at open only act after release + fresh press.
             prev_btns = b;
+            bs_holding = (b & deckglide::OSK_BTN_X) != 0;
+            bs_wait_release = bs_holding;
+            bs_next_repeat = now + std::chrono::milliseconds(360);
+            nav_dir_x = ((b & deckglide::OSK_BTN_DPAD_RIGHT) || frm.lstick_x >  14000 ? 1 : 0) -
+                        ((b & deckglide::OSK_BTN_DPAD_LEFT)  || frm.lstick_x < -14000 ? 1 : 0);
+            nav_dir_y = ((b & deckglide::OSK_BTN_DPAD_DOWN)  || frm.lstick_y < -14000 ? 1 : 0) -
+                        ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
+            nav_wait_release = (nav_dir_x != 0 || nav_dir_y != 0);
+            nav_next_repeat = now + std::chrono::milliseconds(300);
             first_frame = false;
             return;
         }
@@ -460,7 +472,9 @@ struct OskApp {
 
         // X -> Backspace with hold-to-repeat
         if (b & deckglide::OSK_BTN_X) {
-            if (!bs_holding) {
+            if (bs_wait_release) {
+                // Still held from opening the keyboard; require release + fresh press
+            } else if (!bs_holding) {
                 bs_holding = true;
                 clear_suggestions();
                 send_key(KEY_BACKSPACE, false);
@@ -473,6 +487,7 @@ struct OskApp {
             }
         } else {
             bs_holding = false;
+            bs_wait_release = false;
         }
 
         // D-Pad / Left Stick navigation
@@ -507,7 +522,9 @@ struct OskApp {
         };
 
         if (dx != 0 || dy != 0) {
-            if (dx != nav_dir_x || dy != nav_dir_y) {
+            if (nav_wait_release) {
+                // Still held from opening the keyboard; require neutral + fresh press
+            } else if (dx != nav_dir_x || dy != nav_dir_y) {
                 nav_dir_x = dx; nav_dir_y = dy;
                 step_focus(dx, dy);
                 nav_next_repeat = now + std::chrono::milliseconds(300);
@@ -517,6 +534,7 @@ struct OskApp {
             }
         } else {
             nav_dir_x = nav_dir_y = 0;
+            nav_wait_release = false;
         }
 
         // A -> Type D-pad focused key
@@ -1084,8 +1102,12 @@ const wl_pointer_listener kPointerListener = {
     .axis_stop               = ptr_axis_stop,
     .axis_discrete           = ptr_axis_discrete,
     .axis_value120           = nullptr,
+#ifdef WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION
     .axis_relative_direction = nullptr,
+#endif
+#ifdef WL_POINTER_WARP_SINCE_VERSION
     .warp                    = nullptr,
+#endif
 };
 
 void seat_caps(void* data, wl_seat* seat, uint32_t caps) {

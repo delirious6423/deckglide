@@ -77,6 +77,8 @@ struct Config {
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
+    bool   double_space_period = true;  // Double-tap Space within window inserts ". "
+    int    double_space_ms     = 350;   // Double-tap Space window in ms (100..1000)
     std::string osk_command =
         "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
     std::string osk_close_command =
@@ -181,6 +183,8 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "osk_split = false\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
         << "osk_auto_capitalize = " << (def.osk_auto_capitalize ? "true" : "false") << "\n"
+        << "double_space_period = " << (def.double_space_period ? "true" : "false") << "\n"
+        << "double_space_ms = " << def.double_space_ms << "\n"
         << "osk_command = " << def.osk_command << "\n"
         << "osk_close_command = " << def.osk_close_command << "\n\n"
         << "[Bindings]\n"
@@ -268,6 +272,8 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, cfg.osk_split);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, cfg.osk_auto_capitalize);
+            else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, cfg.double_space_period);
+            else if (key == "double_space_ms")     cfg.double_space_ms     = std::clamp(std::stoi(val), 100, 1000);
             else if (key == "osk_command")         cfg.osk_command         = val;
             else if (key == "osk_close_command")   cfg.osk_close_command   = val;
             else if (key == "dpad_up")             cfg.bind.dpad_up        = parse_action(val);

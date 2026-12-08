@@ -171,6 +171,9 @@ struct OskApp {
     bool symbols    = false;
     bool auto_capitalize = true;
     bool auto_shift_override = false;
+    bool double_space_period = true;
+    int  double_space_ms = 350;
+    deckglide::osk::DoubleSpaceTracker double_space;
     Clock::time_point last_shift_tap{};
 
     // Dual trackpad cursors, click-freeze stabilization, & press-and-glide state
@@ -282,6 +285,7 @@ struct OskApp {
     }
 
     size_t type_word(const std::string& word, bool capitalize_first, bool all_caps) {
+        double_space.reset();
         size_t emitted = deckglide::osk::emit_word_with_space(
             word, capitalize_first, all_caps, history,
             [this](uint16_t code, bool shifted) { send_key(code, shifted); });
@@ -415,6 +419,21 @@ struct OskApp {
         ipc.send_cmd(cmd);
     }
 
+    void handle_explicit_space(Clock::time_point now) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()).count();
+        if (double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history)) {
+            send_key(KEY_BACKSPACE, false);
+            send_key(KEY_DOT, false);
+            send_key(KEY_SPACE, false);
+        } else {
+            send_key(KEY_SPACE, false);
+        }
+        if (shift_once) shift_once = false;
+        auto_shift_override = false;
+        refresh_smart_bar();
+    }
+
     void trigger_key(int idx, uint8_t haptic_pad = 0, bool emit_haptic = true) {
         if (idx < 0 || idx >= static_cast<int>(keys.size())) return;
         const auto* k = keys[idx].def;
@@ -448,6 +467,11 @@ struct OskApp {
                 break;
         }
 
+        if (!symbols && k->code == KEY_SPACE) {
+            handle_explicit_space(Clock::now());
+            return;
+        }
+        double_space.reset();
         if (symbols) {
             send_key(k->sym_code, k->sym_shift);
         } else {
@@ -489,8 +513,8 @@ struct OskApp {
         }
 
         // Shortcut buttons (matching Steam Deck OSK)
-        if (rising(deckglide::OSK_BTN_Y))       { clear_suggestions(); send_key(KEY_SPACE, false); send_haptic(0, 350); }
-        if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); send_key(KEY_ENTER, false); send_haptic(0, 450); }
+        if (rising(deckglide::OSK_BTN_Y))       { clear_suggestions(); handle_explicit_space(now); send_haptic(0, 350); }
+        if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); double_space.reset(); send_key(KEY_ENTER, false); send_haptic(0, 450); refresh_smart_bar(); }
         if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 350); }
         if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; needs_redraw = true; send_haptic(0, 300); }
         if (rising(deckglide::OSK_BTN_L1)) {
@@ -506,6 +530,7 @@ struct OskApp {
             } else if (!bs_holding) {
                 bs_holding = true;
                 clear_suggestions();
+                double_space.reset();
                 send_key(KEY_BACKSPACE, false);
                 send_haptic(0, 350);
                 bs_next_repeat = now + std::chrono::milliseconds(360);
@@ -787,8 +812,10 @@ struct OskApp {
                 trigger_key(lpad_key, 1);
             } else {
                 clear_suggestions();
+                double_space.reset();
                 send_key(KEY_BACKSPACE, false);
                 send_haptic(1, 350);
+                refresh_smart_bar();
             }
         }
         if (rising(deckglide::OSK_BTN_R2)) {
@@ -796,8 +823,10 @@ struct OskApp {
                 trigger_key(rpad_key, 0);
             } else {
                 clear_suggestions();
+                double_space.reset();
                 send_key(KEY_ENTER, false);
                 send_haptic(0, 450);
+                refresh_smart_bar();
             }
         }
 
@@ -1203,7 +1232,9 @@ int main() {
     app.pad_dpi          = cfg.osk_pad_dpi;
     app.lpad_click_force = cfg.lpad_click_force;
     app.rpad_click_force = cfg.rpad_click_force;
-    app.auto_capitalize  = cfg.osk_auto_capitalize;
+    app.auto_capitalize     = cfg.osk_auto_capitalize;
+    app.double_space_period = cfg.double_space_period;
+    app.double_space_ms     = cfg.double_space_ms;
     app.glide_engine.load_dictionary();
     app.display = wl_display_connect(nullptr);
     if (!app.display) {

@@ -277,6 +277,65 @@ void test_auto_shift() {
     check(is_effective_upper(false, false, true, false, h), "AutoShift: active when not overridden");
 }
 
+
+void test_double_space_period() {
+    using namespace deckglide::osk;
+    TypedHistory h;
+    DoubleSpaceTracker ds;
+    std::string out;
+    auto emit_key = [&](uint16_t code, bool shifted) {
+        h.record_key(code, shifted);
+        if (code == KEY_BACKSPACE) { if (!out.empty()) out.pop_back(); }
+        else { char c = keycode_to_ascii(code, shifted); if (c) out.push_back(c); }
+    };
+    auto tap_space = [&](int64_t ms) {
+        if (ds.on_explicit_space(ms, 350, true, h)) {
+            emit_key(KEY_BACKSPACE, false);
+            emit_key(KEY_DOT, false);
+            emit_key(KEY_SPACE, false);
+        } else {
+            emit_key(KEY_SPACE, false);
+        }
+    };
+
+    // Fast double-space -> ". "
+    for (char c : std::string("hello")) {
+        uint16_t code = 0; bool sh = false; ascii_to_key(c, code, sh);
+        ds.reset();
+        emit_key(code, sh);
+    }
+    tap_space(1000);
+    tap_space(1200);
+    check(out == "hello. ", "DoubleSpace: fast double-tap emits '. '");
+
+    // Slow double-space -> two spaces
+    h.clear(); out.clear(); ds.reset();
+    for (char c : std::string("hi")) {
+        uint16_t code = 0; bool sh = false; ascii_to_key(c, code, sh);
+        ds.reset();
+        emit_key(code, sh);
+    }
+    tap_space(1000);
+    tap_space(1500); // > 350ms
+    check(out == "hi  ", "DoubleSpace: slow taps emit two spaces");
+
+    // Interspersed key resets pending state
+    h.clear(); out.clear(); ds.reset();
+    emit_key(KEY_A, false);
+    tap_space(1000);
+    ds.reset();
+    emit_key(KEY_B, false);
+    tap_space(1100);
+    check(out == "a b ", "DoubleSpace: interspersed key resets timer");
+
+    // Programmatic space (reset) does NOT trigger on next explicit space
+    h.clear(); out.clear(); ds.reset();
+    emit_word_with_space("word", false, false, h, emit_key);
+    ds.reset();
+    tap_space(1100);
+    check(out == "word  ", "DoubleSpace: programmatic space does not arm double-space");
+}
+
 } // namespace
 
 int main() {
@@ -287,6 +346,7 @@ int main() {
     test_typed_history_and_smart_bar();
     test_suggestion_accept_trailing_space_and_clear();
     test_auto_shift();
+    test_double_space_period();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

@@ -378,4 +378,42 @@ inline bool is_effective_upper(bool shift_once, bool caps_lock, bool auto_cap_en
     return false;
 }
 
+
+// Double-tap Space -> ". " state machine.
+// Only EXPLICIT Space taps feed on_explicit_space(); programmatic spaces and any other key call reset().
+class DoubleSpaceTracker {
+public:
+    bool on_explicit_space(int64_t now_ms, int window_ms, bool enabled, const TypedHistory& history) {
+        if (!enabled || window_ms <= 0) {
+            armed_ = false;
+            return false;
+        }
+        const auto v = history.view();
+        if (armed_ && (now_ms - last_space_ms_) >= 0 && (now_ms - last_space_ms_) <= window_ms) {
+            if (v.size() >= 2 && v.back() == ' ' && is_word_tail(v[v.size() - 2])) {
+                armed_ = false;
+                return true;
+            }
+        }
+        if (!v.empty() && is_word_tail(v.back())) {
+            armed_ = true;
+            last_space_ms_ = now_ms;
+        } else {
+            armed_ = false;
+        }
+        return false;
+    }
+
+    void reset() { armed_ = false; }
+    bool is_armed() const { return armed_; }
+
+private:
+    static bool is_word_tail(char c) {
+        return c != ' ' && c != '.' && c != '!' && c != '?' && c != '\n' && c != '\t';
+    }
+
+    bool    armed_ = false;
+    int64_t last_space_ms_ = 0;
+};
+
 } // namespace deckglide::osk

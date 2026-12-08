@@ -416,4 +416,22 @@ private:
     int64_t last_space_ms_ = 0;
 };
 
+
+// Replays a saved LastCommit undo: sends committed_len backspaces, then re-emits previous_text.
+template <typename EmitFn>
+inline void apply_commit_undo(LastCommit& commit, EmitFn&& emit_fn) {
+    if (!commit.active) return;
+    for (size_t i = 0; i < commit.committed_len; ++i) {
+        emit_fn(KEY_BACKSPACE, false);
+    }
+    for (char ch : commit.previous_text) {
+        uint16_t code = 0;
+        bool shifted = false;
+        if (ascii_to_key(ch, code, shifted) && code != 0) {
+            emit_fn(code, shifted);
+        }
+    }
+    commit = {};
+}
+
 } // namespace deckglide::osk

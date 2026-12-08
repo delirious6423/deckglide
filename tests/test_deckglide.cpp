@@ -378,6 +378,33 @@ void test_prefix_completion() {
     check(eng.prefix_complete("xyz", 3).empty(), "Prefix: returns empty when no match");
 }
 
+
+void test_undo_commit_pill() {
+    using namespace deckglide::osk;
+    TypedHistory h;
+    std::string text;
+    auto emit = [&](uint16_t code, bool shifted) {
+        h.record_key(code, shifted);
+        if (code == KEY_BACKSPACE) { if (!text.empty()) text.pop_back(); }
+        else { char c = keycode_to_ascii(code, shifted); if (c) text.push_back(c); }
+    };
+
+    // Simulate prefix "Hel" accepted as "Hello "
+    for (char c : std::string("Hel")) {
+        uint16_t code = 0; bool sh = false; ascii_to_key(c, code, sh);
+        emit(code, sh);
+    }
+    for (int i = 0; i < 3; ++i) emit(KEY_BACKSPACE, false);
+    size_t n = emit_word_with_space("hello", true, false, h, emit);
+    LastCommit commit{true, n, "Hel"};
+    check(text == "Hello ", "Undo: text after prefix accept is 'Hello '");
+
+    // Tap undo -> restores "Hel"
+    apply_commit_undo(commit, emit);
+    check(text == "Hel", "Undo: tapping undo restores previous text 'Hel'");
+    check(!commit.active, "Undo: clears active flag after restoring");
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +418,7 @@ int main() {
     test_double_space_period();
     test_auto_correct_and_keep();
     test_prefix_completion();
+    test_undo_commit_pill();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

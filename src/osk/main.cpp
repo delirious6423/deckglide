@@ -324,8 +324,10 @@ struct OskApp {
             bool cap = false;
             bool all_caps = caps_lock;
             size_t del_count = last_glide_chars;
+            std::string prev_text;
             if (suggestions_from_prefix) {
                 const std::string partial = history.current_word();
+                prev_text = partial;
                 del_count = partial.size();
                 if (!partial.empty() && std::isupper(static_cast<unsigned char>(partial[0]))) {
                     cap = true;
@@ -337,6 +339,9 @@ struct OskApp {
                     }
                     if (all_up) all_caps = true;
                 }
+            } else if (del_count > 0 && del_count <= history.size()) {
+                auto v = history.view();
+                prev_text = std::string(v.substr(v.size() - del_count));
             }
             for (size_t i = 0; i < del_count; ++i) {
                 send_key(KEY_BACKSPACE, false);
@@ -344,7 +349,9 @@ struct OskApp {
             if (!suggestions_from_prefix) {
                 cap = effective_upper();
             }
-            type_word(item.payload, cap, all_caps);
+            const size_t emitted = type_word(item.payload, cap, all_caps);
+            last_commit = {true, emitted, std::move(prev_text)};
+            correction_undo = {};
             if (shift_once) shift_once = false;
             auto_shift_override = false;
             // Clear suggestion bar & stale replacement count so a second tap cannot eat text
@@ -361,6 +368,17 @@ struct OskApp {
                 correction_undo = {};
                 type_word(orig, false, false);
                 last_glide_chars = 0;
+            }
+        } else if (item.kind == deckglide::osk::BarKind::ACTION &&
+                   item.action == deckglide::osk::BarAction::UNDO_COMMIT) {
+            if (last_commit.active) {
+                double_space.reset();
+                deckglide::osk::apply_commit_undo(
+                    last_commit, [this](uint16_t code, bool shifted) { send_key(code, shifted); });
+                suggestions.clear();
+                last_glide_chars = 0;
+                suggestions_from_prefix = false;
+                update_prefix_suggestions();
             }
         }
         refresh_smart_bar();
@@ -419,7 +437,8 @@ struct OskApp {
                 suggestions_from_prefix = false;
                 suggestions = matches;
                 const bool cap = effective_upper();
-                type_word(matches[0], cap, caps_lock);
+                const size_t emitted = type_word(matches[0], cap, caps_lock);
+                last_commit = {true, emitted, ""};
                 if (shift_once) shift_once = false;
                 auto_shift_override = false;
                 if (emit_haptic) send_haptic(haptic_pad, 0);
@@ -473,6 +492,7 @@ struct OskApp {
     void handle_explicit_space(Clock::time_point now) {
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count();
+        last_commit = {};
         if (double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history)) {
             correction_undo = {};
             send_key(KEY_BACKSPACE, false);
@@ -554,6 +574,7 @@ struct OskApp {
         }
         double_space.reset();
         correction_undo = {};
+        last_commit = {};
         if (symbols) {
             send_key(k->sym_code, k->sym_shift);
         } else {

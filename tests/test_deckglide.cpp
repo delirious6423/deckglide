@@ -4,6 +4,7 @@
 #include "../src/osk/pad_filter.hpp"
 #include "../src/osk/repeat_curve.hpp"
 #include "../src/osk/smart_bar.hpp"
+#include "../src/osk/gamescope_x11.hpp"
 #include "../src/osk/glide.hpp"
 #include "../src/config.hpp"
 #include "../src/osk_ipc.hpp"
@@ -815,6 +816,36 @@ void test_pr5_backspace_curve_and_grip_ipc() {
     check(stage3_words >= 3, "PR5: stage 3 escalates long holds (>22 steps) to WORD_DELETE");
 }
 
+
+void test_pr6_gamescope_xcb_loader_and_steam_mode() {
+    using namespace deckglide::osk;
+
+    // 1. Live dlopen probe of libxcb.so.1 & libxcb-shape.so.0 runtime symbols
+    check(GamescopeX11Backend::probe_xcb_runtime(),
+          "PR6: GamescopeX11Backend resolves libxcb.so.1 + libxcb-shape.so.0 via dlopen");
+
+    // 2. Verify steam_mode & auto_pause_steam config compatibility
+    const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_steam_mode_" + std::to_string(::getpid()) + ".ini";
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\nsteam_mode = osk_only\n";
+    }
+    auto c1 = deckglide::load_config(tmp_cfg);
+    check(c1.steam_mode == "osk_only" && !c1.auto_pause_steam,
+          "PR6: steam_mode=osk_only configures Gaming Mode OSK coexistence");
+
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\nauto_pause_steam = false\n";
+    }
+    auto c2 = deckglide::load_config(tmp_cfg);
+    check(c2.steam_mode == "ignore" && !c2.auto_pause_steam,
+          "PR6: legacy auto_pause_steam=false maps cleanly to steam_mode=ignore");
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_cfg, ec);
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -834,6 +865,7 @@ int main() {
     test_pr3_pad_filter_voronoi_and_smartbar_reach();
     test_pr4_compact_268px_ghost_and_autodock();
     test_pr5_backspace_curve_and_grip_ipc();
+    test_pr6_gamescope_xcb_loader_and_steam_mode();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

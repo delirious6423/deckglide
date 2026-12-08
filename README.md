@@ -2,7 +2,7 @@
 
 A clean-room, ultra-lightweight (**~0.5–0.8 MB PSS / ~2–3 MB RSS**) **Desktop Mode controller & on-screen keyboard replacement for the Steam Deck**—giving you dual-trackpad mouse control, pixel-smooth hi-res circular scrolling, real LRA haptics, soft-pull triggers, and a native Steam Deck-style dual-trackpad + Glide Typing keyboard **without keeping Steam running in memory**.
 
-> **Scope:** Built specifically for **Desktop Mode** productivity and everyday desktop navigation. Automatically pauses and yields the controller whenever Steam or Gaming Mode is running.
+> **Scope:** Built for **Desktop Mode** productivity and optional **Gamescope Gaming Mode** OSK coexistence (`steam_mode = yield | osk_only | ignore`).
 
 ---
 
@@ -45,8 +45,8 @@ No `steamos-readonly disable`, `sudo`, or compiler required—SteamOS already gr
 
 Download the latest release from [GitHub Releases](https://github.com/delirious6423/deckglide/releases/latest) and run:
 ```bash
-tar -xzf deckglide-v0.4.0-linux-x86_64.tar.gz
-cd deckglide-v0.4.0-linux-x86_64
+tar -xzf deckglide-v0.5.0-linux-x86_64.tar.gz
+cd deckglide-v0.5.0-linux-x86_64
 ./install.sh          # Full install (daemon + built-in OSK)
 # or: ./install.sh --no-osk   (daemon only)
 ```
@@ -77,7 +77,7 @@ On first run, DeckGlide creates `~/.config/deckglide/config.ini`. Any edits you 
 * **`[Trackpads]`:** `rpad_sensitivity`, `rpad_accel`, `rpad_jitter`, `rpad_decay`, `rpad_click_force`, `lpad_click_force`, `lpad_scroll_mode` (`circular` or `linear`), `lpad_scroll_sens`, `lpad_circular_sens`, `lpad_decay`, `natural_scroll`
 * **`[Sticks]`:** `rstick_speed`, `stick_deadzone`, `trigger_click_threshold`
 * **`[Haptics]`:** `haptics_enabled`, `haptics_click_us`, `haptics_move_us`, `haptics_scroll_us`, `haptics_move_step`, `haptics_scroll_step`
-* **`[General]`:** `auto_pause_steam`, `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `osk_command`, `osk_close_command`
+* **`[General]`:** `auto_pause_steam`, `steam_mode` (`yield`, `osk_only`, `ignore`), `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height` (default `268`), `osk_opacity_mode` (`0` solid, `1` translucent, `2` wireframe ghost), `osk_auto_dock`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_pad_overlap`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `osk_command`, `osk_close_command`
 * **Personal Glide Words:** Add custom words (one per line; `#` comments and leading/trailing spaces are ignored) to `~/.config/deckglide/user_words.txt`
 * **`[Bindings]`:** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5` (`l4 = none` by default), `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`.
 

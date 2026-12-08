@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../config.hpp"
 #include "../osk_ipc.hpp"
+#include "gamescope_x11.hpp"
 #include "glide.hpp"
 #include "layout.hpp"
 #include "mod_state.hpp"
@@ -162,6 +163,8 @@ struct OskApp {
     uint32_t              seat_ver       = 0;
 
     ShmBuffer buffers[2];
+    deckglide::osk::GamescopeX11Backend x11_backend;
+    bool use_x11 = false;
     int width  = 1280;
     int height = 268;
     int opacity_mode = 0;
@@ -343,6 +346,10 @@ struct OskApp {
     }
 
     void update_input_region() {
+        if (use_x11) {
+            x11_backend.update_input_region(effective_split(), left_panel, right_panel);
+            return;
+        }
         if (!compositor || !surface) return;
         wl_region* reg = wl_compositor_create_region(compositor);
         if (!reg) return;
@@ -598,7 +605,8 @@ struct OskApp {
     void toggle_anchor() {
         top_anchored = !top_anchored;
         ++plate_gen;
-        if (layer_surf) {
+        if (use_x11) { x11_backend.set_anchor(top_anchored); }
+        else if (layer_surf) {
             uint32_t anchor = (top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
                                             : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
                               ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
@@ -1263,12 +1271,24 @@ struct OskApp {
         prev_btns = b;
     }
 
+    ShmBuffer x11_meta{};
+
     void render() {
-        if (!configured || !shm || !surface) return;
-        ShmBuffer* sb = !buffers[0].busy ? &buffers[0] : (!buffers[1].busy ? &buffers[1] : nullptr);
-        if (!sb) return;
-        if (!sb->buffer || sb->width != width || sb->height != height) {
-            if (!alloc_shm_buffer(shm, *sb, width, height)) return;
+        if (!configured) return;
+        ShmBuffer* sb = nullptr;
+        unsigned char* target_pixels = nullptr;
+        if (use_x11) {
+            if (!x11_backend.is_active()) return;
+            sb = &x11_meta;
+            target_pixels = x11_backend.data();
+        } else {
+            if (!shm || !surface) return;
+            sb = !buffers[0].busy ? &buffers[0] : (!buffers[1].busy ? &buffers[1] : nullptr);
+            if (!sb) return;
+            if (!sb->buffer || sb->width != width || sb->height != height) {
+                if (!alloc_shm_buffer(shm, *sb, width, height)) return;
+            }
+            target_pixels = static_cast<unsigned char*>(sb->data);
         }
 
         const auto now = Clock::now();
@@ -1311,7 +1331,7 @@ struct OskApp {
         }
 
         cairo_surface_t* cs = cairo_image_surface_create_for_data(
-            static_cast<unsigned char*>(sb->data), CAIRO_FORMAT_ARGB32, width, height, width * 4);
+            target_pixels, CAIRO_FORMAT_ARGB32, width, height, width * 4);
         cairo_t* cr = cairo_create(cs);
 
         if (!full_repaint) {
@@ -1609,16 +1629,20 @@ struct OskApp {
         sb->prev_flash = flash_key;
         sb->had_glide  = drawing_glide;
 
-        sb->busy = true;
-        wl_surface_attach(surface, sb->buffer, 0, 0);
         const int dx = dmg.x0, dy = dmg.y0, dw = dmg.x1 - dmg.x0, dh = dmg.y1 - dmg.y0;
-        if (compositor_ver >= 4) {
-            wl_surface_damage_buffer(surface, dx, dy, dw, dh);
+        if (use_x11) {
+            x11_backend.present_damage(dx, dy, dw, dh);
         } else {
-            wl_surface_damage(surface, dx, dy, dw, dh);
+            sb->busy = true;
+            wl_surface_attach(surface, sb->buffer, 0, 0);
+            if (compositor_ver >= 4) {
+                wl_surface_damage_buffer(surface, dx, dy, dw, dh);
+            } else {
+                wl_surface_damage(surface, dx, dy, dw, dh);
+            }
+            wl_surface_commit(surface);
+            wl_display_flush(display);
         }
-        wl_surface_commit(surface);
-        wl_display_flush(display);
         needs_redraw = false;
     }
 };
@@ -1814,42 +1838,61 @@ int main(int argc, char** argv) {
     app.auto_correct        = cfg.auto_correct;
     app.ext_capslock = deckglide::osk::read_system_capslock_led();
     app.glide_engine.load_dictionary();
-    app.display = wl_display_connect(nullptr);
-    if (!app.display) {
-        std::cerr << "[deckglide-osk] failed to connect to Wayland display\n";
-        return 1;
+    const bool force_x11 = (std::getenv("DECKGLIDE_FORCE_X11") != nullptr &&
+                            std::strcmp(std::getenv("DECKGLIDE_FORCE_X11"), "1") == 0);
+    if (!force_x11) {
+        app.display = wl_display_connect(nullptr);
+        if (app.display) {
+            app.registry = wl_display_get_registry(app.display);
+            wl_registry_add_listener(app.registry, &kRegistryListener, &app);
+            wl_display_roundtrip(app.display);
+        }
     }
 
-    app.registry = wl_display_get_registry(app.display);
-    wl_registry_add_listener(app.registry, &kRegistryListener, &app);
-    wl_display_roundtrip(app.display);
+    if (app.display && app.compositor && app.shm && app.layer_shell) {
+        app.surface = wl_compositor_create_surface(app.compositor);
+        app.layer_surf = zwlr_layer_shell_v1_get_layer_surface(
+            app.layer_shell, app.surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "deckglide-osk");
 
-    if (!app.compositor || !app.shm || !app.layer_shell) {
-        std::cerr << "[deckglide-osk] compositor missing required Wayland globals (wlr-layer-shell)\n";
-        return 1;
+        zwlr_layer_surface_v1_set_size(app.layer_surf, 0, static_cast<uint32_t>(app.height));
+        zwlr_layer_surface_v1_set_anchor(app.layer_surf,
+            (app.top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.effective_exclusive_zone());
+        zwlr_layer_surface_v1_set_keyboard_interactivity(app.layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        zwlr_layer_surface_v1_add_listener(app.layer_surf, &kLayerListener, &app);
+        wl_surface_commit(app.surface);
+        wl_display_roundtrip(app.display);
+    } else {
+        // Clean up partial Wayland connection and fall back to Gamescope / X11 STEAM_OVERLAY presenter
+        release_touch(&app);
+        release_pointer(&app);
+        if (app.seat)        { wl_seat_destroy(app.seat); app.seat = nullptr; }
+        if (app.layer_shell) { zwlr_layer_shell_v1_destroy(app.layer_shell); app.layer_shell = nullptr; }
+        if (app.shm)         { wl_shm_destroy(app.shm); app.shm = nullptr; }
+        if (app.compositor)  { wl_compositor_destroy(app.compositor); app.compositor = nullptr; }
+        if (app.registry)    { wl_registry_destroy(app.registry); app.registry = nullptr; }
+        if (app.display)     { wl_display_disconnect(app.display); app.display = nullptr; }
+
+        if (!app.x11_backend.init(app.height, app.top_anchored)) {
+            std::cerr << "[deckglide-osk] neither Wayland wlr-layer-shell nor Gamescope/X11 display available\n";
+            return 1;
+        }
+        app.use_x11 = true;
+        app.width   = app.x11_backend.width();
+        app.height  = app.x11_backend.height();
+        app.configured = true;
+        app.rebuild_layout();
     }
-
-    app.surface = wl_compositor_create_surface(app.compositor);
-    app.layer_surf = zwlr_layer_shell_v1_get_layer_surface(
-        app.layer_shell, app.surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "deckglide-osk");
-
-    zwlr_layer_surface_v1_set_size(app.layer_surf, 0, static_cast<uint32_t>(app.height));
-    zwlr_layer_surface_v1_set_anchor(app.layer_surf,
-        (app.top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.effective_exclusive_zone());
-    zwlr_layer_surface_v1_set_keyboard_interactivity(app.layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-    zwlr_layer_surface_v1_add_listener(app.layer_surf, &kLayerListener, &app);
-    wl_surface_commit(app.surface);
-    wl_display_roundtrip(app.display);
 
     // Connect to deckglide daemon IPC for dual-trackpad & gamepad input + haptics
     if (!app.ipc.connect_daemon()) {
         std::cerr << "[deckglide-osk] warning: could not connect to deckglide.sock (touch/mouse only)\n";
     }
 
-    const int wl_fd = wl_display_get_fd(app.display);
+    const int disp_fd = app.use_x11 ? app.x11_backend.fd() : wl_display_get_fd(app.display);
+    std::vector<deckglide::osk::GamescopeX11Backend::PointerEvent> x11_evs;
     while (g_running) {
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
@@ -1862,29 +1905,30 @@ int main(int argc, char** argv) {
         }
 
         bool read_prepared = false;
-        while (g_running) {
-            if (wl_display_prepare_read(app.display) == 0) {
-                read_prepared = true;
+        if (!app.use_x11) {
+            while (g_running) {
+                if (wl_display_prepare_read(app.display) == 0) {
+                    read_prepared = true;
+                    break;
+                }
+                if (wl_display_dispatch_pending(app.display) < 0) {
+                    g_running = false;
+                    break;
+                }
+            }
+            if (!g_running) {
+                if (read_prepared) wl_display_cancel_read(app.display);
                 break;
             }
-            if (wl_display_dispatch_pending(app.display) < 0) {
+            if (wl_display_flush(app.display) < 0 && errno != EAGAIN) {
+                wl_display_cancel_read(app.display);
                 g_running = false;
                 break;
             }
         }
-        if (!g_running) {
-            if (read_prepared) wl_display_cancel_read(app.display);
-            break;
-        }
-
-        if (wl_display_flush(app.display) < 0 && errno != EAGAIN) {
-            wl_display_cancel_read(app.display);
-            g_running = false;
-            break;
-        }
 
         pollfd pfds[2]{};
-        pfds[0].fd = wl_fd;
+        pfds[0].fd = disp_fd;
         pfds[0].events = POLLIN;
         int nfds = 1;
         if (app.ipc.is_connected()) {
@@ -1895,19 +1939,49 @@ int main(int argc, char** argv) {
 
         const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_repeater.holding || app.nav_dir_x || app.nav_dir_y) ? 16 : 100;
         int pr = ::poll(pfds, nfds, timeout_ms);
-        if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
-            wl_display_cancel_read(app.display);
-            g_running = false;
-            break;
-        }
-        if (pr > 0 && (pfds[0].revents & POLLIN)) {
-            if (wl_display_read_events(app.display) < 0 ||
-                wl_display_dispatch_pending(app.display) < 0) {
+        if (app.use_x11) {
+            if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
                 g_running = false;
                 break;
             }
+            if (pr > 0 && (pfds[0].revents & POLLIN)) {
+                bool expose = false;
+                if (!app.x11_backend.poll_events(x11_evs, expose)) {
+                    g_running = false;
+                    break;
+                }
+                if (expose) {
+                    ++app.plate_gen;
+                    app.needs_redraw = true;
+                }
+                for (const auto& ev : x11_evs) {
+                    using PE = deckglide::osk::GamescopeX11Backend::PointerEvent;
+                    if (ev.type == PE::PRESS && !app.glide_active) {
+                        app.ptr_dragging = true;
+                        app.begin_glide(ev.x, ev.y, OskApp::GlideSource::POINTER);
+                    } else if (ev.type == PE::MOTION && app.ptr_dragging) {
+                        app.update_glide(ev.x, ev.y, OskApp::GlideSource::POINTER);
+                    } else if (ev.type == PE::RELEASE && app.ptr_dragging) {
+                        app.ptr_dragging = false;
+                        app.end_glide(ev.x, ev.y, OskApp::GlideSource::POINTER);
+                    }
+                }
+            }
         } else {
-            wl_display_cancel_read(app.display);
+            if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
+                wl_display_cancel_read(app.display);
+                g_running = false;
+                break;
+            }
+            if (pr > 0 && (pfds[0].revents & POLLIN)) {
+                if (wl_display_read_events(app.display) < 0 ||
+                    wl_display_dispatch_pending(app.display) < 0) {
+                    g_running = false;
+                    break;
+                }
+            } else {
+                wl_display_cancel_read(app.display);
+            }
         }
 
         if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
@@ -1928,6 +2002,7 @@ int main(int argc, char** argv) {
         app.ipc.disconnect();
     }
 
+    app.x11_backend.destroy();
     app.buffers[0].destroy();
     app.buffers[1].destroy();
     if (app.layer_surf)  zwlr_layer_surface_v1_destroy(app.layer_surf);

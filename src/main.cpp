@@ -278,12 +278,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
-            std::cout << "deckglide 0.4.0 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
+            std::cout << "deckglide 0.5.0 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
                       << "Config: " << deckglide::default_config_path() << "\n";
             return 0;
         }
         if (arg == "-v" || arg == "--version") {
-            std::cout << "deckglide 0.4.0\n";
+            std::cout << "deckglide 0.5.0\n";
             return 0;
         }
     }
@@ -294,7 +294,7 @@ int main(int argc, char** argv) {
     deckglide::Config cfg = deckglide::load_config(cfg_path);
     ConfigWatcher watcher(cfg_path);
 
-    std::cout << "[deckglide] v0.4.0 started (config: " << cfg_path
+    std::cout << "[deckglide] v0.5.0 started (config: " << cfg_path
               << ", scroll=" << cfg.lpad_scroll_mode
               << ", osk=" << cfg.osk_backend
               << ", auto_pause_steam=" << (cfg.auto_pause_steam ? "true" : "false")
@@ -326,6 +326,8 @@ int main(int argc, char** argv) {
 
     bool gamepad_mode = false;
     bool paused_for_steam = false;
+    bool steam_osk_coexist = false;
+    bool coexist_chord_prev = false;
     bool osk_maybe_open = false;
 
     // Chord & hold trackers
@@ -390,29 +392,47 @@ int main(int argc, char** argv) {
                       << ", lpad_sens=" << cfg.lpad_scroll_sens << ")\n" << std::flush;
         }
 
-        // Check Steam running state every 2 seconds (with PID caching)
-        if (cfg.auto_pause_steam && (now - last_steam_check) >= std::chrono::seconds(2)) {
+        // Check Steam running state every 2 seconds (yield | osk_only | ignore)
+        if (cfg.steam_mode != "ignore" && (now - last_steam_check) >= std::chrono::seconds(2)) {
             last_steam_check = now;
             const bool steam_up = steam_watcher.is_running();
-            if (steam_up && !paused_for_steam) {
-                std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
-                if (osk_server.is_connected() || osk_maybe_open) {
-                    osk_server.close_client();
+            if (cfg.steam_mode == "yield") {
+                steam_osk_coexist = false;
+                if (steam_up && !paused_for_steam) {
+                    std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
+                    if (osk_server.is_connected() || osk_maybe_open) {
+                        osk_server.close_client();
+                        osk_launcher.close(cfg);
+                    }
+                    reset_all_inputs();
+                    desktop_dev.close_device();
+                    gamepad_dev.close_device();
+                    hid.close_device(false);
+                    paused_for_steam = true;
+                } else if (!steam_up && paused_for_steam) {
+                    std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
+                    paused_for_steam = false;
+                    osk_maybe_open = false;
                     osk_launcher.close(cfg);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                    last_boot_ms = boottime_ms();
                 }
-                reset_all_inputs();
-                desktop_dev.close_device();
-                gamepad_dev.close_device();
-                hid.close_device(false);
-                paused_for_steam = true;
-            } else if (!steam_up && paused_for_steam) {
-                std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
+            } else if (cfg.steam_mode == "osk_only") {
                 paused_for_steam = false;
-                osk_maybe_open = false;
-                osk_launcher.close(cfg);
-                std::this_thread::sleep_for(std::chrono::milliseconds(800));
-                last_boot_ms = boottime_ms();
+                if (steam_up && !steam_osk_coexist) {
+                    std::cout << "[deckglide] Steam detected — entering OSK-only Gaming Mode standby (QuickAccess+X or Steam+L5)\n" << std::flush;
+                    reset_all_inputs();
+                    gamepad_dev.close_device();
+                    steam_osk_coexist = true;
+                } else if (!steam_up && steam_osk_coexist) {
+                    std::cout << "[deckglide] Steam exited — restoring full Desktop Mode controls\n" << std::flush;
+                    steam_osk_coexist = false;
+                    if (hid.is_open()) hid.set_lizard_mode(false);
+                }
             }
+        } else if (cfg.steam_mode == "ignore") {
+            paused_for_steam = false;
+            steam_osk_coexist = false;
         }
 
         if (paused_for_steam) {
@@ -442,7 +462,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if ((now - last_lizard_keep) >= std::chrono::seconds(2)) {
+        if (!steam_osk_coexist && (now - last_lizard_keep) >= std::chrono::seconds(2)) {
             hid.keep_lizard_disabled();
             last_lizard_keep = now;
         }
@@ -613,6 +633,16 @@ int main(int argc, char** argv) {
         if (suppress_r4_after_osk && !st.r4) suppress_r4_after_osk = false;
         if (suppress_l5_after_osk && !st.l5) suppress_l5_after_osk = false;
         if (suppress_r5_after_osk && !st.r5) suppress_r5_after_osk = false;
+
+        // In Gaming Mode OSK-only standby (while OSK overlay is closed), never emit passive mouse/gamepad events
+        if (steam_osk_coexist) {
+            const bool summon_chord = (st.quick_access && st.x) || (st.steam && st.l5);
+            if (summon_chord && !coexist_chord_prev) {
+                osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open, false);
+            }
+            coexist_chord_prev = summon_chord;
+            continue;
+        }
 
         // Hold Menu for mode_hold_ms to toggle Desktop <-> Gamepad mode; tap on release if short
         if (st.menu && !st.steam) {

@@ -44,11 +44,11 @@ $(XDG_C): $(XDG_SHELL_XML)
 	@mkdir -p $(GEN_DIR)
 	wayland-scanner private-code $< $@
 
-$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk_ipc.hpp src/config.hpp src/keycodes.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
+$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk_ipc.hpp src/config.hpp src/keycodes.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(XDG_C) -o $(GEN_DIR)/xdg-shell.o
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(LAYER_C) -o $(GEN_DIR)/wlr-layer-shell.o
-	$(CXX) $(CXXFLAGS) -I$(GEN_DIR) $(OSK_CFLAGS) src/osk/main.cpp $(GEN_DIR)/xdg-shell.o $(GEN_DIR)/wlr-layer-shell.o $(OSK_LIBS) -o $(OSK_BIN)
+	$(CXX) $(CXXFLAGS) -I$(GEN_DIR) $(OSK_CFLAGS) src/osk/main.cpp $(GEN_DIR)/xdg-shell.o $(GEN_DIR)/wlr-layer-shell.o $(OSK_LIBS) -ldl -o $(OSK_BIN)
 
 $(WORDS_BIN): $(OSK_BIN) data/words.txt
 	./$(OSK_BIN) --compile-dict data/words.txt $(WORDS_BIN)
@@ -71,9 +71,9 @@ TEST_SRCS := tests/test_deckglide.cpp
 test: $(TEST_BIN) $(WORDS_BIN)
 	./$(TEST_BIN)
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -o $(TEST_BIN)
+	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -ldl -o $(TEST_BIN)
 
 memcheck: $(TARGET)
 	@set -eu; \

@@ -84,6 +84,7 @@ struct Config {
 
     // Steam auto-yield & OSK settings
     bool   auto_pause_steam   = true;
+    std::string steam_mode    = "yield"; // yield | osk_only | ignore
     int    mode_hold_ms       = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
     std::string osk_backend   = "builtin"; // builtin | plasma | custom | none
     int    osk_height         = 268;    // Compact 800p OSK height in pixels (220..600)
@@ -198,6 +199,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "haptics_scroll_step = " << def.haptics_scroll_step << "\n\n"
         << "[General]\n"
         << "auto_pause_steam = true\n"
+        << "steam_mode = " << def.steam_mode << "   # yield (Desktop default) | osk_only (Gaming Mode OSK) | ignore\n"
         << "mode_hold_ms = " << def.mode_hold_ms << "\n"
         << "osk_backend = " << def.osk_backend << "   # builtin | plasma | custom | none\n"
         << "osk_height = " << def.osk_height << "\n"
@@ -288,7 +290,16 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = std::clamp(std::stoi(val), 0, 10000);
             else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, cfg.haptics_move_step);
             else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, cfg.haptics_scroll_step);
-            else if (key == "auto_pause_steam")    cfg.auto_pause_steam    = parse_bool(val, cfg.auto_pause_steam);
+            else if (key == "auto_pause_steam") {
+                cfg.auto_pause_steam = parse_bool(val, cfg.auto_pause_steam);
+                if (!cfg.auto_pause_steam && cfg.steam_mode == "yield") cfg.steam_mode = "ignore";
+            }
+            else if (key == "steam_mode") {
+                if (val == "yield" || val == "osk_only" || val == "ignore") {
+                    cfg.steam_mode = val;
+                    cfg.auto_pause_steam = (val == "yield");
+                }
+            }
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = std::clamp(std::stoi(val), 300, 5000);
             else if (key == "osk_backend") {
                 if (val == "builtin" || val == "plasma" || val == "custom" || val == "none")

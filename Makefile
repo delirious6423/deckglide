@@ -5,7 +5,7 @@ CFLAGS    ?= -O2 -Wall
 TARGET    := build/deckglide
 OSK_BIN   := build/deckglide-osk
 SRCS      := src/main.cpp
-HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp
+HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp
 
 WLR_LAYER_XML := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
 XDG_SHELL_XML := /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
@@ -18,7 +18,7 @@ XDG_C         := $(GEN_DIR)/xdg-shell-client-protocol.c
 OSK_CFLAGS := $(shell pkg-config --cflags wayland-client cairo)
 OSK_LIBS   := $(shell pkg-config --libs wayland-client cairo)
 
-.PHONY: all clean install
+.PHONY: all clean install test
 
 all: $(TARGET) $(OSK_BIN)
 
@@ -58,6 +58,16 @@ install: $(TARGET) $(OSK_BIN)
 	mv -f $(HOME)/.local/bin/deckglide-osk.new $(HOME)/.local/bin/deckglide-osk
 	cp data/words.txt $(HOME)/.local/share/deckglide/words.txt
 	cp systemd/deckglide.service $(HOME)/.config/systemd/user/deckglide.service
+
+TEST_BIN  := build/test_deckglide
+TEST_SRCS := tests/test_deckglide.cpp
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/osk/glide.hpp src/osk/layout.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -o $(TEST_BIN)
 
 clean:
 	rm -rf build

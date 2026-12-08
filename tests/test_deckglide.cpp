@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../src/pad_tracker.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <random>
+#include <string>
+
+namespace {
+
+int g_failed = 0;
+int g_passed = 0;
+
+void check(bool cond, const std::string& name) {
+    if (cond) {
+        ++g_passed;
+    } else {
+        ++g_failed;
+        std::cerr << "[FAIL] " << name << "\n";
+    }
+}
+
+void test_bug1_stationary_noise_no_haptics() {
+    using Clock = deckglide::PadTracker::Clock;
+    deckglide::PadTracker pad;
+    const auto t0 = Clock::now();
+
+    std::mt19937 rng(42);
+    // Realistic capacitive sensor noise (~18 raw units std dev)
+    std::normal_distribution<double> noise(0.0, 18.0);
+
+    // 1. Stationary at pad edge saturating at +32767 / -32768 for 10s (2500 frames @ 250 Hz)
+    int move_pulses = 0;
+    int click_toggles = 0;
+    bool prev_click = false;
+    for (int f = 0; f < 2500; ++f) {
+        const auto now = t0 + std::chrono::milliseconds(f * 4);
+        int32_t rx = static_cast<int32_t>(std::lround(32767.0 + noise(rng)));
+        int32_t ry = static_cast<int32_t>(std::lround(-32768.0 + noise(rng)));
+        int16_t raw_x = static_cast<int16_t>(std::clamp(rx, -32768, 32767));
+        int16_t raw_y = static_cast<int16_t>(std::clamp(ry, -32768, 32767));
+
+        // Force hovering just below threshold with occasional 1-2 frame noise spikes above 0.06
+        uint16_t raw_force = (f % 17 == 0) ? 2050 : 1850; // 2050/32767 = 0.0625 > 0.06, 1-frame spike
+        bool clicked = pad.update_press(false, true, raw_force, 0.06, now);
+        if (clicked != prev_click) ++click_toggles;
+        prev_click = clicked;
+
+        pad.update_linear(true, raw_x, raw_y, 1.0, 0.05, 0.08);
+        double speed = std::hypot(pad.dx, pad.dy);
+        if (pad.update_move_haptic(true, speed, 36.0, now)) {
+            ++move_pulses;
+        }
+    }
+    check(move_pulses == 0, "Bug1: stationary edge noise (10s @ 250Hz) emits ZERO movement pulses");
+    check(click_toggles == 0, "Bug1: hovering force with 1-frame spikes emits ZERO click toggles");
+}
+
+void test_bug1_int16_min_clamp() {
+    deckglide::PadTracker pad;
+    pad.update_linear(true, -32768, -32768, 1.0, 0.05, 0.08);
+    const double sx_min = pad.prev_sx;
+    const double sy_min = pad.prev_sy;
+    pad.update_linear(true, -32767, -32767, 1.0, 0.05, 0.08);
+    // -32768 and -32767 both clamp to -1.0 -> zero delta
+    check(std::abs(pad.prev_sx - sx_min) < 1e-9, "Bug1: int16_t min -32768 clamps identically to -32767 (X)");
+    check(std::abs(pad.prev_sy - sy_min) < 1e-9, "Bug1: int16_t min -32768 clamps identically to -32767 (Y)");
+}
+
+void test_bug1_slow_drag_emits_pulses_and_rate_limits() {
+    using Clock = deckglide::PadTracker::Clock;
+    deckglide::PadTracker pad;
+    const auto t0 = Clock::now();
+
+    int pulses = 0;
+    int64_t last_pulse_ms = -1000;
+    bool rate_limit_ok = true;
+
+    // Slow steady drag: 80 raw units/frame (~0.625 scaled units/frame) for 2s (500 frames)
+    for (int f = 0; f < 500; ++f) {
+        const auto now = t0 + std::chrono::milliseconds(f * 4);
+        int16_t raw_x = static_cast<int16_t>(std::clamp(-20000 + f * 80, -32767, 32767));
+        pad.update_linear(true, raw_x, 0, 1.0, 0.05, 0.08);
+        double speed = std::hypot(pad.dx, pad.dy);
+        if (pad.update_move_haptic(true, speed, 36.0, now)) {
+            int64_t ms = f * 4;
+            if (ms - last_pulse_ms < 40) rate_limit_ok = false;
+            last_pulse_ms = ms;
+            ++pulses;
+        }
+    }
+    check(pulses >= 5, "Bug1: real slow drag emits movement haptic pulses");
+    check(rate_limit_ok, "Bug1: movement haptic pulses respect >= 40ms rate limit");
+
+    // Fast drag: verify >= 40ms rate limit holds even at high speed
+    pad.reset();
+    last_pulse_ms = -1000;
+    int fast_pulses = 0;
+    for (int f = 0; f < 100; ++f) {
+        const auto now = t0 + std::chrono::milliseconds(f * 4);
+        // Ping-pong large fast sweeps
+        int16_t raw_x = static_cast<int16_t>((f % 2 == 0) ? -10000 : 10000);
+        pad.update_linear(true, raw_x, 0, 1.0, 0.05, 0.08);
+        double speed = std::hypot(pad.dx, pad.dy);
+        if (pad.update_move_haptic(true, speed, 36.0, now)) {
+            int64_t ms = f * 4;
+            if (ms - last_pulse_ms < 40) rate_limit_ok = false;
+            last_pulse_ms = ms;
+            ++fast_pulses;
+        }
+    }
+    check(fast_pulses > 0 && rate_limit_ok, "Bug1: fast drag respects >= 40ms rate limit");
+}
+
+void test_bug1_click_stability_and_hysteresis() {
+    using Clock = deckglide::PadTracker::Clock;
+    deckglide::PadTracker pad;
+    const auto t0 = Clock::now();
+    const double thresh = 0.06; // ~1966 raw
+
+    // 2 frames above threshold -> should NOT trigger yet
+    check(!pad.update_press(false, true, 2200, thresh, t0), "Bug1: press frame 1 does not trigger");
+    check(!pad.update_press(false, true, 2200, thresh, t0 + std::chrono::milliseconds(4)), "Bug1: press frame 2 does not trigger");
+    // 3rd consecutive frame -> triggers!
+    check(pad.update_press(false, true, 2200, thresh, t0 + std::chrono::milliseconds(8)), "Bug1: press frame 3 triggers");
+
+    // Drop to 0.55 * thresh (~1081): above 0.50 hysteresis -> must stay pressed
+    for (int i = 0; i < 5; ++i) {
+        check(pad.update_press(false, true, 1081, thresh, t0 + std::chrono::milliseconds(12 + i * 4)),
+              "Bug1: stays pressed above 0.50 release hysteresis");
+    }
+
+    // Drop below 0.50 * thresh (~900): requires 3 frames to release
+    check(pad.update_press(false, true, 900, thresh, t0 + std::chrono::milliseconds(40)), "Bug1: release frame 1 stays pressed");
+    check(pad.update_press(false, true, 900, thresh, t0 + std::chrono::milliseconds(44)), "Bug1: release frame 2 stays pressed");
+    check(!pad.update_press(false, true, 900, thresh, t0 + std::chrono::milliseconds(48)), "Bug1: release frame 3 releases");
+}
+
+} // namespace
+
+int main() {
+    test_bug1_stationary_noise_no_haptics();
+    test_bug1_int16_min_clamp();
+    test_bug1_slow_drag_emits_pulses_and_rate_limits();
+    test_bug1_click_stability_and_hysteresis();
+
+    std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
+    return g_failed == 0 ? 0 : 1;
+}

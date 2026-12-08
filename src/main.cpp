@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "hid_deck.hpp"
 #include "osk_ipc.hpp"
+#include "pad_tracker.hpp"
 #include "steam_watch.hpp"
 #include "uinput_device.hpp"
 
@@ -73,153 +74,6 @@ void spawn_command(const std::string& cmd) {
         ::_exit(127);
     }
 }
-
-struct PadTracker {
-    bool   prev_touch = false;
-    bool   prev_press = false;
-    bool   soft_pressed = false;
-    bool   dragging = false;
-    bool   has_press_change = false;
-    uint16_t prev_force = 0;
-    double press_sx = 0.0;
-    double press_sy = 0.0;
-    Clock::time_point press_change_time{};
-    double prev_sx = 0.0;
-    double prev_sy = 0.0;
-    double dx = 0.0;
-    double dy = 0.0;
-    double haptic_accum = 0.0;
-
-    // Circular scroll state
-    bool   has_angle = false;
-    double prev_angle = 0.0;
-    double ang_vel = 0.0;
-
-    void reset() {
-        prev_touch = prev_press = soft_pressed = dragging = has_press_change = has_angle = false;
-        prev_force = 0;
-        press_sx = press_sy = prev_sx = prev_sy = dx = dy = haptic_accum = prev_angle = ang_vel = 0.0;
-    }
-
-    // Hysteresis soft-press detector using the analog pressure sensor (0..32767).
-    bool update_press(bool hw_press, bool touch, uint16_t raw_force, double threshold, Clock::time_point now) {
-        const bool before = soft_pressed;
-        if (threshold <= 0.0) {
-            soft_pressed = hw_press;
-        } else {
-            const double force = static_cast<double>(raw_force) / 32767.0;
-            if (!touch) {
-                soft_pressed = false;
-            } else if (!soft_pressed) {
-                if (hw_press || force >= threshold) soft_pressed = true;
-            } else {
-                if (!hw_press && force < threshold * 0.65) soft_pressed = false;
-            }
-        }
-        if (soft_pressed != before) {
-            press_change_time = now;
-            has_press_change = true;
-            dragging = false;
-            press_sx = prev_sx;
-            press_sy = prev_sy;
-        }
-        return soft_pressed;
-    }
-
-    // Returns true if cursor movement should be frozen to prevent thumb-flattening drift
-    // during press-down, click-hold (until intentional drag breakout), or lift-off.
-    bool should_freeze_click(uint16_t raw_force, double threshold, double frame_speed, Clock::time_point now) {
-        const bool force_ramping = raw_force > static_cast<uint32_t>(prev_force) + 80;
-        prev_force = raw_force;
-
-        // 1. While actively held down: freeze until thumb moves >= 8.0 units from press-down point
-        if (soft_pressed) {
-            if (!dragging) {
-                if (std::hypot(prev_sx - press_sx, prev_sy - press_sy) >= 8.0) {
-                    dragging = true;
-                } else {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // 2. Just released click: brief 110ms settle window so thumb lift-off doesn't flick cursor
-        if (has_press_change) {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - press_change_time).count();
-            if (ms >= 0 && ms < 110 && frame_speed < 6.0) {
-                return true;
-            }
-        }
-
-        // 3. Pre-click ramp: thumb is actively pressing down past 45% of click threshold
-        if (threshold > 0.0 && force_ramping) {
-            const double force = static_cast<double>(raw_force) / 32767.0;
-            if (force >= threshold * 0.45 && frame_speed < 6.0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void update_linear(bool touch, int16_t raw_x, int16_t raw_y, double sens, double decay, double jitter) {
-        constexpr double SCALE = 1.0 / 128.0;
-        const double sx = (static_cast<double>(raw_x) + 32767.0) * SCALE * sens;
-        const double sy = (static_cast<double>(raw_y) * -1.0 + 32767.0) * SCALE * sens;
-
-        if (touch && prev_touch) {
-            double ndx = ((sx - prev_sx) + dx) * 0.5;
-            double ndy = ((sy - prev_sy) + dy) * 0.5;
-            if (std::hypot(ndx, ndy) < jitter) {
-                ndx = 0.0;
-                ndy = 0.0;
-            }
-            dx = ndx;
-            dy = ndy;
-        } else if (touch && !prev_touch) {
-            // Catch residual trackball inertia immediately on touch-down
-            dx = 0.0;
-            dy = 0.0;
-        } else {
-            const double keep = 1.0 - decay;
-            dx *= keep;
-            dy *= keep;
-            if (std::abs(dx) < 0.01) dx = 0.0;
-            if (std::abs(dy) < 0.01) dy = 0.0;
-        }
-
-        prev_touch = touch;
-        prev_sx = sx;
-        prev_sy = sy;
-    }
-
-    // Returns angular scroll delta in radians (positive = clockwise).
-    double update_circular(bool touch, int16_t raw_x, int16_t raw_y, double decay) {
-        const double nx = static_cast<double>(raw_x) / 32767.0;
-        const double ny = static_cast<double>(raw_y) / 32767.0;
-        const double radius = std::hypot(nx, ny);
-
-        if (touch && radius > 0.18) {
-            const double angle = std::atan2(ny, nx);
-            if (has_angle) {
-                double diff = angle - prev_angle;
-                constexpr double PI = 3.14159265358979323846;
-                if (diff >  PI) diff -= 2.0 * PI;
-                if (diff < -PI) diff += 2.0 * PI;
-                ang_vel = ((-diff) + ang_vel) * 0.5;
-            } else {
-                ang_vel = 0.0;
-                has_angle = true;
-            }
-            prev_angle = angle;
-        } else {
-            has_angle = false;
-            ang_vel *= (1.0 - decay);
-            if (std::abs(ang_vel) < 0.001) ang_vel = 0.0;
-        }
-        return ang_vel;
-    }
-};
 
 struct TriggerTracker {
     bool pulled = false;
@@ -387,8 +241,11 @@ int main(int argc, char** argv) {
     bool was_osk_connected = false;
     bool suppress_a_after_osk = false;
     bool suppress_b_after_osk = false;
+    const bool debug_pad = (std::getenv("DECKGLIDE_DEBUG_PAD") != nullptr &&
+                            std::string(std::getenv("DECKGLIDE_DEBUG_PAD")) == "1");
+    auto last_debug_pad_log = Clock::time_point{};
     deckglide::DeckState st{};
-    PadTracker lpad, rpad;
+    deckglide::PadTracker lpad, rpad;
     TriggerTracker ltrig, rtrig;
     EdgeState edges{};
 
@@ -860,14 +717,22 @@ int main(int argc, char** argv) {
             else if (!lpad_clicked && lpad.prev_press)
                 hid.pulse_haptic(1, static_cast<uint16_t>(cfg.haptics_click_us / 2));
 
-            if (r_speed > 0.05) {
-                rpad.haptic_accum += r_speed;
-                if (rpad.haptic_accum >= cfg.haptics_move_step) {
-                    rpad.haptic_accum = std::fmod(rpad.haptic_accum, cfg.haptics_move_step);
-                    hid.pulse_haptic(0, static_cast<uint16_t>(cfg.haptics_move_us));
+            const bool move_pulse = rpad.update_move_haptic(
+                st.rpad_touch, r_speed, cfg.haptics_move_step, now);
+            if (move_pulse) {
+                hid.pulse_haptic(0, static_cast<uint16_t>(cfg.haptics_move_us));
+            }
+            if (debug_pad && st.rpad_touch && (r_speed < 0.5 || move_pulse)) {
+                if (move_pulse || (now - last_debug_pad_log) >= std::chrono::milliseconds(100)) {
+                    last_debug_pad_log = now;
+                    std::cerr << "[deckglide:pad] x=" << st.rpad_x
+                              << " y=" << st.rpad_y
+                              << " force=" << st.rpad_force
+                              << " speed=" << r_speed
+                              << " accum=" << rpad.haptic_accum
+                              << " press=" << (rpad_clicked ? 1 : 0)
+                              << (move_pulse ? " PULSE" : "") << "\n";
                 }
-            } else if (!st.rpad_touch) {
-                rpad.haptic_accum = 0.0;
             }
 
             if (scroll_ticks > 0) {

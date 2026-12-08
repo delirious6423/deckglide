@@ -7,8 +7,8 @@ OSK_BIN   := build/deckglide-osk
 SRCS      := src/main.cpp
 HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp
 
-WLR_LAYER_XML := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
-XDG_SHELL_XML := /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+WLR_LAYER_XML ?= /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
+XDG_SHELL_XML ?= /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
 GEN_DIR       := build/proto
 LAYER_H       := $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.h
 LAYER_C       := $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.c
@@ -18,7 +18,7 @@ XDG_C         := $(GEN_DIR)/xdg-shell-client-protocol.c
 OSK_CFLAGS := $(shell pkg-config --cflags wayland-client cairo)
 OSK_LIBS   := $(shell pkg-config --libs wayland-client cairo)
 
-.PHONY: all clean install test
+.PHONY: all clean install test memcheck
 
 all: $(TARGET) $(OSK_BIN)
 
@@ -42,7 +42,7 @@ $(XDG_C): $(XDG_SHELL_XML)
 	@mkdir -p $(GEN_DIR)
 	wayland-scanner private-code $< $@
 
-$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk_ipc.hpp src/config.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
+$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk_ipc.hpp src/config.hpp src/keycodes.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(XDG_C) -o $(GEN_DIR)/xdg-shell.o
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(LAYER_C) -o $(GEN_DIR)/wlr-layer-shell.o
@@ -65,9 +65,29 @@ TEST_SRCS := tests/test_deckglide.cpp
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -o $(TEST_BIN)
+
+memcheck: $(TARGET)
+	@set -eu; \
+	TMPDIR=$$(mktemp -d); \
+	PID=""; \
+	trap '[ -n "$$PID" ] && kill $$PID 2>/dev/null || true; [ -n "$$PID" ] && wait $$PID 2>/dev/null || true; rm -rf "$$TMPDIR"' EXIT; \
+	HOME="$$TMPDIR" XDG_RUNTIME_DIR="$$TMPDIR" ./$(TARGET) >/dev/null 2>&1 & \
+	PID=$$!; \
+	sleep 0.6; \
+	RSS=$$(awk '/^VmRSS:/ {print $$2}' /proc/$$PID/status); \
+	ANON=$$(awk '/^RssAnon:/ {print $$2}' /proc/$$PID/status); \
+	PSS=$$(awk '/^Pss:/ {print $$2}' /proc/$$PID/smaps_rollup 2>/dev/null || echo "N/A"); \
+	kill $$PID 2>/dev/null || true; \
+	wait $$PID 2>/dev/null || true; \
+	PID=""; \
+	echo "[memcheck] deckglide: VmRSS=$${RSS} kB, RssAnon=$${ANON} kB, Pss=$${PSS} kB"; \
+	if [ "$${ANON}" -gt 1024 ] || [ "$${RSS}" -gt 4096 ]; then \
+		echo "[memcheck] FAIL: memory budget exceeded (limit: RssAnon<=1024 kB, VmRSS<=4096 kB)" >&2; \
+		exit 1; \
+	fi
 
 clean:
 	rm -rf build

@@ -49,6 +49,7 @@ public:
         fd_ = ::open(dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd_ < 0) return false;
 
+        feature_err_logged_ = false;
         has_last_state_ = false;
         last_analog_quiet_ = false;
         set_lizard_mode(false);
@@ -109,23 +110,33 @@ public:
         send_feature_report(pkt);
     }
 
-    // Waits up to timeout_ms for a 64-byte Steam Deck input report (and optionally wakes on extra_fd).
+    // Waits up to timeout_ms for a 64-byte Steam Deck input report (and optionally wakes on extra fds).
     // Sets payload_changed=false when bytes 8..63 match the previous frame (idle fast-path).
     // Returns 1 on new report, 0 on timeout/EINTR/EAGAIN/extra_fd, -1 on real error/disconnect.
     int poll_state(DeckState& out, int timeout_ms, bool& payload_changed,
-                   int extra_fd = -1, bool* extra_ready = nullptr) {
+                   int extra_fd = -1, bool* extra_ready = nullptr,
+                   int extra_fd2 = -1, bool* extra_ready2 = nullptr,
+                   bool allow_idle_skip = true) {
         if (extra_ready) *extra_ready = false;
+        if (extra_ready2) *extra_ready2 = false;
         payload_changed = true;
         if (fd_ < 0) return -1;
 
-        pollfd pfds[2]{};
+        pollfd pfds[3]{};
         pfds[0].fd = fd_;
         pfds[0].events = POLLIN;
         int nfds = 1;
+        int idx1 = -1;
+        int idx2 = -1;
         if (extra_fd >= 0) {
-            pfds[1].fd = extra_fd;
-            pfds[1].events = POLLIN;
-            nfds = 2;
+            idx1 = nfds++;
+            pfds[idx1].fd = extra_fd;
+            pfds[idx1].events = POLLIN;
+        }
+        if (extra_fd2 >= 0) {
+            idx2 = nfds++;
+            pfds[idx2].fd = extra_fd2;
+            pfds[idx2].events = POLLIN;
         }
 
         int pr = ::poll(pfds, nfds, timeout_ms);
@@ -134,8 +145,11 @@ public:
         }
         if (pr == 0) return 0;
 
-        if (nfds == 2 && (pfds[1].revents & POLLIN) && extra_ready) {
+        if (idx1 >= 0 && (pfds[idx1].revents & POLLIN) && extra_ready) {
             *extra_ready = true;
+        }
+        if (idx2 >= 0 && (pfds[idx2].revents & (POLLIN | POLLHUP | POLLERR)) && extra_ready2) {
+            *extra_ready2 = true;
         }
 
         if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -172,15 +186,15 @@ public:
         // and digital buttons/touches are unchanged (guarantees stick/trigger releases are never dropped).
         const bool digital_same = has_last_state_ && (std::memcmp(&buf[8], last_digital_.data(), 7) == 0);
         const bool any_touch = ((buf[10] & ((1 << 3) | (1 << 4))) != 0);
-        constexpr int16_t  kStickQuiet = 1500;  // ~4.5%
-        constexpr uint16_t kTriggQuiet = 400;   // ~1.2%
+        constexpr int16_t  kStickQuiet = 256;   // ~0.8%
+        constexpr uint16_t kTriggQuiet = 128;   // ~0.4%
         const uint16_t lt = rdu16(44), rt = rdu16(46);
         const int16_t  lx = rd16(48),  ly = rd16(50), rx = rd16(52), ry = rd16(54);
         const bool analog_quiet = (lt < kTriggQuiet && rt < kTriggQuiet &&
                                    std::abs(lx) < kStickQuiet && std::abs(ly) < kStickQuiet &&
                                    std::abs(rx) < kStickQuiet && std::abs(ry) < kStickQuiet);
 
-        if (digital_same && !any_touch && last_analog_quiet_ && analog_quiet) {
+        if (allow_idle_skip && digital_same && !any_touch && last_analog_quiet_ && analog_quiet) {
             payload_changed = false;
             return 1;
         }

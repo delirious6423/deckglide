@@ -4,6 +4,7 @@
 #include "keycodes.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -62,10 +63,10 @@ struct Config {
 
     // Haptics
     bool   haptics_enabled     = true;
-    int    haptics_click_us    = 650;
-    int    haptics_move_us     = 90;
-    int    haptics_scroll_us   = 140;
-    double haptics_move_step   = 36.0;
+    int    haptics_click_us    = 1100;
+    int    haptics_move_us     = 180;
+    int    haptics_scroll_us   = 260;
+    double haptics_move_step   = 24.0;
     double haptics_scroll_step = 18.0;
 
     // Steam auto-yield & OSK settings
@@ -78,7 +79,7 @@ struct Config {
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
     bool   double_space_period = true;  // Double-tap Space within window inserts ". "
-    int    double_space_ms     = 350;   // Double-tap Space window in ms (100..1000)
+    int    double_space_ms     = 500;   // Double-tap Space window in ms (100..1000)
     bool   auto_correct        = true;  // Auto-correct unknown words on Space (with 'keep' undo pill)
     std::string osk_command =
         "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
@@ -139,8 +140,10 @@ inline std::string trim(std::string s) {
 }
 
 inline bool parse_bool(const std::string& v, bool fallback) {
-    if (v == "true" || v == "1" || v == "yes" || v == "on") return true;
-    if (v == "false" || v == "0" || v == "no" || v == "off") return false;
+    std::string lower = v;
+    for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lower == "true" || lower == "1" || lower == "yes" || lower == "on") return true;
+    if (lower == "false" || lower == "0" || lower == "no" || lower == "off") return false;
     return fallback;
 }
 
@@ -157,7 +160,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "rpad_accel = " << def.rpad_accel << "\n"
         << "rpad_jitter = " << def.rpad_jitter << "\n"
         << "rpad_decay = " << def.rpad_decay << "\n"
-        << "rpad_click_force = " << def.rpad_click_force << "   # 0.05..0.8 (lower = lighter click, 0 = firmware default)\n"
+        << "rpad_click_force = " << def.rpad_click_force << "   # 0.04..0.9 (lower = lighter click, 0 = firmware default)\n"
         << "lpad_click_force = " << def.lpad_click_force << "\n"
         << "lpad_scroll_mode = " << def.lpad_scroll_mode << "   # circular or linear\n"
         << "lpad_scroll_sens = " << def.lpad_scroll_sens << "\n"

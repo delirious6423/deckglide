@@ -135,7 +135,11 @@ public:
             std::string w;
             size_t before = words_.size();
             while (std::getline(in, w)) {
+                size_t start = 0;
+                while (start < w.size() && std::isspace(static_cast<unsigned char>(w[start]))) ++start;
+                if (start > 0) w.erase(0, start);
                 while (!w.empty() && std::isspace(static_cast<unsigned char>(w.back()))) w.pop_back();
+                if (w.empty() || w[0] == '#') continue;
                 if (w.size() < 2 || w.size() > 24) continue;
                 bool ok = true;
                 for (char& ch : w) {

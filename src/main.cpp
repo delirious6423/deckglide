@@ -372,14 +372,54 @@ int main(int argc, char** argv) {
             last_lizard_keep = now;
         }
 
+        auto drain_osk_commands = [&]() {
+            deckglide::OskCommand cmd{};
+            while (osk_server.recv_cmd(cmd)) {
+                if (cmd.type == deckglide::OskCmdType::KEY_TAP) {
+                    const bool shifted = (cmd.flags & 1u) != 0;
+                    if (shifted) {
+                        desktop_dev.set_key(KEY_LEFTSHIFT, true);
+                        desktop_dev.sync();
+                    }
+                    desktop_dev.tap_key(cmd.code);
+                    if (shifted) {
+                        desktop_dev.set_key(KEY_LEFTSHIFT, false);
+                        desktop_dev.sync();
+                    }
+                } else if (cmd.type == deckglide::OskCmdType::HAPTIC && cfg.haptics_enabled) {
+                    const uint16_t dur = (cmd.value == 0)
+                        ? static_cast<uint16_t>(cfg.haptics_click_us)
+                        : std::min<uint16_t>(cmd.value, 5000);
+                    hid.pulse_haptic(static_cast<uint8_t>(cmd.code & 1u), dur);
+                } else if (cmd.type == deckglide::OskCmdType::WORD_DELETE) {
+                    // Emit Ctrl+Backspace so the target app decides word boundaries
+                    desktop_dev.set_key(KEY_LEFTCTRL, true);
+                    desktop_dev.set_key(KEY_BACKSPACE, true);
+                    desktop_dev.sync();
+                    desktop_dev.set_key(KEY_BACKSPACE, false);
+                    desktop_dev.set_key(KEY_LEFTCTRL, false);
+                    desktop_dev.sync();
+                } else if (cmd.type == deckglide::OskCmdType::CLOSE) {
+                    osk_server.close_client();
+                }
+            }
+        };
+
         bool payload_changed = true;
         bool osk_accept_ready = false;
-        int rc = hid.poll_state(st, 50, payload_changed, osk_server.listen_fd(), &osk_accept_ready);
+        bool osk_client_ready = false;
+        int rc = hid.poll_state(st, 50, payload_changed,
+                                osk_server.listen_fd(), &osk_accept_ready,
+                                osk_server.client_fd(), &osk_client_ready,
+                                !gamepad_mode);
         if (osk_accept_ready && osk_server.poll_accept()) {
             desktop_dev.release_all_keys();
             if (gamepad_mode) gamepad_dev.release_all();
             was_osk_connected = true;
             std::cout << "[deckglide] OSK overlay connected\n" << std::flush;
+        }
+        if (osk_client_ready && osk_server.is_connected()) {
+            drain_osk_commands();
         }
         if (rc < 0) {
             reset_all_inputs();
@@ -444,37 +484,7 @@ int main(int argc, char** argv) {
             frm.lpad_force = st.lpad_force;
             frm.rpad_force = st.rpad_force;
             osk_server.send_frame(frm);
-
-            deckglide::OskCommand cmd{};
-            while (osk_server.recv_cmd(cmd)) {
-                if (cmd.type == deckglide::OskCmdType::KEY_TAP) {
-                    const bool shifted = (cmd.flags & 1u) != 0;
-                    if (shifted) {
-                        desktop_dev.set_key(KEY_LEFTSHIFT, true);
-                        desktop_dev.sync();
-                    }
-                    desktop_dev.tap_key(cmd.code);
-                    if (shifted) {
-                        desktop_dev.set_key(KEY_LEFTSHIFT, false);
-                        desktop_dev.sync();
-                    }
-                } else if (cmd.type == deckglide::OskCmdType::HAPTIC && cfg.haptics_enabled) {
-                    const uint16_t dur = (cmd.value == 0)
-                        ? static_cast<uint16_t>(cfg.haptics_click_us)
-                        : std::min<uint16_t>(cmd.value, 5000);
-                    hid.pulse_haptic(static_cast<uint8_t>(cmd.code & 1u), dur);
-                } else if (cmd.type == deckglide::OskCmdType::WORD_DELETE) {
-                    // Emit Ctrl+Backspace so the target app decides word boundaries
-                    desktop_dev.set_key(KEY_LEFTCTRL, true);
-                    desktop_dev.set_key(KEY_BACKSPACE, true);
-                    desktop_dev.sync();
-                    desktop_dev.set_key(KEY_BACKSPACE, false);
-                    desktop_dev.set_key(KEY_LEFTCTRL, false);
-                    desktop_dev.sync();
-                } else if (cmd.type == deckglide::OskCmdType::CLOSE) {
-                    osk_server.close_client();
-                }
-            }
+            drain_osk_commands();
             continue;
         } else if (was_osk_connected) {
             was_osk_connected = false;
@@ -515,8 +525,8 @@ int main(int argc, char** argv) {
                     std::cout << "[deckglide] switched to DESKTOP mode\n" << std::flush;
                 }
                 if (cfg.haptics_enabled) {
-                    hid.pulse_haptic(0, 350, 50000, 2);
-                    hid.pulse_haptic(1, 350, 50000, 2);
+                    hid.pulse_haptic(0, 650, 50000, 2);
+                    hid.pulse_haptic(1, 650, 50000, 2);
                 }
                 continue;
             }
@@ -531,9 +541,13 @@ int main(int argc, char** argv) {
                 } else {
                     if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::KEY)
                         desktop_dev.tap_key(cfg.bind.menu.code);
-                    else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK)
-                        spawn_command(cfg.effective_osk_command());
-                    else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::CMD)
+                    else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK) {
+                        std::string cmd = cfg.effective_osk_command();
+                        if (!cmd.empty()) {
+                            spawn_command(cmd);
+                            osk_maybe_open = true;
+                        }
+                    } else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::CMD)
                         spawn_command(cfg.bind.menu.cmd);
                 }
             }
@@ -584,7 +598,7 @@ int main(int argc, char** argv) {
                     desktop_dev.set_key(KEY_F4, false);
                     desktop_dev.set_key(KEY_LEFTALT, false);
                     desktop_dev.sync();
-                    if (cfg.haptics_enabled) hid.pulse_haptic(0, 350);
+                    if (cfg.haptics_enabled) hid.pulse_haptic(0, 650);
                 }
             } else {
                 chord_b_holding = false;

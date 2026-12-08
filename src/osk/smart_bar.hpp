@@ -163,8 +163,8 @@ public:
 
     // Approximate local sync after sending Ctrl+Backspace (WORD_DELETE) to the target app.
     void pop_word() {
-        while (len_ > 0 && buf_[len_ - 1] == ' ') --len_;
-        while (len_ > 0 && buf_[len_ - 1] != ' ' && buf_[len_ - 1] != '\n') --len_;
+        while (len_ > 0 && std::isspace(static_cast<unsigned char>(buf_[len_ - 1]))) --len_;
+        while (len_ > 0 && !std::isspace(static_cast<unsigned char>(buf_[len_ - 1]))) --len_;
     }
 
     void clear() { len_ = 0; }
@@ -381,30 +381,45 @@ inline bool is_effective_upper(bool shift_once, bool caps_lock, bool auto_cap_en
 
 // Double-tap Space -> ". " state machine.
 // Only EXPLICIT Space taps feed on_explicit_space(); programmatic spaces and any other key call reset().
+// Returns number of trailing spaces to backspace before emitting ". " (0 = none, 1 = normal, 2 = after glide/suggestion space).
 class DoubleSpaceTracker {
 public:
-    bool on_explicit_space(int64_t now_ms, int window_ms, bool enabled, const TypedHistory& history) {
+    int on_explicit_space(int64_t now_ms, int window_ms, bool enabled, const TypedHistory& history) {
         if (!enabled || window_ms <= 0) {
-            armed_ = false;
-            return false;
+            reset();
+            return 0;
         }
         const auto v = history.view();
         if (armed_ && (now_ms - last_space_ms_) >= 0 && (now_ms - last_space_ms_) <= window_ms) {
-            if (v.size() >= 2 && v.back() == ' ' && is_word_tail(v[v.size() - 2])) {
-                armed_ = false;
-                return true;
+            if (pending_spaces_ == 1 && v.size() >= 2 &&
+                v[v.size() - 1] == ' ' && is_word_tail(v[v.size() - 2])) {
+                reset();
+                return 1;
+            }
+            if (pending_spaces_ == 2 && v.size() >= 3 &&
+                v[v.size() - 1] == ' ' && v[v.size() - 2] == ' ' && is_word_tail(v[v.size() - 3])) {
+                reset();
+                return 2;
             }
         }
         if (!v.empty() && is_word_tail(v.back())) {
             armed_ = true;
+            pending_spaces_ = 1;
+            last_space_ms_ = now_ms;
+        } else if (v.size() >= 2 && v.back() == ' ' && is_word_tail(v[v.size() - 2])) {
+            armed_ = true;
+            pending_spaces_ = 2;
             last_space_ms_ = now_ms;
         } else {
-            armed_ = false;
+            reset();
         }
-        return false;
+        return 0;
     }
 
-    void reset() { armed_ = false; }
+    void reset() {
+        armed_ = false;
+        pending_spaces_ = 0;
+    }
     bool is_armed() const { return armed_; }
 
 private:
@@ -413,6 +428,7 @@ private:
     }
 
     bool    armed_ = false;
+    int     pending_spaces_ = 0;
     int64_t last_space_ms_ = 0;
 };
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -125,6 +126,7 @@ public:
 
     bool is_connected() const { return client_fd_ >= 0; }
     int  listen_fd()    const { return listen_fd_; }
+    int  client_fd()    const { return client_fd_; }
 
     void send_frame(const OskInputFrame& frame) {
         if (client_fd_ < 0) return;
@@ -187,8 +189,23 @@ public:
 
     bool send_cmd(const OskCommand& cmd) {
         if (fd_ < 0) return false;
-        ssize_t n = ::send(fd_, &cmd, sizeof(cmd), MSG_NOSIGNAL | MSG_DONTWAIT);
-        return n == static_cast<ssize_t>(sizeof(cmd));
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            ssize_t n = ::send(fd_, &cmd, sizeof(cmd), MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n == static_cast<ssize_t>(sizeof(cmd))) return true;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd pfd{fd_, POLLOUT, 0};
+                int pr = ::poll(&pfd, 1, 5);
+                if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    disconnect();
+                    return false;
+                }
+                continue;
+            }
+            disconnect();
+            return false;
+        }
+        return false;
     }
 
     // Drains to latest input frame. Returns 1 if new frame received, 0 if none, -1 if disconnected.
@@ -205,7 +222,8 @@ public:
                 disconnect();
                 return -1;
             } else {
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 disconnect();
                 return -1;
             }

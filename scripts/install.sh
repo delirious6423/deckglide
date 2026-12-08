@@ -12,6 +12,11 @@ for arg in "$@"; do
             echo "  --no-osk   Install only the deckglide controller daemon (skip built-in OSK)"
             exit 0
             ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Usage: ./install.sh [--no-osk]" >&2
+            exit 1
+            ;;
     esac
 done
 
@@ -29,12 +34,16 @@ cp "$BIN_DIR/deckglide" "$HOME/.local/bin/deckglide.new"
 chmod 755 "$HOME/.local/bin/deckglide.new"
 mv -f "$HOME/.local/bin/deckglide.new" "$HOME/.local/bin/deckglide"
 
-if [ "$INSTALL_OSK" -eq 1 ] && [ -x "$BIN_DIR/deckglide-osk" ]; then
-    mkdir -p "$HOME/.local/share/deckglide"
-    cp "$BIN_DIR/deckglide-osk" "$HOME/.local/bin/deckglide-osk.new"
-    chmod 755 "$HOME/.local/bin/deckglide-osk.new"
-    mv -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
-    [ -f "$DATA_DIR/words.txt" ] && cp "$DATA_DIR/words.txt" "$HOME/.local/share/deckglide/words.txt"
+if [ "$INSTALL_OSK" -eq 1 ]; then
+    if [ -x "$BIN_DIR/deckglide-osk" ]; then
+        mkdir -p "$HOME/.local/share/deckglide"
+        cp "$BIN_DIR/deckglide-osk" "$HOME/.local/bin/deckglide-osk.new"
+        chmod 755 "$HOME/.local/bin/deckglide-osk.new"
+        mv -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
+        [ -f "$DATA_DIR/words.txt" ] && cp "$DATA_DIR/words.txt" "$HOME/.local/share/deckglide/words.txt"
+    else
+        echo "Warning: deckglide-osk not found or not executable in $BIN_DIR; skipping OSK install." >&2
+    fi
 fi
 
 cp "$SVC_FILE" "$HOME/.config/systemd/user/deckglide.service"

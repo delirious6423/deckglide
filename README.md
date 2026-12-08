@@ -1,6 +1,6 @@
 # DeckGlide
 
-A clean-room, ultra-lightweight (**~300–800 KB RAM**) **Desktop Mode controller & on-screen keyboard replacement for the Steam Deck**—giving you dual-trackpad mouse control, pixel-smooth hi-res circular scrolling, real LRA haptics, soft-pull triggers, and a native Steam Deck-style dual-trackpad + Glide Typing keyboard **without keeping Steam running in memory**.
+A clean-room, ultra-lightweight (**~0.5–0.8 MB PSS / ~2–3 MB RSS**) **Desktop Mode controller & on-screen keyboard replacement for the Steam Deck**—giving you dual-trackpad mouse control, pixel-smooth hi-res circular scrolling, real LRA haptics, soft-pull triggers, and a native Steam Deck-style dual-trackpad + Glide Typing keyboard **without keeping Steam running in memory**.
 
 > **Scope:** Built specifically for **Desktop Mode** productivity and everyday desktop navigation. Automatically pauses and yields the controller whenever Steam or Gaming Mode is running.
 
@@ -16,9 +16,11 @@ In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller in
 * **Built-in Native Wayland OSK (`deckglide-osk`, default-on & optional):**
   * **0 MB RAM when closed**, spawns only when toggled via `X` or `Steam + X`.
   * **Pushes windows cleanly above the keyboard** (Wayland `wlr-layer-shell` exclusive zone) so bottom text boxes are never blocked—and **never steals window focus**.
-  * **Dual-Trackpad Typing** with glowing thumb cursors, LRA haptic ticks across keys, and matching soft-press clicks.
-  * **Glide / Swipe Typing** on the touchscreen with a 10,000-word frequency dictionary, glowing cyan trail, top-3 suggestion bar, and personal wordlist (`~/.config/deckglide/user_words.txt`).
-  * **Steam Deck-style on-key controller badges** (`X` Bksp, `Y` Space, `L1` Shift/Caps, `R1` Symbols, `R2` Enter, `View` Move Top/Bottom, `B` Close).
+  * **Dual-Trackpad Typing & Trackpad Press-and-Glide:** Glowing thumb cursors, LRA haptic ticks across keys, matching soft-press clicks, and **Trackpad Press-and-Glide** (short click = key tap, press-and-drag across keys = glide word).
+  * **iPad-style Split Mode (`Split` key / `osk_split`):** Splits the keyboard into left/right floating panels with a transparent click-through center gap and independent 2-thumb rollover.
+  * **Glide / Swipe Typing & Unified SmartBar:** 10,000-word frequency dictionary, glowing cyan trail, personal wordlist (`~/.config/deckglide/user_words.txt`), and a unified **SmartBar** displaying blue word/prefix completion pills alongside amber contextual action pills (`keep <word>`, `word` delete via `Ctrl+Backspace`, `undo` last commit).
+  * **Smart Typing Helpers:** Phone-style **auto-capitalization** (`osk_auto_capitalize`) with one-key Shift override, **double-tap Space to `. `** (`double_space_period`, `double_space_ms`), and **auto-correct on Space** (`auto_correct`) with instant `keep <word>` undo.
+  * **Steam Deck-style on-key controller badges & shortcuts:** `X` Backspace (hold-to-repeat), `Y` Space, `L1` Shift/Caps, `R1` Symbols, `Menu` Enter, `L2`/`R2` dual behavior (clicks hovered trackpad key when pad is touched, or Backspace / Enter when unhovered), `View` (`Options`) Move Top/Bottom, `B` Close.
   * **Optional:** Switch to KDE Plasma Keyboard, any custom keyboard, or none via `osk_backend = builtin | plasma | custom | none` in `config.ini` (or install with `./install.sh --no-osk`).
 * **Dual Trackpads + Real LRA Haptics:**
   * Right trackpad pointer with micro-jitter filter, smooth acceleration, trackball inertia, 3-stage click-freeze stabilization, soft-press clicks (`rpad_click_force = 0.06`), and real `HIDIOCSFEATURE` LRA haptics.
@@ -63,6 +65,8 @@ Using any container with `g++` (C++20), `make`, `wayland-scanner`, `cairo`, `way
 git clone https://github.com/delirious6423/deckglide.git
 cd deckglide
 make
+make test
+make memcheck
 ./scripts/install.sh
 ```
 
@@ -70,10 +74,12 @@ make
 
 ## Configuration
 On first run, DeckGlide creates `~/.config/deckglide/config.ini`. Any edits you save hot-reload automatically:
-* **Trackpads:** `rpad_sensitivity`, `rpad_accel`, `rpad_jitter`, `rpad_decay`, `rpad_click_force`, `lpad_click_force`, `lpad_scroll_mode` (`circular` or `linear`), `lpad_scroll_sens`, `lpad_circular_sens`, `natural_scroll`
-* **OSK:** `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height`, `osk_exclusive_zone`, `osk_pad_dpi`, `osk_command`, `osk_close_command`
-* **Personal Glide Words:** Add custom words (one per line) to `~/.config/deckglide/user_words.txt`
-* **Bindings (`[Bindings]`):** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5`, `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`.
+* **`[Trackpads]`:** `rpad_sensitivity`, `rpad_accel`, `rpad_jitter`, `rpad_decay`, `rpad_click_force`, `lpad_click_force`, `lpad_scroll_mode` (`circular` or `linear`), `lpad_scroll_sens`, `lpad_circular_sens`, `lpad_decay`, `natural_scroll`
+* **`[Sticks]`:** `rstick_speed`, `stick_deadzone`, `trigger_click_threshold`
+* **`[Haptics]`:** `haptics_enabled`, `haptics_click_us`, `haptics_move_us`, `haptics_scroll_us`, `haptics_move_step`, `haptics_scroll_step`
+* **`[General]`:** `auto_pause_steam`, `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `osk_command`, `osk_close_command`
+* **Personal Glide Words:** Add custom words (one per line; `#` comments and leading/trailing spaces are ignored) to `~/.config/deckglide/user_words.txt`
+* **`[Bindings]`:** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5` (`l4 = none` by default), `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`.
 
 ---
 

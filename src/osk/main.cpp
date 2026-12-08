@@ -69,6 +69,7 @@ const wl_buffer_listener kBufferListener = { wl_buf_release };
 
 bool alloc_shm_buffer(wl_shm* shm, ShmBuffer& sb, int w, int h) {
     sb.destroy();
+    if (w <= 0 || h <= 0) return false;
     const int stride = w * 4;
     const size_t size = static_cast<size_t>(stride) * static_cast<size_t>(h);
 
@@ -173,7 +174,7 @@ struct OskApp {
     bool auto_capitalize = true;
     bool auto_shift_override = false;
     bool double_space_period = true;
-    int  double_space_ms = 350;
+    int  double_space_ms = 500;
     bool auto_correct = true;
     deckglide::osk::DoubleSpaceTracker double_space;
     Clock::time_point last_shift_tap{};
@@ -318,7 +319,7 @@ struct OskApp {
     void activate_bar_item(int idx, uint8_t haptic_pad, bool emit_haptic) {
         if (idx < 0 || idx >= static_cast<int>(bar_items.size())) return;
         const auto item = bar_items[idx]; // Copy since actions mutate bar_items
-        if (emit_haptic) send_haptic(haptic_pad, 140); // Light haptic tick on pill press
+        if (emit_haptic) send_haptic(haptic_pad, 500); // Crisp haptic tick on pill press
 
         if (item.kind == deckglide::osk::BarKind::WORD) {
             bool cap = false;
@@ -415,7 +416,7 @@ struct OskApp {
         if (glide_len >= 28.0) {
             int hit = deckglide::osk::hit_test(keys, x, y);
             if (hit != glide_last_key && hit >= 0) {
-                send_haptic(0, 60);
+                send_haptic(0, 150);
                 glide_last_key = hit;
             }
             needs_redraw = true;
@@ -437,6 +438,7 @@ struct OskApp {
                 if (hit >= 0) {
                     suggestions.clear();
                     last_glide_chars = 0;
+                    suggestions_from_prefix = false;
                     trigger_key(hit, haptic_pad, emit_haptic);
                 }
             }
@@ -509,10 +511,15 @@ struct OskApp {
     void handle_explicit_space(Clock::time_point now) {
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count();
+        suggestions.clear();
+        last_glide_chars = 0;
+        suggestions_from_prefix = false;
         last_commit = {};
-        if (double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history)) {
+        if (int bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history); bs > 0) {
             correction_undo = {};
-            send_key(KEY_BACKSPACE, false);
+            for (int i = 0; i < bs; ++i) {
+                send_key(KEY_BACKSPACE, false);
+            }
             send_key(KEY_DOT, false);
             send_key(KEY_SPACE, false);
         } else {
@@ -537,8 +544,6 @@ struct OskApp {
                             guess, cap_first, all_upper && raw_word.size() > 1, history,
                             [this](uint16_t code, bool shifted) { send_key(code, shifted); });
                         correction_undo = {true, raw_word, emitted};
-                        suggestions.clear();
-                        last_glide_chars = 0;
                         corrected_now = true;
                     }
                 }
@@ -585,13 +590,17 @@ struct OskApp {
                 break;
         }
 
-        if (!symbols && k->code == KEY_SPACE) {
+        const uint16_t eff_code = symbols ? k->sym_code : k->code;
+        if (eff_code == KEY_SPACE) {
             handle_explicit_space(Clock::now());
             return;
         }
         double_space.reset();
         correction_undo = {};
         last_commit = {};
+        suggestions.clear();
+        last_glide_chars = 0;
+        suggestions_from_prefix = false;
         if (symbols) {
             send_key(k->sym_code, k->sym_shift);
         } else {
@@ -634,13 +643,13 @@ struct OskApp {
         }
 
         // Shortcut buttons (matching Steam Deck OSK)
-        if (rising(deckglide::OSK_BTN_Y))       { clear_suggestions(); handle_explicit_space(now); send_haptic(0, 350); }
-        if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); double_space.reset(); send_key(KEY_ENTER, false); send_haptic(0, 450); refresh_smart_bar(); }
-        if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 350); }
-        if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; needs_redraw = true; send_haptic(0, 300); }
+        if (rising(deckglide::OSK_BTN_Y))       { clear_suggestions(); handle_explicit_space(now); send_haptic(0, 650); }
+        if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); double_space.reset(); correction_undo = {}; last_commit = {}; send_key(KEY_ENTER, false); send_haptic(0, 750); refresh_smart_bar(); }
+        if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 650); }
+        if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; needs_redraw = true; send_haptic(0, 550); }
         if (rising(deckglide::OSK_BTN_L1)) {
             toggle_shift(now);
-            send_haptic(1, 300);
+            send_haptic(1, 550);
             needs_redraw = true;
         }
 
@@ -652,14 +661,16 @@ struct OskApp {
                 bs_holding = true;
                 clear_suggestions();
                 double_space.reset();
+                correction_undo = {};
+                last_commit = {};
                 send_key(KEY_BACKSPACE, false);
-                send_haptic(0, 350);
+                send_haptic(0, 650);
                 update_prefix_suggestions();
                 refresh_smart_bar();
                 bs_next_repeat = now + std::chrono::milliseconds(360);
             } else if (now >= bs_next_repeat) {
                 send_key(KEY_BACKSPACE, false);
-                send_haptic(0, 120);
+                send_haptic(0, 260);
                 update_prefix_suggestions();
                 refresh_smart_bar();
                 bs_next_repeat = now + std::chrono::milliseconds(70);
@@ -676,6 +687,7 @@ struct OskApp {
                        ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
 
         auto step_focus = [&](int sx, int sy) {
+            if (keys.empty()) return;
             const auto& rows = deckglide::osk::keyboard_rows();
             const int nrows = static_cast<int>(rows.size());
             if (sy != 0) {
@@ -696,7 +708,7 @@ struct OskApp {
                 int ncols = static_cast<int>(rows[focus_row].size());
                 focus_col = (focus_col + sx + ncols) % ncols;
             }
-            send_haptic(1, 90);
+            send_haptic(1, 200);
             needs_redraw = true;
         };
 
@@ -849,7 +861,7 @@ struct OskApp {
                     : (grid_x + nx * (grid_w * 0.60));
                 double new_cy = grid_y + ny * grid_h;
                 int hit = deckglide::osk::hit_test(keys, new_cx, new_cy);
-                if (hit != lpad_key && hit >= 0) send_haptic(1, 75);
+                if (hit != lpad_key && hit >= 0) send_haptic(1, 180);
                 if (!lpad_active || hit != lpad_key || std::hypot(new_cx - lpad_cx, new_cy - lpad_cy) >= 1.0) {
                     lpad_cx = new_cx;
                     lpad_cy = new_cy;
@@ -880,7 +892,7 @@ struct OskApp {
                     : (grid_x + grid_w * 0.36 + nx * (grid_w * 0.64));
                 double new_cy = grid_y + ny * grid_h;
                 int hit = deckglide::osk::hit_test(keys, new_cx, new_cy);
-                if (hit != rpad_key && hit >= 0) send_haptic(0, 75);
+                if (hit != rpad_key && hit >= 0) send_haptic(0, 180);
                 if (!rpad_active || hit != rpad_key || std::hypot(new_cx - rpad_cx, new_cy - rpad_cy) >= 1.0) {
                     rpad_cx = new_cx;
                     rpad_cy = new_cy;
@@ -938,8 +950,11 @@ struct OskApp {
             } else {
                 clear_suggestions();
                 double_space.reset();
+                correction_undo = {};
+                last_commit = {};
                 send_key(KEY_BACKSPACE, false);
-                send_haptic(1, 350);
+                send_haptic(1, 650);
+                update_prefix_suggestions();
                 refresh_smart_bar();
             }
         }
@@ -949,8 +964,10 @@ struct OskApp {
             } else {
                 clear_suggestions();
                 double_space.reset();
+                correction_undo = {};
+                last_commit = {};
                 send_key(KEY_ENTER, false);
-                send_haptic(0, 450);
+                send_haptic(0, 750);
                 refresh_smart_bar();
             }
         }
@@ -1303,10 +1320,16 @@ void seat_caps(void* data, wl_seat* seat, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !app->touch) {
         app->touch = wl_seat_get_touch(seat);
         wl_touch_add_listener(app->touch, &kTouchListener, app);
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && app->touch) {
+        wl_touch_destroy(app->touch);
+        app->touch = nullptr;
     }
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
         app->pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(app->pointer, &kPointerListener, app);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && app->pointer) {
+        wl_pointer_destroy(app->pointer);
+        app->pointer = nullptr;
     }
 }
 void seat_name(void*, wl_seat*, const char*) {}

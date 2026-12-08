@@ -292,8 +292,8 @@ void test_double_space_period() {
         else { char c = keycode_to_ascii(code, shifted); if (c) out.push_back(c); }
     };
     auto tap_space = [&](int64_t ms) {
-        if (ds.on_explicit_space(ms, 350, true, h)) {
-            emit_key(KEY_BACKSPACE, false);
+        if (int bs = ds.on_explicit_space(ms, 500, true, h); bs > 0) {
+            for (int i = 0; i < bs; ++i) emit_key(KEY_BACKSPACE, false);
             emit_key(KEY_DOT, false);
             emit_key(KEY_SPACE, false);
         } else {
@@ -319,7 +319,7 @@ void test_double_space_period() {
         emit_key(code, sh);
     }
     tap_space(1000);
-    tap_space(1500); // > 350ms
+    tap_space(1600); // > 500ms
     check(out == "hi  ", "DoubleSpace: slow taps emit two spaces");
 
     // Interspersed key resets pending state
@@ -331,12 +331,15 @@ void test_double_space_period() {
     tap_space(1100);
     check(out == "a b ", "DoubleSpace: interspersed key resets timer");
 
-    // Programmatic space (reset) does NOT trigger on next explicit space
+    // Programmatic space (reset) does NOT trigger on single explicit space,
+    // but a fast explicit double-tap after glide/suggestion space converts to ". "
     h.clear(); out.clear(); ds.reset();
     emit_word_with_space("word", false, false, h, emit_key);
     ds.reset();
     tap_space(1100);
-    check(out == "word  ", "DoubleSpace: programmatic space does not arm double-space");
+    check(out == "word  ", "DoubleSpace: programmatic space does not trigger on single explicit space");
+    tap_space(1350);
+    check(out == "word. ", "DoubleSpace: fast double-tap after glide/suggestion space emits '. '");
 }
 
 
@@ -434,7 +437,7 @@ void test_word_delete_and_config() {
     auto def_cfg = deckglide::load_config(tmp_cfg);
     check(def_cfg.osk_auto_capitalize == true, "Config: default osk_auto_capitalize is true");
     check(def_cfg.double_space_period == true, "Config: default double_space_period is true");
-    check(def_cfg.double_space_ms == 350, "Config: default double_space_ms is 350");
+    check(def_cfg.double_space_ms == 500, "Config: default double_space_ms is 500");
     check(def_cfg.auto_correct == true, "Config: default auto_correct is true");
 
     {
@@ -453,6 +456,104 @@ void test_word_delete_and_config() {
     std::filesystem::remove(tmp_cfg);
 }
 
+void test_regression_fixes() {
+    using namespace deckglide::osk;
+
+    // 1. TypedHistory::pop_word() handles trailing '\n' and '\t' without stalling
+    {
+        TypedHistory h;
+        for (char c : std::string("hello world\n")) h.push_char(c);
+        h.pop_word();
+        check(h.view() == "hello ", "Regression: pop_word consumes trailing newline and last word");
+
+        TypedHistory h2;
+        for (char c : std::string("foo\tbar\t\t")) h2.push_char(c);
+        h2.pop_word();
+        check(h2.view() == "foo\t", "Regression: pop_word consumes trailing tabs and last word");
+    }
+
+    // 2. Case-insensitive parse_bool via load_config()
+    {
+        const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_case_bool.ini";
+        std::filesystem::remove(tmp_cfg);
+        {
+            std::ofstream out(tmp_cfg);
+            out << "[General]\n"
+                << "auto_pause_steam = FALSE\n"
+                << "osk_exclusive_zone = No\n"
+                << "auto_correct = Off\n"
+                << "osk_split = True\n";
+        }
+        auto cfg = deckglide::load_config(tmp_cfg);
+        check(!cfg.auto_pause_steam, "Regression: parse_bool handles 'FALSE'");
+        check(!cfg.osk_exclusive_zone, "Regression: parse_bool handles 'No'");
+        check(!cfg.auto_correct, "Regression: parse_bool handles 'Off'");
+        check(cfg.osk_split, "Regression: parse_bool handles 'True'");
+        std::filesystem::remove(tmp_cfg);
+    }
+
+    // 3. Real Unix SEQPACKET OskServer + OskClient connection & 30-command burst delivery
+    {
+        const char* prev_xdg = std::getenv("XDG_RUNTIME_DIR");
+        const std::string saved_xdg = prev_xdg ? prev_xdg : "";
+        const std::filesystem::path ipc_dir =
+            "/tmp/deckglide_test_ipc_" + std::to_string(::getpid());
+        std::error_code ec;
+        std::filesystem::create_directories(ipc_dir, ec);
+        ::setenv("XDG_RUNTIME_DIR", ipc_dir.c_str(), 1);
+
+        deckglide::OskServer server;
+        deckglide::OskClient client;
+        check(server.start(), "Regression: OskServer starts on temp XDG_RUNTIME_DIR");
+        check(client.connect_daemon(), "Regression: OskClient connects to OskServer");
+        check(server.poll_accept(), "Regression: OskServer accepts OskClient");
+        check(server.client_fd() >= 0, "Regression: OskServer exposes valid client_fd()");
+
+        bool all_sent = true;
+        for (int i = 0; i < 30; ++i) {
+            deckglide::OskCommand cmd{};
+            if (i == 15) {
+                cmd.type = deckglide::OskCmdType::WORD_DELETE;
+                cmd.code = 0;
+            } else {
+                cmd.type = deckglide::OskCmdType::KEY_TAP;
+                cmd.code = static_cast<uint16_t>(KEY_A + (i % 26));
+                cmd.flags = (i % 2 == 0) ? 1u : 0u;
+            }
+            if (!client.send_cmd(cmd)) all_sent = false;
+        }
+        check(all_sent, "Regression: OskClient sends 30-command burst without error");
+
+        int received = 0;
+        bool saw_word_delete = false;
+        bool order_ok = true;
+        deckglide::OskCommand rx{};
+        while (server.recv_cmd(rx)) {
+            if (received == 15) {
+                if (rx.type == deckglide::OskCmdType::WORD_DELETE) saw_word_delete = true;
+                else order_ok = false;
+            } else {
+                if (rx.type != deckglide::OskCmdType::KEY_TAP ||
+                    rx.code != static_cast<uint16_t>(KEY_A + (received % 26))) {
+                    order_ok = false;
+                }
+            }
+            ++received;
+        }
+        check(received == 30, "Regression: OskServer receives all 30 burst commands with zero drops");
+        check(saw_word_delete && order_ok, "Regression: burst commands preserve order and WORD_DELETE");
+
+        client.disconnect();
+        server.close_all();
+        if (prev_xdg) {
+            ::setenv("XDG_RUNTIME_DIR", saved_xdg.c_str(), 1);
+        } else {
+            ::unsetenv("XDG_RUNTIME_DIR");
+        }
+        std::filesystem::remove_all(ipc_dir, ec);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -468,6 +569,7 @@ int main() {
     test_prefix_completion();
     test_undo_commit_pill();
     test_word_delete_and_config();
+    test_regression_fixes();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

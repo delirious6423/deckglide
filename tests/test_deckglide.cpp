@@ -2,6 +2,8 @@
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/smart_bar.hpp"
 #include "../src/osk/glide.hpp"
+#include "../src/config.hpp"
+#include "../src/osk_ipc.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -405,6 +407,52 @@ void test_undo_commit_pill() {
     check(!commit.active, "Undo: clears active flag after restoring");
 }
 
+
+void test_word_delete_and_config() {
+    using namespace deckglide::osk;
+    // WORD_DELETE pill appears only when history is non-empty
+    TypedHistory h;
+    auto empty_items = compute_smart_bar(h, {}, LastCommit{});
+    check(empty_items.empty(), "WordDelete: hidden when history is empty");
+
+    for (char c : std::string("hello world ")) h.push_char(c);
+    auto items = compute_smart_bar(h, {}, LastCommit{});
+    check(items.size() == 1 && items[0].action == BarAction::WORD_DELETE && items[0].label == "word",
+          "WordDelete: shown when history is non-empty");
+    h.pop_word();
+    check(h.view() == "hello ", "WordDelete: pop_word trims trailing spaces and last word");
+
+    // Verify IPC enum value exists
+    deckglide::OskCommand cmd{};
+    cmd.type = deckglide::OskCmdType::WORD_DELETE;
+    check(cmd.type == deckglide::OskCmdType::WORD_DELETE, "WordDelete: IPC command type present");
+
+    // Config round-trip & clamping
+    const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_config.ini";
+    std::filesystem::remove(tmp_cfg);
+    deckglide::write_default_config(tmp_cfg);
+    auto def_cfg = deckglide::load_config(tmp_cfg);
+    check(def_cfg.osk_auto_capitalize == true, "Config: default osk_auto_capitalize is true");
+    check(def_cfg.double_space_period == true, "Config: default double_space_period is true");
+    check(def_cfg.double_space_ms == 350, "Config: default double_space_ms is 350");
+    check(def_cfg.auto_correct == true, "Config: default auto_correct is true");
+
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\n"
+            << "osk_auto_capitalize = false\n"
+            << "double_space_period = false\n"
+            << "double_space_ms = 5000\n"
+            << "auto_correct = false\n";
+    }
+    auto custom_cfg = deckglide::load_config(tmp_cfg);
+    check(!custom_cfg.osk_auto_capitalize, "Config: parses osk_auto_capitalize=false");
+    check(!custom_cfg.double_space_period, "Config: parses double_space_period=false");
+    check(custom_cfg.double_space_ms == 1000, "Config: clamps double_space_ms to [100, 1000]");
+    check(!custom_cfg.auto_correct, "Config: parses auto_correct=false");
+    std::filesystem::remove(tmp_cfg);
+}
+
 } // namespace
 
 int main() {
@@ -419,6 +467,7 @@ int main() {
     test_auto_correct_and_keep();
     test_prefix_completion();
     test_undo_commit_pill();
+    test_word_delete_and_config();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

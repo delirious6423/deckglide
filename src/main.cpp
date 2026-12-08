@@ -463,6 +463,14 @@ int main(int argc, char** argv) {
                         ? static_cast<uint16_t>(cfg.haptics_click_us)
                         : std::min<uint16_t>(cmd.value, 5000);
                     hid.pulse_haptic(static_cast<uint8_t>(cmd.code & 1u), dur);
+                } else if (cmd.type == deckglide::OskCmdType::WORD_DELETE) {
+                    // Emit Ctrl+Backspace so the target app decides word boundaries
+                    desktop_dev.set_key(KEY_LEFTCTRL, true);
+                    desktop_dev.set_key(KEY_BACKSPACE, true);
+                    desktop_dev.sync();
+                    desktop_dev.set_key(KEY_BACKSPACE, false);
+                    desktop_dev.set_key(KEY_LEFTCTRL, false);
+                    desktop_dev.sync();
                 } else if (cmd.type == deckglide::OskCmdType::CLOSE) {
                     osk_server.close_client();
                 }

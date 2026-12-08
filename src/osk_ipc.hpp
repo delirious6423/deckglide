@@ -46,7 +46,8 @@ struct OskInputFrame {
 enum class OskCmdType : uint8_t {
     KEY_TAP = 1,
     HAPTIC  = 2,
-    CLOSE   = 3,
+    CLOSE       = 3,
+    WORD_DELETE = 4,
 };
 
 struct OskCommand {

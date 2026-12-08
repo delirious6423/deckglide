@@ -380,6 +380,17 @@ struct OskApp {
                 suggestions_from_prefix = false;
                 update_prefix_suggestions();
             }
+        } else if (item.kind == deckglide::osk::BarKind::ACTION &&
+                   item.action == deckglide::osk::BarAction::WORD_DELETE) {
+            send_word_delete();
+            history.pop_word();
+            double_space.reset();
+            correction_undo = {};
+            last_commit = {};
+            suggestions.clear();
+            last_glide_chars = 0;
+            suggestions_from_prefix = false;
+            update_prefix_suggestions();
         }
         refresh_smart_bar();
     }
@@ -486,6 +497,12 @@ struct OskApp {
         cmd.type  = deckglide::OskCmdType::HAPTIC;
         cmd.code  = pad;
         cmd.value = us;
+        ipc.send_cmd(cmd);
+    }
+
+    void send_word_delete() {
+        deckglide::OskCommand cmd{};
+        cmd.type = deckglide::OskCmdType::WORD_DELETE;
         ipc.send_cmd(cmd);
     }
 

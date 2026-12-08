@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/pad_tracker.hpp"
+#include "../src/osk/smart_bar.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -139,6 +140,51 @@ void test_bug1_click_stability_and_hysteresis() {
     check(!pad.update_press(false, true, 900, thresh, t0 + std::chrono::milliseconds(48)), "Bug1: release frame 3 releases");
 }
 
+
+void test_typed_history_and_smart_bar() {
+    using namespace deckglide::osk;
+    TypedHistory h;
+    check(h.empty(), "TypedHistory: starts empty");
+    h.record_key(KEY_H, true);
+    h.record_key(KEY_I, false);
+    check(h.view() == "Hi", "TypedHistory: records shifted and unshifted keys");
+    h.record_key(KEY_BACKSPACE, false);
+    check(h.view() == "H", "TypedHistory: backspace pops");
+    // Overflow bound at 32 chars
+    for (int i = 0; i < 40; ++i) h.push_char('a');
+    check(h.size() == TypedHistory::kMaxChars, "TypedHistory: bounded to 32 chars");
+
+    // SmartBar: empty history, no suggestions, no commits -> empty bar
+    TypedHistory empty_h;
+    LastCommit no_commit;
+    auto empty_bar = compute_smart_bar(empty_h, {}, no_commit);
+    check(empty_bar.empty(), "SmartBar: empty when no words or actions");
+
+    // SmartBar: ranking order correction-undo > delete-word > undo-commit > language
+    TypedHistory non_empty;
+    non_empty.push_char('h');
+    non_empty.push_char('i');
+    LastCommit commit{true, 3, ""};
+    CorrectionUndo corr{true, "teh", 4};
+    auto items = compute_smart_bar(non_empty, {"hello", "help"}, commit, corr, "EN");
+    check(items.size() == 6, "SmartBar: 2 WORD + 4 ACTION items");
+    check(items[0].kind == BarKind::WORD && items[0].label == "hello", "SmartBar: word 0");
+    check(items[1].kind == BarKind::WORD && items[1].label == "help", "SmartBar: word 1");
+    check(items[2].kind == BarKind::ACTION && items[2].action == BarAction::KEEP_ORIGINAL && items[2].label == "keep teh",
+          "SmartBar: rank 1 action is correction-undo");
+    check(items[3].kind == BarKind::ACTION && items[3].action == BarAction::WORD_DELETE && items[3].label == "word",
+          "SmartBar: rank 2 action is delete-word");
+    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::UNDO_COMMIT && items[4].label == "undo",
+          "SmartBar: rank 3 action is undo-commit");
+    check(items[5].kind == BarKind::ACTION && items[5].action == BarAction::LANGUAGE && items[5].label == "EN",
+          "SmartBar: rank 4 action is language");
+
+    auto rects = compute_bar_rects(items, 1280);
+    check(rects.size() == items.size(), "SmartBar: rect count matches item count");
+    check(hit_bar_rects(rects, rects[2].x + 10.0, rects[2].y + 10.0) == 2, "SmartBar: hit_bar_rects hits action pill");
+    check(hit_bar_rects(rects, 10.0, 200.0) == -1, "SmartBar: hit_bar_rects misses outside bar");
+}
+
 } // namespace
 
 int main() {
@@ -146,6 +192,7 @@ int main() {
     test_bug1_int16_min_clamp();
     test_bug1_slow_drag_emits_pulses_and_rate_limits();
     test_bug1_click_stability_and_hysteresis();
+    test_typed_history_and_smart_bar();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

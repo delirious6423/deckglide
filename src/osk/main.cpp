@@ -3,6 +3,7 @@
 #include "../osk_ipc.hpp"
 #include "glide.hpp"
 #include "layout.hpp"
+#include "smart_bar.hpp"
 
 #include <cairo/cairo.h>
 #include <wayland-client.h>
@@ -152,6 +153,11 @@ struct OskApp {
     deckglide::osk::GlideEngine glide_engine;
     std::vector<std::string> suggestions;
     size_t last_glide_chars = 0; // Length of last committed word + space (for suggestion replacement)
+    deckglide::osk::TypedHistory history;
+    deckglide::osk::LastCommit last_commit;
+    deckglide::osk::CorrectionUndo correction_undo;
+    std::vector<deckglide::osk::BarItem> bar_items;
+    std::vector<deckglide::osk::BarRect> bar_rects;
 
     // Layout & keyboard state
     std::vector<deckglide::osk::KeyRect> keys;
@@ -199,21 +205,26 @@ struct OskApp {
 
     bool effective_split() const { return split_mode && width >= 500; }
 
+    void refresh_smart_bar() {
+        bar_items = deckglide::osk::compute_smart_bar(history, suggestions, last_commit, correction_undo);
+        bar_rects = deckglide::osk::compute_bar_rects(bar_items, width);
+        update_input_region();
+        needs_redraw = true;
+    }
+
     void clear_suggestions() {
-        if (!suggestions.empty()) {
+        if (!suggestions.empty() || last_glide_chars != 0) {
             suggestions.clear();
             last_glide_chars = 0;
-            update_input_region();
-            needs_redraw = true;
         }
+        refresh_smart_bar();
     }
 
     void rebuild_layout() {
         keys = deckglide::osk::compute_layout(width, height, effective_split(), left_panel, right_panel,
                                               grid_x, grid_y, grid_w, grid_h);
         glide_engine.update_key_centers(keys);
-        update_input_region();
-        needs_redraw = true;
+        refresh_smart_bar();
     }
 
     void update_input_region() {
@@ -225,11 +236,11 @@ struct OskApp {
                           static_cast<int32_t>(left_panel.w), static_cast<int32_t>(left_panel.h));
             wl_region_add(reg, static_cast<int32_t>(right_panel.x), static_cast<int32_t>(right_panel.y),
                           static_cast<int32_t>(right_panel.w), static_cast<int32_t>(right_panel.h));
-            if (!suggestions.empty()) {
-                const int n = static_cast<int>(suggestions.size());
-                const double total_w = n * 170.0 + (n - 1) * 12.0;
-                const double sx = (width - total_w) * 0.5;
-                wl_region_add(reg, static_cast<int32_t>(sx) - 4, 4, static_cast<int32_t>(total_w) + 8, 36);
+            if (!bar_rects.empty()) {
+                const double sx = bar_rects.front().x;
+                const double ex = bar_rects.back().x + bar_rects.back().w;
+                wl_region_add(reg, static_cast<int32_t>(sx) - 4, 4,
+                              static_cast<int32_t>(ex - sx) + 8, 36);
             }
         } else {
             wl_region_add(reg, 0, 0, width, height);
@@ -249,18 +260,22 @@ struct OskApp {
         last_glide_chars = word.size() + 1;
     }
 
-    int hit_suggestion(double x, double y) const {
-        if (suggestions.empty() || y < 6.0 || y > 36.0) return -1;
-        const int n = static_cast<int>(suggestions.size());
-        const double pill_w = 170.0;
-        const double gap = 12.0;
-        const double total_w = n * pill_w + (n - 1) * gap;
-        const double start_x = (width - total_w) * 0.5;
-        for (int i = 0; i < n; ++i) {
-            double px = start_x + i * (pill_w + gap);
-            if (x >= px && x <= px + pill_w) return i;
+    int hit_bar(double x, double y) const {
+        return deckglide::osk::hit_bar_rects(bar_rects, x, y);
+    }
+
+    void activate_bar_item(int idx, uint8_t haptic_pad, bool emit_haptic) {
+        if (idx < 0 || idx >= static_cast<int>(bar_items.size())) return;
+        const auto item = bar_items[idx]; // Copy since actions mutate bar_items
+        if (emit_haptic) send_haptic(haptic_pad, 140); // Light haptic tick on pill press
+
+        if (item.kind == deckglide::osk::BarKind::WORD) {
+            for (size_t i = 0; i < last_glide_chars; ++i) {
+                send_key(KEY_BACKSPACE, false);
+            }
+            type_word(item.payload, false, caps_lock);
         }
-        return -1;
+        refresh_smart_bar();
     }
 
     void begin_glide(double x, double y) {
@@ -296,14 +311,10 @@ struct OskApp {
         glide_active = false;
 
         if (glide_len < 32.0) {
-            // Normal tap: check suggestion pills first, then keys
-            int sug = hit_suggestion(x, y);
-            if (sug >= 0 && sug < static_cast<int>(suggestions.size())) {
-                for (size_t i = 0; i < last_glide_chars; ++i) {
-                    send_key(KEY_BACKSPACE, false);
-                }
-                type_word(suggestions[sug], false, caps_lock);
-                if (emit_haptic) send_haptic(haptic_pad, 0);
+            // Normal tap: check SmartBar pills first, then keys
+            int bar_idx = hit_bar(x, y);
+            if (bar_idx >= 0) {
+                activate_bar_item(bar_idx, haptic_pad, emit_haptic);
             } else {
                 int hit = deckglide::osk::hit_test(keys, x, y);
                 if (hit >= 0) {
@@ -326,8 +337,7 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
-        update_input_region();
-        needs_redraw = true;
+        refresh_smart_bar();
     }
 
     int find_key_idx(int row, int col) const {
@@ -353,6 +363,7 @@ struct OskApp {
 
     void send_key(uint16_t code, bool shifted) {
         if (code == 0) return;
+        history.record_key(code, shifted);
         deckglide::OskCommand cmd{};
         cmd.type  = deckglide::OskCmdType::KEY_TAP;
         cmd.flags = shifted ? 1u : 0u;
@@ -420,6 +431,7 @@ struct OskApp {
             send_key(k->code, upper);
             if (shift_once) shift_once = false;
         }
+        refresh_smart_bar();
     }
 
     void handle_ipc_frame(const deckglide::OskInputFrame& frm) {
@@ -926,33 +938,36 @@ struct OskApp {
             }
         }
 
-        // Draw top Glide Suggestion strip
-        if (!suggestions.empty()) {
-            const int n = static_cast<int>(suggestions.size());
-            const double pill_w = 170.0;
-            const double pill_h = 28.0;
-            const double gap = 12.0;
-            const double total_w = n * pill_w + (n - 1) * gap;
-            const double start_x = (width - total_w) * 0.5;
+        // Draw top SmartBar (WORD suggestions in blue, contextual ACTION pills with amber outline)
+        if (!bar_items.empty() && bar_items.size() == bar_rects.size()) {
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 15.0);
-            for (int i = 0; i < n; ++i) {
-                double px = start_x + i * (pill_w + gap);
-                double py = 8.0;
-                draw_rounded_rect(cr, px, py, pill_w, pill_h, 14.0);
-                if (i == 0) cairo_set_source_rgba(cr, 0.14, 0.45, 0.72, 0.85);
-                else        cairo_set_source_rgba(cr, 0.16, 0.19, 0.25, 0.95);
-                cairo_fill_preserve(cr);
-                cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, i == 0 ? 0.8 : 0.25);
-                cairo_set_line_width(cr, 1.2);
-                cairo_stroke(cr);
+            cairo_set_font_size(cr, 14.5);
+            for (size_t i = 0; i < bar_items.size(); ++i) {
+                const auto& item = bar_items[i];
+                const auto& r = bar_rects[i];
+                draw_rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0);
+                if (item.kind == deckglide::osk::BarKind::ACTION) {
+                    cairo_set_source_rgba(cr, 0.22, 0.16, 0.08, 0.94);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, 1.0, 0.68, 0.20, 0.90);
+                    cairo_set_line_width(cr, 1.5);
+                    cairo_stroke(cr);
+                    cairo_set_source_rgb(cr, 1.0, 0.88, 0.68);
+                } else {
+                    if (i == 0) cairo_set_source_rgba(cr, 0.14, 0.45, 0.72, 0.85);
+                    else        cairo_set_source_rgba(cr, 0.16, 0.19, 0.25, 0.95);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, i == 0 ? 0.85 : 0.30);
+                    cairo_set_line_width(cr, 1.2);
+                    cairo_stroke(cr);
+                    cairo_set_source_rgb(cr, 0.94, 0.96, 0.99);
+                }
 
-                const char* w = suggestions[i].c_str();
+                const char* w = item.label.c_str();
                 cairo_text_extents_t wext{};
                 cairo_text_extents(cr, w, &wext);
-                cairo_set_source_rgb(cr, 0.94, 0.96, 0.99);
-                cairo_move_to(cr, px + (pill_w - wext.width) * 0.5 - wext.x_bearing,
-                              py + (pill_h - wext.height) * 0.5 - wext.y_bearing);
+                cairo_move_to(cr, r.x + (r.w - wext.width) * 0.5 - wext.x_bearing,
+                              r.y + (r.h - wext.height) * 0.5 - wext.y_bearing);
                 cairo_show_text(cr, w);
             }
         } else if (!effective_split()) {

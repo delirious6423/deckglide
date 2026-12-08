@@ -42,7 +42,7 @@ $(XDG_C): $(XDG_SHELL_XML)
 	@mkdir -p $(GEN_DIR)
 	wayland-scanner private-code $< $@
 
-$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk_ipc.hpp src/config.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
+$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk_ipc.hpp src/config.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(XDG_C) -o $(GEN_DIR)/xdg-shell.o
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(LAYER_C) -o $(GEN_DIR)/wlr-layer-shell.o
@@ -65,7 +65,7 @@ TEST_SRCS := tests/test_deckglide.cpp
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/osk/glide.hpp src/osk/layout.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -o $(TEST_BIN)
 

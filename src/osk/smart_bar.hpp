@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <linux/input-event-codes.h>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace deckglide::osk {
+
+// Maps a Linux KEY_* + shift flag to its US QWERTY ASCII character (0 if non-printable/navigation).
+inline char keycode_to_ascii(uint16_t code, bool shifted) {
+    switch (code) {
+        case KEY_A: return shifted ? 'A' : 'a';
+        case KEY_B: return shifted ? 'B' : 'b';
+        case KEY_C: return shifted ? 'C' : 'c';
+        case KEY_D: return shifted ? 'D' : 'd';
+        case KEY_E: return shifted ? 'E' : 'e';
+        case KEY_F: return shifted ? 'F' : 'f';
+        case KEY_G: return shifted ? 'G' : 'g';
+        case KEY_H: return shifted ? 'H' : 'h';
+        case KEY_I: return shifted ? 'I' : 'i';
+        case KEY_J: return shifted ? 'J' : 'j';
+        case KEY_K: return shifted ? 'K' : 'k';
+        case KEY_L: return shifted ? 'L' : 'l';
+        case KEY_M: return shifted ? 'M' : 'm';
+        case KEY_N: return shifted ? 'N' : 'n';
+        case KEY_O: return shifted ? 'O' : 'o';
+        case KEY_P: return shifted ? 'P' : 'p';
+        case KEY_Q: return shifted ? 'Q' : 'q';
+        case KEY_R: return shifted ? 'R' : 'r';
+        case KEY_S: return shifted ? 'S' : 's';
+        case KEY_T: return shifted ? 'T' : 't';
+        case KEY_U: return shifted ? 'U' : 'u';
+        case KEY_V: return shifted ? 'V' : 'v';
+        case KEY_W: return shifted ? 'W' : 'w';
+        case KEY_X: return shifted ? 'X' : 'x';
+        case KEY_Y: return shifted ? 'Y' : 'y';
+        case KEY_Z: return shifted ? 'Z' : 'z';
+        case KEY_1: return shifted ? '!' : '1';
+        case KEY_2: return shifted ? '@' : '2';
+        case KEY_3: return shifted ? '#' : '3';
+        case KEY_4: return shifted ? '$' : '4';
+        case KEY_5: return shifted ? '%' : '5';
+        case KEY_6: return shifted ? '^' : '6';
+        case KEY_7: return shifted ? '&' : '7';
+        case KEY_8: return shifted ? '*' : '8';
+        case KEY_9: return shifted ? '(' : '9';
+        case KEY_0: return shifted ? ')' : '0';
+        case KEY_SPACE:      return ' ';
+        case KEY_ENTER:      return '\n';
+        case KEY_TAB:        return '\t';
+        case KEY_MINUS:      return shifted ? '_' : '-';
+        case KEY_EQUAL:      return shifted ? '+' : '=';
+        case KEY_LEFTBRACE:  return shifted ? '{' : '[';
+        case KEY_RIGHTBRACE: return shifted ? '}' : ']';
+        case KEY_BACKSLASH:  return shifted ? '|' : '\\';
+        case KEY_SEMICOLON:  return shifted ? ':' : ';';
+        case KEY_APOSTROPHE: return shifted ? '"' : '\'';
+        case KEY_GRAVE:      return shifted ? '~' : '`';
+        case KEY_COMMA:      return shifted ? '<' : ',';
+        case KEY_DOT:        return shifted ? '>' : '.';
+        case KEY_SLASH:      return shifted ? '?' : '/';
+        default:             return '\0';
+    }
+}
+
+// Inverse mapping for re-emitting saved ASCII text (e.g. undo / keep-original).
+inline bool ascii_to_key(char c, uint16_t& code, bool& shifted) {
+    shifted = false;
+    if (c >= 'a' && c <= 'z') {
+        static constexpr uint16_t kLower[26] = {
+            KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+            KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+            KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
+        };
+        code = kLower[c - 'a'];
+        return true;
+    }
+    if (c >= 'A' && c <= 'Z') {
+        static constexpr uint16_t kUpper[26] = {
+            KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+            KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+            KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
+        };
+        code = kUpper[c - 'A'];
+        shifted = true;
+        return true;
+    }
+    switch (c) {
+        case '0': code = KEY_0; return true;
+        case '1': code = KEY_1; return true;
+        case '2': code = KEY_2; return true;
+        case '3': code = KEY_3; return true;
+        case '4': code = KEY_4; return true;
+        case '5': code = KEY_5; return true;
+        case '6': code = KEY_6; return true;
+        case '7': code = KEY_7; return true;
+        case '8': code = KEY_8; return true;
+        case '9': code = KEY_9; return true;
+        case ' ':  code = KEY_SPACE; return true;
+        case '\n': code = KEY_ENTER; return true;
+        case '\t': code = KEY_TAB; return true;
+        case '.':  code = KEY_DOT; return true;
+        case ',':  code = KEY_COMMA; return true;
+        case '-':  code = KEY_MINUS; return true;
+        case '=':  code = KEY_EQUAL; return true;
+        case '/':  code = KEY_SLASH; return true;
+        case '\'': code = KEY_APOSTROPHE; return true;
+        case ';':  code = KEY_SEMICOLON; return true;
+        case '[':  code = KEY_LEFTBRACE; return true;
+        case ']':  code = KEY_RIGHTBRACE; return true;
+        case '\\': code = KEY_BACKSLASH; return true;
+        case '`':  code = KEY_GRAVE; return true;
+        case '!':  code = KEY_1; shifted = true; return true;
+        case '@':  code = KEY_2; shifted = true; return true;
+        case '#':  code = KEY_3; shifted = true; return true;
+        case '$':  code = KEY_4; shifted = true; return true;
+        case '%':  code = KEY_5; shifted = true; return true;
+        case '^':  code = KEY_6; shifted = true; return true;
+        case '&':  code = KEY_7; shifted = true; return true;
+        case '*':  code = KEY_8; shifted = true; return true;
+        case '(':  code = KEY_9; shifted = true; return true;
+        case ')':  code = KEY_0; shifted = true; return true;
+        case '_':  code = KEY_MINUS; shifted = true; return true;
+        case '+':  code = KEY_EQUAL; shifted = true; return true;
+        case '?':  code = KEY_SLASH; shifted = true; return true;
+        case '"':  code = KEY_APOSTROPHE; shifted = true; return true;
+        case ':':  code = KEY_SEMICOLON; shifted = true; return true;
+        case '{':  code = KEY_LEFTBRACE; shifted = true; return true;
+        case '}':  code = KEY_RIGHTBRACE; shifted = true; return true;
+        case '|':  code = KEY_BACKSLASH; shifted = true; return true;
+        case '~':  code = KEY_GRAVE; shifted = true; return true;
+        case '<':  code = KEY_COMMA; shifted = true; return true;
+        case '>':  code = KEY_DOT; shifted = true; return true;
+        default:   return false;
+    }
+}
+
+// Bounded 32-character history of what the OSK emitted (zero heap allocations).
+// Updated exclusively through send_key() so programmatic commits and taps stay in sync.
+class TypedHistory {
+public:
+    static constexpr size_t kMaxChars = 32;
+
+    void push_char(char c) {
+        if (c == '\0') return;
+        if (len_ == kMaxChars) {
+            for (size_t i = 1; i < kMaxChars; ++i) buf_[i - 1] = buf_[i];
+            buf_[kMaxChars - 1] = c;
+        } else {
+            buf_[len_++] = c;
+        }
+    }
+
+    void pop() {
+        if (len_ > 0) --len_;
+    }
+
+    // Approximate local sync after sending Ctrl+Backspace (WORD_DELETE) to the target app.
+    void pop_word() {
+        while (len_ > 0 && buf_[len_ - 1] == ' ') --len_;
+        while (len_ > 0 && buf_[len_ - 1] != ' ' && buf_[len_ - 1] != '\n') --len_;
+    }
+
+    void clear() { len_ = 0; }
+
+    void record_key(uint16_t code, bool shifted) {
+        if (code == KEY_BACKSPACE) {
+            pop();
+            return;
+        }
+        // Cursor navigation invalidates our local tail assumption
+        if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN ||
+            code == KEY_HOME || code == KEY_END) {
+            clear();
+            return;
+        }
+        char c = keycode_to_ascii(code, shifted);
+        if (c != '\0') push_char(c);
+    }
+
+    bool empty() const { return len_ == 0; }
+    size_t size() const { return len_; }
+    char back() const { return len_ > 0 ? buf_[len_ - 1] : '\0'; }
+    std::string_view view() const { return {buf_.data(), len_}; }
+
+    // Trailing contiguous ASCII letter run (for prefix completion and auto-correct).
+    std::string current_word() const {
+        size_t start = len_;
+        while (start > 0 && std::isalpha(static_cast<unsigned char>(buf_[start - 1]))) {
+            --start;
+        }
+        return std::string(buf_.data() + start, len_ - start);
+    }
+
+private:
+    std::array<char, kMaxChars> buf_{};
+    size_t len_ = 0;
+};
+
+// SmartBar item model
+enum class BarKind : uint8_t {
+    WORD   = 0,
+    ACTION = 1,
+};
+
+enum class BarAction : uint8_t {
+    NONE = 0,
+    KEEP_ORIGINAL, // Restore word before auto-correct
+    WORD_DELETE,   // Send Ctrl+Backspace (WORD_DELETE IPC)
+    UNDO_COMMIT,   // Revert last glide/suggestion commit
+    LANGUAGE,      // Placeholder rank slot for future multi-language toggle
+};
+
+struct BarItem {
+    BarKind     kind   = BarKind::WORD;
+    BarAction   action = BarAction::NONE;
+    std::string label;
+    std::string payload; // Word text for WORD, original text for KEEP_ORIGINAL
+};
+
+struct LastCommit {
+    bool        active        = false;
+    size_t      committed_len = 0;
+    std::string previous_text;
+};
+
+struct CorrectionUndo {
+    bool        active       = false;
+    std::string original;
+    size_t      replaced_len = 0;
+};
+
+// Pure function computing SmartBar items from current typing state.
+// Action ranking: correction-undo > delete-word > undo-commit > language.
+inline std::vector<BarItem> compute_smart_bar(
+    const TypedHistory& history,
+    const std::vector<std::string>& suggestions,
+    const LastCommit& last_commit,
+    const CorrectionUndo& correction = {},
+    const std::string& lang_label = {}) {
+
+    std::vector<BarItem> items;
+    items.reserve(6);
+
+    // 1. Word suggestions (glide candidates or prefix completions, up to 3)
+    const size_t word_limit = std::min<size_t>(suggestions.size(), 3);
+    for (size_t i = 0; i < word_limit; ++i) {
+        if (!suggestions[i].empty()) {
+            items.push_back({BarKind::WORD, BarAction::NONE, suggestions[i], suggestions[i]});
+        }
+    }
+
+    // 2. Contextual action pills in strict priority order:
+    //    correction-undo > delete-word > undo-commit > language
+    if (correction.active && !correction.original.empty()) {
+        items.push_back({BarKind::ACTION, BarAction::KEEP_ORIGINAL,
+                         "keep " + correction.original, correction.original});
+    }
+    if (!history.empty()) {
+        items.push_back({BarKind::ACTION, BarAction::WORD_DELETE, "word", {}});
+    }
+    if (last_commit.active && last_commit.committed_len > 0) {
+        items.push_back({BarKind::ACTION, BarAction::UNDO_COMMIT, "undo", last_commit.previous_text});
+    }
+    if (!lang_label.empty()) {
+        items.push_back({BarKind::ACTION, BarAction::LANGUAGE, lang_label, lang_label});
+    }
+
+    return items;
+}
+
+struct BarRect {
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+};
+
+// Shared layout geometry for SmartBar rendering, hit-testing, and Wayland input region.
+inline std::vector<BarRect> compute_bar_rects(const std::vector<BarItem>& items, int width) {
+    std::vector<BarRect> rects;
+    if (items.empty() || width <= 0) return rects;
+
+    const double pill_h = 28.0;
+    const double py = 8.0;
+    const double gap = 10.0;
+    const double max_total_w = std::max(100.0, static_cast<double>(width) - 28.0);
+
+    std::vector<double> widths;
+    widths.reserve(items.size());
+    double sum_w = 0.0;
+    for (const auto& it : items) {
+        double w = (it.kind == BarKind::WORD)
+            ? std::clamp(static_cast<double>(it.label.size()) * 11.0 + 44.0, 110.0, 170.0)
+            : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 74.0, 170.0);
+        widths.push_back(w);
+        sum_w += w;
+    }
+
+    const double gaps_w = gap * static_cast<double>(items.size() - 1);
+    if (sum_w + gaps_w > max_total_w && sum_w > 0.0) {
+        const double scale = (max_total_w - gaps_w) / sum_w;
+        sum_w = 0.0;
+        for (double& w : widths) {
+            w = std::max(56.0, w * scale);
+            sum_w += w;
+        }
+    }
+
+    const double total_w = sum_w + gaps_w;
+    double cx = (static_cast<double>(width) - total_w) * 0.5;
+    rects.reserve(items.size());
+    for (double w : widths) {
+        rects.push_back({cx, py, w, pill_h});
+        cx += w + gap;
+    }
+    return rects;
+}
+
+inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y) {
+    for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
+        const auto& r = rects[i];
+        // Slight vertical tolerance (6..38px) for comfortable finger taps
+        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 2.0) && y <= (r.y + r.h + 2.0)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+} // namespace deckglide::osk

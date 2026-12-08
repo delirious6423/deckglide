@@ -2,6 +2,7 @@
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/mod_state.hpp"
 #include "../src/osk/pad_filter.hpp"
+#include "../src/osk/repeat_curve.hpp"
 #include "../src/osk/smart_bar.hpp"
 #include "../src/osk/glide.hpp"
 #include "../src/config.hpp"
@@ -776,6 +777,44 @@ void test_pr4_compact_268px_ghost_and_autodock() {
     check(udev.should_auto_dock_top(true, 2), "PR4: Ghost wireframe mode with low cursor auto-docks at top");
 }
 
+
+void test_pr5_backspace_curve_and_grip_ipc() {
+    using namespace deckglide::osk;
+
+    // 1. Verify OskBtnBit exposes L3..R5 & QUICK_ACCESS without bit collisions
+    const uint32_t grips = deckglide::OSK_BTN_L3 | deckglide::OSK_BTN_R3 |
+                           deckglide::OSK_BTN_L4 | deckglide::OSK_BTN_R4 |
+                           deckglide::OSK_BTN_L5 | deckglide::OSK_BTN_R5 |
+                           deckglide::OSK_BTN_QUICK_ACCESS;
+    check(__builtin_popcount(grips) == 7, "PR5: all 7 grip/stick/QAC IPC bits are distinct");
+
+    // 2. Verify seed_initial blocks immediate backspace when X was held to summon OSK
+    BackspaceRepeater rep;
+    rep.seed_initial(true, 1000);
+    check(rep.update(true, 1050).emit == RepeatEmit::NONE, "PR5: wait_release blocks held X at summon");
+    check(rep.update(true, 1500).emit == RepeatEmit::NONE, "PR5: wait_release holds until physical release");
+    check(rep.update(false, 1520).emit == RepeatEmit::NONE, "PR5: release clears wait_release");
+
+    // 3. Verify 3-stage repeat escalation: initial -> 72ms -> 36ms -> WORD_DELETE (95ms)
+    auto s0 = rep.update(true, 2000);
+    check(s0.emit == RepeatEmit::CHAR_DELETE && s0.haptic_us == 650, "PR5: initial press emits CHAR_DELETE (650us)");
+    check(rep.update(true, 2310).emit == RepeatEmit::NONE, "PR5: silent before 320ms initial delay");
+    auto s1 = rep.update(true, 2320);
+    check(s1.emit == RepeatEmit::CHAR_DELETE && s1.haptic_us == 220, "PR5: stage 1 emits CHAR_DELETE (220us)");
+
+    int64_t t = 2320;
+    int stage2_seen = 0;
+    int stage3_words = 0;
+    for (int i = 0; i < 25; ++i) {
+        t += 100; // Advance past next scheduled tick
+        auto st = rep.update(true, t);
+        if (st.emit == RepeatEmit::CHAR_DELETE && st.haptic_us == 130) ++stage2_seen;
+        if (st.emit == RepeatEmit::WORD_DELETE) ++stage3_words;
+    }
+    check(stage2_seen == 14, "PR5: stage 2 emits 14 fast 36ms CHAR_DELETE ticks (steps 9..22)");
+    check(stage3_words >= 3, "PR5: stage 3 escalates long holds (>22 steps) to WORD_DELETE");
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -794,6 +833,7 @@ int main() {
     test_pr2_mod_latch_and_terminal_chords();
     test_pr3_pad_filter_voronoi_and_smartbar_reach();
     test_pr4_compact_268px_ghost_and_autodock();
+    test_pr5_backspace_curve_and_grip_ipc();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

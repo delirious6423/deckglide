@@ -5,6 +5,7 @@
 #include "layout.hpp"
 #include "mod_state.hpp"
 #include "pad_filter.hpp"
+#include "repeat_curve.hpp"
 #include "smart_bar.hpp"
 
 #include <cairo/cairo.h>
@@ -248,9 +249,7 @@ struct OskApp {
     int      nav_dir_x = 0, nav_dir_y = 0;
     bool     nav_wait_release = false;
     Clock::time_point nav_next_repeat{};
-    bool     bs_holding = false;
-    bool     bs_wait_release = false;
-    Clock::time_point bs_next_repeat{};
+    deckglide::osk::BackspaceRepeater bs_repeater;
 
     deckglide::OskClient ipc;
 
@@ -788,9 +787,7 @@ struct OskApp {
             // Sync initial held buttons AND seed level-based repeat states (Backspace on X,
             // D-pad/stick navigation) so buttons already held at open only act after release + fresh press.
             prev_btns = b;
-            bs_holding = (b & deckglide::OSK_BTN_X) != 0;
-            bs_wait_release = bs_holding;
-            bs_next_repeat = now + std::chrono::milliseconds(360);
+            bs_repeater.seed_initial((b & deckglide::OSK_BTN_X) != 0, now_ms_of(now));
             nav_dir_x = ((b & deckglide::OSK_BTN_DPAD_RIGHT) || frm.lstick_x >  14000 ? 1 : 0) -
                         ((b & deckglide::OSK_BTN_DPAD_LEFT)  || frm.lstick_x < -14000 ? 1 : 0);
             nav_dir_y = ((b & deckglide::OSK_BTN_DPAD_DOWN)  || frm.lstick_y < -14000 ? 1 : 0) -
@@ -840,31 +837,71 @@ struct OskApp {
             needs_redraw = true;
         }
 
-        // X -> Backspace with hold-to-repeat
-        if (b & deckglide::OSK_BTN_X) {
-            if (bs_wait_release) {
-                // Still held from opening the keyboard; require release + fresh press
-            } else if (!bs_holding) {
-                bs_holding = true;
+        // Back-grip & stick shortcuts:
+        // - L5: Dual-role Ctrl modifier (hold + tap key = Ctrl chord; quick tap = one-shot Ctrl)
+        // - R5: Accept top SmartBar word candidate (bar_items[0]), or Space if none
+        // - R4: Whole-word delete (Ctrl+Backspace)
+        // - L3: Cycle Solid -> Translucent -> Ghost wireframe overlay
+        if (rising(deckglide::OSK_BTN_L5)) {
+            ctrl_mod.on_hw_press(now_ms_of(now));
+            ++plate_gen;
+            send_haptic(1, 500);
+            needs_redraw = true;
+        } else if (!(b & deckglide::OSK_BTN_L5) && (prev_btns & deckglide::OSK_BTN_L5)) {
+            ctrl_mod.on_hw_release(now_ms_of(now), true);
+            ++plate_gen;
+            needs_redraw = true;
+        }
+        if (rising(deckglide::OSK_BTN_R5)) {
+            if (!bar_items.empty() && bar_items[0].kind == deckglide::osk::BarKind::WORD) {
+                activate_bar_item(0, 0, true);
+            } else {
+                clear_suggestions();
+                handle_explicit_space(now);
+                send_haptic(0, 650);
+            }
+        }
+        if (rising(deckglide::OSK_BTN_R4)) {
+            send_word_delete();
+            history.pop_word();
+            double_space.reset();
+            correction_undo = {};
+            last_commit = {};
+            suggestions.clear();
+            last_glide_chars = 0;
+            suggestions_from_prefix = false;
+            send_haptic(0, 480);
+            update_prefix_suggestions();
+            refresh_smart_bar();
+        }
+        if (rising(deckglide::OSK_BTN_L3)) {
+            cycle_opacity_mode();
+            send_haptic(1, 450);
+        }
+
+        // X -> Backspace with 3-stage accelerated repeat curve (escalates to WORD_DELETE on long hold)
+        {
+            const auto step = bs_repeater.update((b & deckglide::OSK_BTN_X) != 0, now_ms_of(now));
+            if (step.emit == deckglide::osk::RepeatEmit::CHAR_DELETE) {
                 clear_suggestions();
                 double_space.reset();
                 correction_undo = {};
                 last_commit = {};
                 send_key(KEY_BACKSPACE, false);
-                send_haptic(0, 650);
+                send_haptic(0, step.haptic_us);
                 update_prefix_suggestions();
                 refresh_smart_bar();
-                bs_next_repeat = now + std::chrono::milliseconds(360);
-            } else if (now >= bs_next_repeat) {
-                send_key(KEY_BACKSPACE, false);
-                send_haptic(0, 260);
+            } else if (step.emit == deckglide::osk::RepeatEmit::WORD_DELETE) {
+                clear_suggestions();
+                double_space.reset();
+                correction_undo = {};
+                last_commit = {};
+                send_word_delete();
+                history.pop_word();
+                send_haptic(0, step.haptic_us);
                 update_prefix_suggestions();
                 refresh_smart_bar();
-                bs_next_repeat = now + std::chrono::milliseconds(70);
             }
-        } else {
-            bs_holding = false;
-            bs_wait_release = false;
         }
 
         // D-Pad / Left Stick navigation
@@ -1486,10 +1523,28 @@ struct OskApp {
                 cairo_save(cr);
                 cairo_rectangle(cr, r.x + 6.0, r.y, std::max(0.0, r.w - 12.0), r.h);
                 cairo_clip(cr);
-                cairo_move_to(cr, r.x + (r.w - wext.width) * 0.5 - wext.x_bearing,
+                const bool show_r5 = (i == 0 && item.kind == deckglide::osk::BarKind::WORD && r.w >= 96.0);
+                const double text_shift = show_r5 ? -10.0 : 0.0;
+                cairo_move_to(cr, r.x + (r.w - wext.width) * 0.5 - wext.x_bearing + text_shift,
                               r.y + (r.h - wext.height) * 0.5 - wext.y_bearing);
                 cairo_show_text(cr, w);
                 cairo_restore(cr);
+                if (show_r5) {
+                    const double bh = 15.0, bw = 22.0;
+                    const double bx = r.x + r.w - bw - 6.0;
+                    const double by = r.y + (r.h - bh) * 0.5;
+                    draw_rounded_rect(cr, bx, by, bw, bh, 4.0);
+                    cairo_set_source_rgba(cr, 0.90, 0.94, 0.98, 0.90);
+                    cairo_fill(cr);
+                    cairo_set_font_size(cr, 9.5);
+                    cairo_text_extents_t bext{};
+                    cairo_text_extents(cr, "R5", &bext);
+                    cairo_set_source_rgb(cr, 0.08, 0.10, 0.14);
+                    cairo_move_to(cr, bx + (bw - bext.width) * 0.5 - bext.x_bearing,
+                                  by + (bh - bext.height) * 0.5 - bext.y_bearing);
+                    cairo_show_text(cr, "R5");
+                    cairo_set_font_size(cr, 14.5);
+                }
             }
         } else if (!effective_split()) {
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -1838,7 +1893,7 @@ int main(int argc, char** argv) {
             nfds = 2;
         }
 
-        const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_holding || app.nav_dir_x || app.nav_dir_y) ? 16 : 100;
+        const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_repeater.holding || app.nav_dir_x || app.nav_dir_y) ? 16 : 100;
         int pr = ::poll(pfds, nfds, timeout_ms);
         if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
             wl_display_cancel_read(app.display);

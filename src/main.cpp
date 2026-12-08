@@ -314,6 +314,8 @@ int main(int argc, char** argv) {
     bool suppress_b_after_osk = false;
     bool suppress_lpad_after_osk = false;
     bool suppress_rpad_after_osk = false;
+    bool suppress_l3_after_osk = false, suppress_r4_after_osk = false;
+    bool suppress_l5_after_osk = false, suppress_r5_after_osk = false;
     const bool debug_pad = (std::getenv("DECKGLIDE_DEBUG_PAD") != nullptr &&
                             std::string(std::getenv("DECKGLIDE_DEBUG_PAD")) == "1");
     auto last_debug_pad_log = Clock::time_point{};
@@ -559,6 +561,20 @@ int main(int argc, char** argv) {
             if (st.rpad_touch)  frm.buttons |= deckglide::OSK_BTN_RPAD_TOUCH;
             if (lpad_osk_press) frm.buttons |= deckglide::OSK_BTN_LPAD_PRESS;
             if (rpad_osk_press) frm.buttons |= deckglide::OSK_BTN_RPAD_PRESS;
+            if (st.l3)          frm.buttons |= deckglide::OSK_BTN_L3;
+            if (st.r3)          frm.buttons |= deckglide::OSK_BTN_R3;
+            if (st.l4 && cfg.bind.l4.kind == deckglide::ActionBinding::Kind::KEY)
+                frm.buttons |= deckglide::OSK_BTN_L4;
+            if (st.r4)          frm.buttons |= deckglide::OSK_BTN_R4;
+            if (st.l5)          frm.buttons |= deckglide::OSK_BTN_L5;
+            if (st.r5)          frm.buttons |= deckglide::OSK_BTN_R5;
+            if (st.quick_access) frm.buttons |= deckglide::OSK_BTN_QUICK_ACCESS;
+            // Allow external L4 command binding (e.g. voice dictation) to trigger even while OSK is open
+            if (cfg.bind.l4.kind == deckglide::ActionBinding::Kind::CMD) {
+                std::bitset<KEY_CNT> dummy_keys{};
+                bool dummy_open = false;
+                handle_button(cfg, cfg.bind.l4, st.l4, edges.l4, dummy_keys, osk_launcher, true, false, dummy_open, now);
+            }
             frm.lpad_x   = st.lpad_x;
             frm.lpad_y   = st.lpad_y;
             frm.rpad_x   = st.rpad_x;
@@ -577,6 +593,10 @@ int main(int argc, char** argv) {
             suppress_b_after_osk = st.b; // Prevent held B from leaking KEY_ESC and blurring text box
             suppress_lpad_after_osk = lpad.soft_pressed || st.lpad_press;
             suppress_rpad_after_osk = rpad.soft_pressed || st.rpad_press;
+            suppress_l3_after_osk = st.l3;
+            suppress_r4_after_osk = st.r4;
+            suppress_l5_after_osk = st.l5;
+            suppress_r5_after_osk = st.r5;
             if (st.steam) {
                 steam_held = true;
                 steam_chord_used = true;
@@ -589,6 +609,10 @@ int main(int argc, char** argv) {
         }
         if (suppress_a_after_osk && !st.a) suppress_a_after_osk = false;
         if (suppress_b_after_osk && !st.b) suppress_b_after_osk = false;
+        if (suppress_l3_after_osk && !st.l3) suppress_l3_after_osk = false;
+        if (suppress_r4_after_osk && !st.r4) suppress_r4_after_osk = false;
+        if (suppress_l5_after_osk && !st.l5) suppress_l5_after_osk = false;
+        if (suppress_r5_after_osk && !st.r5) suppress_r5_after_osk = false;
 
         // Hold Menu for mode_hold_ms to toggle Desktop <-> Gamepad mode; tap on release if short
         if (st.menu && !st.steam) {
@@ -887,12 +911,12 @@ int main(int argc, char** argv) {
         handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l3,           st.l3 && !suppress_l3_after_osk,           edges.l3,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r4,           st.r4 && !suppress_r4_after_osk,           edges.r4,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l5,           st.l5 && !suppress_l5_after_osk,           edges.l5,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r5,           st.r5 && !suppress_r5_after_osk,           edges.r5,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
         handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);

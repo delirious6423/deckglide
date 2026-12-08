@@ -85,6 +85,7 @@ public:
             send_feature_report(pkt);
             write_register(0x08, 0x07); // Disable right-pad mouse emulation
             write_register(0x18, 0x00); // Disable right-pad margin
+            write_register(0x30, 0x00); // Disable unused IMU/gyro sensor sampling
         } else {
             pkt[0] = 0x85; // Restore default keyboard mappings
             send_feature_report(pkt);
@@ -169,6 +170,17 @@ public:
 
         // Verify Steam Deck input report header (version 1.0, report type 0x09)
         if (buf[0] != 0x01 || buf[2] != 0x09) return 0;
+
+        // Drain backlogged analog frames if digital buttons match so trackpad hover stays zero-lag
+        for (int drain = 0; drain < 8; ++drain) {
+            if (has_last_state_ && std::memcmp(&buf[8], last_digital_.data(), 7) != 0) {
+                break; // Preserve distinct digital button edge on its own frame
+            }
+            std::array<uint8_t, 64> next_buf{};
+            ssize_t nn = ::read(fd_, next_buf.data(), next_buf.size());
+            if (nn != 64 || next_buf[0] != 0x01 || next_buf[2] != 0x09) break;
+            buf = next_buf;
+        }
 
         auto rd16 = [&](size_t off) -> int16_t {
             int16_t v = 0;

@@ -32,8 +32,15 @@ enum OskBtnBit : uint32_t {
     OSK_BTN_STEAM      = 1u << 14,
     OSK_BTN_LPAD_TOUCH = 1u << 15,
     OSK_BTN_RPAD_TOUCH = 1u << 16,
-    OSK_BTN_LPAD_PRESS = 1u << 17,
-    OSK_BTN_RPAD_PRESS = 1u << 18,
+    OSK_BTN_LPAD_PRESS   = 1u << 17,
+    OSK_BTN_RPAD_PRESS   = 1u << 18,
+    OSK_BTN_L3           = 1u << 19,
+    OSK_BTN_R3           = 1u << 20,
+    OSK_BTN_L4           = 1u << 21,
+    OSK_BTN_R4           = 1u << 22,
+    OSK_BTN_L5           = 1u << 23,
+    OSK_BTN_R5           = 1u << 24,
+    OSK_BTN_QUICK_ACCESS = 1u << 25,
 };
 
 struct OskInputFrame {

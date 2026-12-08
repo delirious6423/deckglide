@@ -112,7 +112,7 @@ inline const std::vector<std::vector<KeyDef>>& keyboard_rows() {
             {"Move", "Move", "Move", 0, 0, false, 1.25f, SpecialKey::MOVE, true, "View"},
             {"Split", "Split", "Split", 0, 0, false, 1.15f, SpecialKey::SPLIT, true},
             {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.0f, SpecialKey::NONE, true},
-            {"Ctrl", "Ctrl", "Ctrl", 0, 0, false, 1.15f, SpecialKey::CTRL, true},
+            {"Ctrl", "Ctrl", "Ctrl", 0, 0, false, 1.15f, SpecialKey::CTRL, true, "L5"},
             {"Alt", "Alt", "Super", 0, 0, false, 1.10f, SpecialKey::ALT, true},
             {"Space", "Space", "Space", KEY_SPACE, KEY_SPACE, false, 3.55f, SpecialKey::NONE, false, "Y"},
             {"<", "<", "<", KEY_LEFT, KEY_LEFT, false, 0.92f, SpecialKey::NONE, true},

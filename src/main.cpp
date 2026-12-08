@@ -208,12 +208,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
-            std::cout << "deckglide 0.3.1 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
+            std::cout << "deckglide 0.4.0 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
                       << "Config: " << deckglide::default_config_path() << "\n";
             return 0;
         }
         if (arg == "-v" || arg == "--version") {
-            std::cout << "deckglide 0.3.1\n";
+            std::cout << "deckglide 0.4.0\n";
             return 0;
         }
     }
@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
     deckglide::Config cfg = deckglide::load_config(cfg_path);
     ConfigWatcher watcher(cfg_path);
 
-    std::cout << "[deckglide] v0.3.1 started (config: " << cfg_path
+    std::cout << "[deckglide] v0.4.0 started (config: " << cfg_path
               << ", scroll=" << cfg.lpad_scroll_mode
               << ", osk=" << cfg.osk_backend
               << ", auto_pause_steam=" << (cfg.auto_pause_steam ? "true" : "false")
@@ -241,6 +241,8 @@ int main(int argc, char** argv) {
     bool was_osk_connected = false;
     bool suppress_a_after_osk = false;
     bool suppress_b_after_osk = false;
+    bool suppress_lpad_after_osk = false;
+    bool suppress_rpad_after_osk = false;
     const bool debug_pad = (std::getenv("DECKGLIDE_DEBUG_PAD") != nullptr &&
                             std::string(std::getenv("DECKGLIDE_DEBUG_PAD")) == "1");
     auto last_debug_pad_log = Clock::time_point{};
@@ -491,6 +493,8 @@ int main(int argc, char** argv) {
             osk_maybe_open = false;
             suppress_a_after_osk = st.a; // Prevent held A on Close from leaking KEY_ENTER
             suppress_b_after_osk = st.b; // Prevent held B from leaking KEY_ESC and blurring text box
+            suppress_lpad_after_osk = lpad.soft_pressed || st.lpad_press;
+            suppress_rpad_after_osk = rpad.soft_pressed || st.rpad_press;
             if (st.steam) {
                 steam_held = true;
                 steam_chord_used = true;
@@ -560,6 +564,8 @@ int main(int argc, char** argv) {
             if (!steam_held) {
                 steam_held = true;
                 steam_chord_used = false;
+                rpad.dx = rpad.dy = 0.0;
+                rpad.prev_touch = false;
                 desktop_dev.release_all_keys();
                 if (gamepad_mode) gamepad_dev.release_all();
             }
@@ -696,8 +702,12 @@ int main(int argc, char** argv) {
         }
 
         // ---------------- DESKTOP MODE ----------------
-        const bool rpad_clicked = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
-        const bool lpad_clicked = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
+        const bool rpad_raw_clicked = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
+        const bool lpad_raw_clicked = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
+        if (suppress_rpad_after_osk && !rpad_raw_clicked && !st.rpad_press) suppress_rpad_after_osk = false;
+        if (suppress_lpad_after_osk && !lpad_raw_clicked && !st.lpad_press) suppress_lpad_after_osk = false;
+        const bool rpad_clicked = rpad_raw_clicked && !suppress_rpad_after_osk;
+        const bool lpad_clicked = lpad_raw_clicked && !suppress_lpad_after_osk;
 
         rpad.update_linear(st.rpad_touch, st.rpad_x, st.rpad_y,
                            cfg.rpad_sensitivity, cfg.rpad_decay, cfg.rpad_jitter);

@@ -222,8 +222,9 @@ inline void write_default_config(const std::filesystem::path& path) {
 inline Config load_config(const std::filesystem::path& path) {
     Config cfg;
     if (path.empty()) return cfg;
-    if (!std::filesystem::exists(path)) {
-        write_default_config(path);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        if (!ec) write_default_config(path);
         return cfg;
     }
 

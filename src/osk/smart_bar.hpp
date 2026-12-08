@@ -283,42 +283,72 @@ struct BarRect {
 };
 
 // Shared layout geometry for SmartBar rendering, hit-testing, and Wayland input region.
-inline std::vector<BarRect> compute_bar_rects(const std::vector<BarItem>& items, int width) {
+inline std::vector<BarRect> compute_bar_rects(
+    const std::vector<BarItem>& items, int width,
+    bool split_mode = false,
+    double left_x = 0.0, double left_w = 0.0,
+    double right_x = 0.0, double right_w = 0.0) {
+
     std::vector<BarRect> rects;
     if (items.empty() || width <= 0) return rects;
 
     const double pill_h = 28.0;
     const double py = 8.0;
-    const double gap = 10.0;
-    const double max_total_w = std::max(100.0, static_cast<double>(width) - 28.0);
 
-    std::vector<double> widths;
-    widths.reserve(items.size());
-    double sum_w = 0.0;
-    for (const auto& it : items) {
-        double w = (it.kind == BarKind::WORD)
-            ? std::clamp(static_cast<double>(it.label.size()) * 11.0 + 44.0, 110.0, 170.0)
-            : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 74.0, 170.0);
-        widths.push_back(w);
-        sum_w += w;
-    }
-
-    const double gaps_w = gap * static_cast<double>(items.size() - 1);
-    if (sum_w + gaps_w > max_total_w && sum_w > 0.0) {
-        const double scale = (max_total_w - gaps_w) / sum_w;
-        sum_w = 0.0;
-        for (double& w : widths) {
-            w = std::max(56.0, w * scale);
+    auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
+        if (idxs.empty() || box_w <= 0.0) return;
+        const double max_total_w = std::max(60.0, box_w);
+        std::vector<double> widths;
+        widths.reserve(idxs.size());
+        double sum_w = 0.0;
+        for (size_t idx : idxs) {
+            const auto& it = items[idx];
+            double w = (it.kind == BarKind::WORD)
+                ? std::clamp(static_cast<double>(it.label.size()) * 11.0 + 44.0, 110.0, 170.0)
+                : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 74.0, 170.0);
+            widths.push_back(w);
             sum_w += w;
         }
-    }
+        const double gaps_w = gap * static_cast<double>(idxs.size() - 1);
+        if (sum_w + gaps_w > max_total_w && sum_w > 0.0) {
+            const double avail = std::max(1.0, max_total_w - gaps_w);
+            const double scale = avail / sum_w;
+            sum_w = 0.0;
+            for (double& w : widths) {
+                w = std::max(44.0, w * scale);
+                sum_w += w;
+            }
+            if (sum_w + gaps_w > max_total_w && sum_w > 0.0) {
+                const double clamp_scale = avail / sum_w;
+                sum_w = 0.0;
+                for (double& w : widths) {
+                    w *= clamp_scale;
+                    sum_w += w;
+                }
+            }
+        }
+        const double total_w = sum_w + gaps_w;
+        double cx = box_x + (box_w - total_w) * 0.5;
+        for (size_t k = 0; k < idxs.size(); ++k) {
+            rects[idxs[k]] = {cx, py, widths[k], pill_h};
+            cx += widths[k] + gap;
+        }
+    };
 
-    const double total_w = sum_w + gaps_w;
-    double cx = (static_cast<double>(width) - total_w) * 0.5;
-    rects.reserve(items.size());
-    for (double w : widths) {
-        rects.push_back({cx, py, w, pill_h});
-        cx += w + gap;
+    rects.resize(items.size());
+    if (split_mode && left_w > 0.0 && right_w > 0.0) {
+        std::vector<size_t> word_idxs, action_idxs;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].kind == BarKind::WORD) word_idxs.push_back(i);
+            else                                action_idxs.push_back(i);
+        }
+        const double pad = 10.0;
+        layout_group(word_idxs,   left_x + pad,  std::max(0.0, left_w - 2.0 * pad),  8.0);
+        layout_group(action_idxs, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
+    } else {
+        std::vector<size_t> all_idxs(items.size());
+        for (size_t i = 0; i < items.size(); ++i) all_idxs[i] = i;
+        layout_group(all_idxs, 14.0, std::max(100.0, static_cast<double>(width) - 28.0), 10.0);
     }
     return rects;
 }

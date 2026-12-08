@@ -186,6 +186,25 @@ void test_typed_history_and_smart_bar() {
     check(rects.size() == items.size(), "SmartBar: rect count matches item count");
     check(hit_bar_rects(rects, rects[2].x + 10.0, rects[2].y + 10.0) == 2, "SmartBar: hit_bar_rects hits action pill");
     check(hit_bar_rects(rects, 10.0, 200.0) == -1, "SmartBar: hit_bar_rects misses outside bar");
+
+    // Split Mode SmartBar: WORD pills stay inside left_panel, ACTION pills inside right_panel,
+    // nothing floats in the transparent center gap.
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    compute_layout(1280, 360, true, lp, rp, gx, gy, gw, gh);
+    auto split_rects = compute_bar_rects(items, 1280, true, lp.x, lp.w, rp.x, rp.w);
+    check(split_rects.size() == items.size(), "SmartBar split: rect count matches item count");
+    bool words_in_left = true, actions_in_right = true;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& r = split_rects[i];
+        if (items[i].kind == BarKind::WORD) {
+            if (r.x < lp.x || r.x + r.w > lp.x + lp.w) words_in_left = false;
+        } else {
+            if (r.x < rp.x || r.x + r.w > rp.x + rp.w) actions_in_right = false;
+        }
+    }
+    check(words_in_left, "SmartBar split: all WORD pills stay inside left panel");
+    check(actions_in_right, "SmartBar split: all ACTION pills stay inside right panel");
 }
 
 
@@ -490,6 +509,10 @@ void test_regression_fixes() {
         check(!cfg.auto_correct, "Regression: parse_bool handles 'Off'");
         check(cfg.osk_split, "Regression: parse_bool handles 'True'");
         std::filesystem::remove(tmp_cfg);
+
+        // Unreadable / non-directory parent path must not throw filesystem_error
+        auto bad_cfg = deckglide::load_config("/dev/null/deckglide/config.ini");
+        check(bad_cfg.double_space_ms == 500, "Regression: load_config handles ENOTDIR without throwing");
     }
 
     // 3. Real Unix SEQPACKET OskServer + OskClient connection & 30-command burst delivery

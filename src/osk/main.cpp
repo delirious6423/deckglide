@@ -4,6 +4,7 @@
 #include "glide.hpp"
 #include "layout.hpp"
 #include "mod_state.hpp"
+#include "pad_filter.hpp"
 #include "smart_bar.hpp"
 
 #include <cairo/cairo.h>
@@ -139,6 +140,7 @@ struct OskApp {
     bool exclusive_zone = true;
     bool split_mode = false;
     double pad_dpi = 1.85;
+    double pad_overlap = 0.62;
     double lpad_click_force = 0.06;
     double rpad_click_force = 0.06;
     bool configured = false;
@@ -147,7 +149,7 @@ struct OskApp {
     Clock::time_point last_render_time{};
 
     // Pointer hover/drag & touchscreen glide state
-    enum class GlideSource : uint8_t { NONE, TOUCH, POINTER, PAD };
+    enum class GlideSource : uint8_t { NONE, TOUCH, POINTER, PAD, TRIG_L, TRIG_R };
     double ptr_x = -1, ptr_y = -1;
     bool   ptr_dragging = false;
     int32_t active_touch_id = -1;
@@ -195,6 +197,8 @@ struct OskApp {
     double lpad_cx = 0, lpad_cy = 0;
     double rpad_cx = 0, rpad_cy = 0;
     int    lpad_key = -1, rpad_key = -1;
+    int    lpad_bar = -1, rpad_bar = -1;
+    deckglide::osk::PadHoverFilter lpad_filter, rpad_filter;
     uint16_t lpad_prev_force = 0, rpad_prev_force = 0;
     int16_t  lpad_prev_raw_x = 0, lpad_prev_raw_y = 0;
     int16_t  rpad_prev_raw_x = 0, rpad_prev_raw_y = 0;
@@ -472,7 +476,7 @@ struct OskApp {
         glide_last_key = deckglide::osk::hit_test(keys, x, y);
     }
 
-    void update_glide(double x, double y, GlideSource src) {
+    void update_glide(double x, double y, GlideSource src, uint8_t haptic_pad = 0) {
         if (!glide_active || glide_source != src || glide_trail.empty()) return;
         const auto& prev = glide_trail.back();
         double d = std::hypot(x - prev.x, y - prev.y);
@@ -482,9 +486,9 @@ struct OskApp {
             glide_trail.push_back({x, y});
         }
         if (glide_len >= 28.0) {
-            int hit = deckglide::osk::hit_test(keys, x, y);
+            int hit = deckglide::osk::resolve_key_hover(keys, x, y, glide_last_key, grid_y, 2.5);
             if (hit != glide_last_key && hit >= 0) {
-                send_haptic(0, 150);
+                send_haptic(haptic_pad, 150);
                 glide_last_key = hit;
             }
             needs_redraw = true;
@@ -503,17 +507,17 @@ struct OskApp {
 
     void end_glide(double x, double y, GlideSource src, uint8_t haptic_pad = 0, bool emit_haptic = true) {
         if (!glide_active || glide_source != src) return;
-        update_glide(x, y, src);
+        update_glide(x, y, src, haptic_pad);
         glide_active = false;
         glide_source = GlideSource::NONE;
 
-        if (glide_len < 32.0) {
-            // Normal tap: check SmartBar pills first, then keys
+        if (glide_len < 28.0) {
+            // Normal tap: check SmartBar pills first, then Voronoi-snapped keys
             int bar_idx = hit_bar(x, y);
             if (bar_idx >= 0) {
                 activate_bar_item(bar_idx, haptic_pad, emit_haptic);
             } else {
-                int hit = deckglide::osk::hit_test(keys, x, y);
+                int hit = deckglide::osk::resolve_key_hover(keys, x, y, -1, grid_y, 0.0);
                 if (hit >= 0) {
                     trigger_key(hit, haptic_pad, emit_haptic);
                 }
@@ -915,7 +919,7 @@ struct OskApp {
                         lpad_key = deckglide::osk::hit_test(keys, lpad_cx, lpad_cy);
                         lpad_active = true;
                     }
-                    update_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
+                    update_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD, static_cast<uint8_t>(pad_glide_side));
                     if (!pad_glide_locked && glide_len >= 24.0) {
                         pad_glide_locked = true;
                     }
@@ -989,27 +993,37 @@ struct OskApp {
                 lpad_prev_force = frm.lpad_force;
                 lpad_prev_raw_x = frm.lpad_x;
                 lpad_prev_raw_y = frm.lpad_y;
+                lpad_filter.reset();
             }
             if (!freeze_l) {
-                double nx = std::clamp((static_cast<double>(frm.lpad_x) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
-                double ny = std::clamp((-static_cast<double>(frm.lpad_y) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
-                double new_cx = effective_split()
-                    ? (left_panel.x + 10.0 + nx * (left_panel.w - 20.0))
-                    : (grid_x + nx * (grid_w * 0.60));
-                double new_cy = grid_y + ny * grid_h;
-                int hit = deckglide::osk::hit_test(keys, new_cx, new_cy);
-                if (hit != lpad_key && hit >= 0) send_haptic(1, 180);
-                if (!lpad_active || hit != lpad_key || std::hypot(new_cx - lpad_cx, new_cy - lpad_cy) >= 1.0) {
+                lpad_filter.update_raw(frm.lpad_x, frm.lpad_y);
+                double new_cx = 0.0, new_cy = 0.0;
+                lpad_filter.project(true, effective_split(), pad_dpi, pad_overlap, height,
+                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy);
+                int bar_hit = (new_cy < grid_y) ? hit_bar(new_cx, new_cy) : -1;
+                int key_hit = (bar_hit >= 0)
+                    ? -1
+                    : deckglide::osk::resolve_key_hover(keys, new_cx, new_cy, lpad_key, grid_y);
+                if (bar_hit != lpad_bar && bar_hit >= 0) send_haptic(1, 160);
+                else if (key_hit != lpad_key && key_hit >= 0) send_haptic(1, 180);
+                if (!lpad_active || key_hit != lpad_key || bar_hit != lpad_bar ||
+                    std::hypot(new_cx - lpad_cx, new_cy - lpad_cy) >= 1.0) {
                     lpad_cx = new_cx;
                     lpad_cy = new_cy;
-                    lpad_key = hit;
+                    lpad_key = key_hit;
+                    lpad_bar = bar_hit;
                     needs_redraw = true;
                 }
             }
             lpad_active = true;
         } else if (lpad_active) {
+            if (glide_active && glide_source == GlideSource::TRIG_L) {
+                end_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1, glide_len >= 28.0);
+            }
             lpad_active = false;
             lpad_key = -1;
+            lpad_bar = -1;
+            lpad_filter.reset();
             lpad_prev_force = 0;
             lpad_had_press = false;
             needs_redraw = true;
@@ -1020,68 +1034,101 @@ struct OskApp {
                 rpad_prev_force = frm.rpad_force;
                 rpad_prev_raw_x = frm.rpad_x;
                 rpad_prev_raw_y = frm.rpad_y;
+                rpad_filter.reset();
             }
             if (!freeze_r) {
-                double nx = std::clamp((static_cast<double>(frm.rpad_x) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
-                double ny = std::clamp((-static_cast<double>(frm.rpad_y) + kPadSpan) / (2.0 * kPadSpan), 0.0, 1.0);
-                double new_cx = effective_split()
-                    ? (right_panel.x + 10.0 + nx * (right_panel.w - 20.0))
-                    : (grid_x + grid_w * 0.36 + nx * (grid_w * 0.64));
-                double new_cy = grid_y + ny * grid_h;
-                int hit = deckglide::osk::hit_test(keys, new_cx, new_cy);
-                if (hit != rpad_key && hit >= 0) send_haptic(0, 180);
-                if (!rpad_active || hit != rpad_key || std::hypot(new_cx - rpad_cx, new_cy - rpad_cy) >= 1.0) {
+                rpad_filter.update_raw(frm.rpad_x, frm.rpad_y);
+                double new_cx = 0.0, new_cy = 0.0;
+                rpad_filter.project(false, effective_split(), pad_dpi, pad_overlap, height,
+                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy);
+                int bar_hit = (new_cy < grid_y) ? hit_bar(new_cx, new_cy) : -1;
+                int key_hit = (bar_hit >= 0)
+                    ? -1
+                    : deckglide::osk::resolve_key_hover(keys, new_cx, new_cy, rpad_key, grid_y);
+                if (bar_hit != rpad_bar && bar_hit >= 0) send_haptic(0, 160);
+                else if (key_hit != rpad_key && key_hit >= 0) send_haptic(0, 180);
+                if (!rpad_active || key_hit != rpad_key || bar_hit != rpad_bar ||
+                    std::hypot(new_cx - rpad_cx, new_cy - rpad_cy) >= 1.0) {
                     rpad_cx = new_cx;
                     rpad_cy = new_cy;
-                    rpad_key = hit;
+                    rpad_key = key_hit;
+                    rpad_bar = bar_hit;
                     needs_redraw = true;
                 }
             }
             rpad_active = true;
         } else if (rpad_active) {
+            if (glide_active && glide_source == GlideSource::TRIG_R) {
+                end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, glide_len >= 28.0);
+            }
             rpad_active = false;
             rpad_key = -1;
+            rpad_bar = -1;
+            rpad_filter.reset();
             rpad_prev_force = 0;
             rpad_had_press = false;
             needs_redraw = true;
         }
 
-        // Trackpad clicks:
-        // - In Split Mode: instant independent clicks on BOTH pads for full 2-thumb rollover!
-        // - In Full Mode: press-and-glide (short click = key tap, hold & glide = swipe word).
+        // Trackpad clicks (including SmartBar pill clicks from either pad):
         if (effective_split()) {
-            if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && lpad_key >= 0) {
-                trigger_key(lpad_key, 1);
+            if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active) {
+                if (lpad_bar >= 0)      activate_bar_item(lpad_bar, 1, true);
+                else if (lpad_key >= 0) trigger_key(lpad_key, 1);
             }
-            if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && rpad_key >= 0) {
-                trigger_key(rpad_key, 0);
+            if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active) {
+                if (rpad_bar >= 0)      activate_bar_item(rpad_bar, 0, true);
+                else if (rpad_key >= 0) trigger_key(rpad_key, 0);
             }
         } else if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active) {
-            pad_glide_side = 1;
-            pad_glide_locked = false;
-            pad_glide_vx = pad_glide_vy = 0.0;
-            pad_glide_prev_x = frm.lpad_x;
-            pad_glide_prev_y = frm.lpad_y;
-            pad_glide_cx = lpad_cx;
-            pad_glide_cy = lpad_cy;
-            begin_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
-            send_haptic(1, 0);
+            if (lpad_bar >= 0) {
+                activate_bar_item(lpad_bar, 1, true);
+            } else {
+                pad_glide_side = 1;
+                pad_glide_locked = false;
+                pad_glide_vx = pad_glide_vy = 0.0;
+                pad_glide_prev_x = frm.lpad_x;
+                pad_glide_prev_y = frm.lpad_y;
+                pad_glide_cx = lpad_cx;
+                pad_glide_cy = lpad_cy;
+                begin_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
+                send_haptic(1, 0);
+            }
         } else if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active) {
-            pad_glide_side = 0;
-            pad_glide_locked = false;
-            pad_glide_vx = pad_glide_vy = 0.0;
-            pad_glide_prev_x = frm.rpad_x;
-            pad_glide_prev_y = frm.rpad_y;
-            pad_glide_cx = rpad_cx;
-            pad_glide_cy = rpad_cy;
-            begin_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
-            send_haptic(0, 0);
+            if (rpad_bar >= 0) {
+                activate_bar_item(rpad_bar, 0, true);
+            } else {
+                pad_glide_side = 0;
+                pad_glide_locked = false;
+                pad_glide_vx = pad_glide_vy = 0.0;
+                pad_glide_prev_x = frm.rpad_x;
+                pad_glide_prev_y = frm.rpad_y;
+                pad_glide_cx = rpad_cx;
+                pad_glide_cy = rpad_cy;
+                begin_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
+                send_haptic(0, 0);
+            }
         }
 
-        // L2 / R2 triggers still perform instant clicks (or Backspace / Enter when pad not touched)
+        // Decoupled L2 / R2 Trigger Actuation & Friction-Free 1:1 Trigger Hold-and-Glide:
+        // - When pad is touched: press trigger to tap key/SmartBar OR hold trigger while gliding
+        //   across keys with zero thumb downward press friction (works in Full & Split modes, with
+        //   instant dual-trigger rollover when the opposite trigger fires before 24px!).
+        // - When pad is untouched: L2 = Backspace, R2 = Enter.
+        const bool l2_down = (b & deckglide::OSK_BTN_L2) != 0;
+        const bool r2_down = (b & deckglide::OSK_BTN_R2) != 0;
+        const bool l2_fall = !l2_down && ((prev_btns & deckglide::OSK_BTN_L2) != 0);
+        const bool r2_fall = !r2_down && ((prev_btns & deckglide::OSK_BTN_R2) != 0);
+
         if (rising(deckglide::OSK_BTN_L2)) {
-            if (lpad_active && lpad_key >= 0) {
-                trigger_key(lpad_key, 1);
+            if (lpad_active) {
+                if (glide_active && glide_source == GlideSource::TRIG_R && glide_len < 24.0) {
+                    end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, false);
+                }
+                if (!glide_active) {
+                    begin_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L);
+                    send_haptic(1, 0);
+                }
             } else {
                 clear_suggestions();
                 double_space.reset();
@@ -1092,10 +1139,21 @@ struct OskApp {
                 update_prefix_suggestions();
                 refresh_smart_bar();
             }
+        } else if (l2_down && glide_active && glide_source == GlideSource::TRIG_L && lpad_active) {
+            update_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1);
+        } else if (l2_fall && glide_active && glide_source == GlideSource::TRIG_L) {
+            end_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1, glide_len >= 28.0);
         }
+
         if (rising(deckglide::OSK_BTN_R2)) {
-            if (rpad_active && rpad_key >= 0) {
-                trigger_key(rpad_key, 0);
+            if (rpad_active) {
+                if (glide_active && glide_source == GlideSource::TRIG_L && glide_len < 24.0) {
+                    end_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1, false);
+                }
+                if (!glide_active) {
+                    begin_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R);
+                    send_haptic(0, 0);
+                }
             } else {
                 clear_suggestions();
                 double_space.reset();
@@ -1105,6 +1163,10 @@ struct OskApp {
                 send_haptic(0, 750);
                 refresh_smart_bar();
             }
+        } else if (r2_down && glide_active && glide_source == GlideSource::TRIG_R && rpad_active) {
+            update_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0);
+        } else if (r2_fall && glide_active && glide_source == GlideSource::TRIG_R) {
+            end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, glide_len >= 28.0);
         }
 
         prev_btns = b;
@@ -1277,17 +1339,20 @@ struct OskApp {
             for (size_t i = 0; i < bar_items.size(); ++i) {
                 const auto& item = bar_items[i];
                 const auto& r = bar_rects[i];
+                const bool bar_hovered = (static_cast<int>(i) == lpad_bar || static_cast<int>(i) == rpad_bar);
                 draw_rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0);
                 if (item.kind == deckglide::osk::BarKind::ACTION) {
-                    cairo_set_source_rgba(cr, 0.22, 0.16, 0.08, 0.94);
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.36, 0.26, 0.12, 0.98);
+                    else             cairo_set_source_rgba(cr, 0.22, 0.16, 0.08, 0.94);
                     cairo_fill_preserve(cr);
                     cairo_set_source_rgba(cr, 1.0, 0.68, 0.20, 0.90);
                     cairo_set_line_width(cr, 1.5);
                     cairo_stroke(cr);
                     cairo_set_source_rgb(cr, 1.0, 0.88, 0.68);
                 } else {
-                    if (i == 0) cairo_set_source_rgba(cr, 0.14, 0.45, 0.72, 0.85);
-                    else        cairo_set_source_rgba(cr, 0.16, 0.19, 0.25, 0.95);
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.22, 0.58, 0.88, 0.96);
+                    else if (i == 0) cairo_set_source_rgba(cr, 0.14, 0.45, 0.72, 0.85);
+                    else             cairo_set_source_rgba(cr, 0.16, 0.19, 0.25, 0.95);
                     cairo_fill_preserve(cr);
                     cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, i == 0 ? 0.85 : 0.30);
                     cairo_set_line_width(cr, 1.2);
@@ -1545,6 +1610,7 @@ int main(int argc, char** argv) {
     app.exclusive_zone   = cfg.osk_exclusive_zone;
     app.split_mode       = cfg.osk_split;
     app.pad_dpi          = cfg.osk_pad_dpi;
+    app.pad_overlap      = cfg.osk_pad_overlap;
     app.lpad_click_force = cfg.lpad_click_force;
     app.rpad_click_force = cfg.rpad_click_force;
     app.auto_capitalize     = cfg.osk_auto_capitalize;

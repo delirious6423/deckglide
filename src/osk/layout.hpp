@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <linux/input-event-codes.h>
 #include <string>
@@ -220,6 +221,42 @@ inline int hit_test(const std::vector<KeyRect>& rects, double x, double y) {
         }
     }
     return -1;
+}
+
+
+// Hysteresis + Voronoi nearest-key resolver for dual-trackpad hover:
+// 1) Yields (-1) when cursor is in the top SmartBar strip (y < grid_y - 2).
+// 2) Keeps prev_key while cursor remains within +3.5px sticky margin (zero boundary LRA chatter).
+// 3) Exact hit_test match, or nearest key within 8px inter-key trench (eliminates dead gap clicks).
+inline int resolve_key_hover(const std::vector<KeyRect>& rects, double x, double y,
+                             int prev_key, double grid_y, double hysteresis_px = 3.5) {
+    if (y < grid_y - 2.0 || rects.empty()) return -1;
+
+    if (prev_key >= 0 && prev_key < static_cast<int>(rects.size())) {
+        const auto& pr = rects[prev_key];
+        if (x >= pr.x - hysteresis_px && x <= pr.x + pr.w + hysteresis_px &&
+            y >= pr.y - hysteresis_px && y <= pr.y + pr.h + hysteresis_px) {
+            return prev_key;
+        }
+    }
+
+    const int direct = hit_test(rects, x, y);
+    if (direct >= 0) return direct;
+
+    constexpr double kMaxSnapDist = 8.5;
+    int best_idx = -1;
+    double best_d2 = kMaxSnapDist * kMaxSnapDist;
+    for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
+        const auto& r = rects[i];
+        const double dx = (x < r.x) ? (r.x - x) : ((x > r.x + r.w) ? (x - (r.x + r.w)) : 0.0);
+        const double dy = (y < r.y) ? (r.y - y) : ((y > r.y + r.h) ? (y - (r.y + r.h)) : 0.0);
+        const double d2 = dx * dx + dy * dy;
+        if (d2 <= best_d2) {
+            best_d2 = d2;
+            best_idx = i;
+        }
+    }
+    return best_idx;
 }
 
 } // namespace deckglide::osk

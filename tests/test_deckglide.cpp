@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/mod_state.hpp"
+#include "../src/osk/pad_filter.hpp"
 #include "../src/osk/smart_bar.hpp"
 #include "../src/osk/glide.hpp"
 #include "../src/config.hpp"
@@ -679,6 +680,75 @@ void test_pr2_mod_latch_and_terminal_chords() {
           "PR2: Split Mode distributes idle terminal pills across left and right panels");
 }
 
+
+void test_pr3_pad_filter_voronoi_and_smartbar_reach() {
+    using namespace deckglide::osk;
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    auto keys = compute_layout(1280, 360, false, lp, rp, gx, gy, gw, gh);
+
+    // 1. Both left and right trackpads comfortably reach center columns T/G/B and Y/H/N at overlap = 0.62
+    auto find_letter = [&](char c) -> const KeyRect* {
+        for (const auto& kr : keys) {
+            if (kr.def && kr.def->lower && kr.def->lower[0] == c && kr.def->lower[1] == '\0') return &kr;
+        }
+        return nullptr;
+    };
+    const KeyRect* key_t = find_letter('t');
+    const KeyRect* key_y = find_letter('y');
+    const KeyRect* key_g = find_letter('g');
+    const KeyRect* key_h = find_letter('h');
+    check(key_t && key_y && key_g && key_h, "PR3: located center keys T, Y, G, H");
+
+    PadHoverFilter lfilt, rfilt;
+    double l_max_x = 0, l_cy = 0, r_min_x = 0, r_cy = 0;
+    lfilt.update_raw(32767, 0);
+    lfilt.project(true, false, 1.85, 0.62, 360, lp, rp, gx, gw, l_max_x, l_cy);
+    rfilt.update_raw(-32767, 0);
+    rfilt.project(false, false, 1.85, 0.62, 360, lp, rp, gx, gw, r_min_x, r_cy);
+
+    check(l_max_x > (key_y->x + key_y->w * 0.5) && l_max_x > (key_h->x + key_h->w * 0.5),
+          "PR3: left pad reaches past Y/H center column");
+    check(r_min_x < (key_t->x + key_t->w * 0.5) && r_min_x < (key_g->x + key_g->w * 0.5),
+          "PR3: right pad reaches past T/G center column");
+
+    // 2. Top of trackpad reaches SmartBar pills (y ~ 8..36px)
+    PadHoverFilter top_filt;
+    double top_cx = 0, top_cy = 0;
+    top_filt.update_raw(0, 32767);
+    top_filt.project(true, false, 1.85, 0.62, 360, lp, rp, gx, gw, top_cx, top_cy);
+    auto idle_rects = compute_bar_rects(compute_idle_macro_bar(), 1280);
+    check(top_cy >= 8.0 && top_cy <= 36.0, "PR3: top of trackpad projects directly into SmartBar strip");
+    check(resolve_key_hover(keys, top_cx, top_cy, -1, gy) == -1,
+          "PR3: resolve_key_hover yields (-1) when cursor is inside SmartBar strip");
+
+    // 3. Voronoi gap snapping + sticky hysteresis prevents chatter in 6px inter-key trench
+    const double gap_mid_x = key_g->x + key_g->w + 3.0; // Dead center of 6px gap between G and H!
+    const double gap_mid_y = key_g->y + key_g->h * 0.5;
+    check(hit_test(keys, gap_mid_x, gap_mid_y) == -1, "PR3: legacy hit_test returns -1 in 6px trench");
+    int snapped = resolve_key_hover(keys, gap_mid_x, gap_mid_y, -1, gy);
+    check(snapped >= 0, "PR3: Voronoi resolve_key_hover snaps 6px trench to nearest key (never -1)");
+
+    // Simulate 500 frames of Gaussian capacitive sensor noise right on the G/H border
+    std::mt19937 rng(1337);
+    std::normal_distribution<double> noise(0.0, 24.0);
+    PadHoverFilter jitter_filt;
+    int hover_key = -1;
+    int flips = 0;
+    for (int f = 0; f < 500; ++f) {
+        int16_t rx = static_cast<int16_t>(std::clamp(std::lround(11500.0 + noise(rng)), -32767L, 32767L));
+        int16_t ry = static_cast<int16_t>(std::clamp(std::lround(0.0 + noise(rng)), -32767L, 32767L));
+        jitter_filt.update_raw(rx, ry);
+        double cx = 0, cy = 0;
+        jitter_filt.project(true, false, 1.85, 0.62, 360, lp, rp, gx, gw, cx, cy);
+        int next_key = resolve_key_hover(keys, cx, cy, hover_key, gy);
+        if (f > 0 && next_key != hover_key) ++flips;
+        hover_key = next_key;
+    }
+    check(hover_key >= 0 && flips == 0,
+          "PR3: 500 frames of capacitive border noise produce ZERO key-border chatter flips");
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -695,6 +765,7 @@ int main() {
     test_regression_fixes();
     test_pr1_mmap_dictionary_zero_anon();
     test_pr2_mod_latch_and_terminal_chords();
+    test_pr3_pad_filter_voronoi_and_smartbar_reach();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

@@ -90,6 +90,7 @@ struct Config {
     bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
+    double osk_pad_overlap    = 0.62;   // Dual-pad center overlap fraction (0.50..0.75)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
     bool   double_space_period = true;  // Double-tap Space within window inserts ". "
     int    double_space_ms     = 500;   // Double-tap Space window in ms (100..1000)
@@ -201,6 +202,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "osk_exclusive_zone = true\n"
         << "osk_split = false\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
+        << "osk_pad_overlap = " << def.osk_pad_overlap << "\n"
         << "osk_auto_capitalize = " << (def.osk_auto_capitalize ? "true" : "false") << "\n"
         << "double_space_period = " << (def.double_space_period ? "true" : "false") << "\n"
         << "double_space_ms = " << def.double_space_ms << "\n"
@@ -292,6 +294,7 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
             else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, cfg.osk_split);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);
+            else if (key == "osk_pad_overlap")     cfg.osk_pad_overlap     = parse_double(val, 0.50, 0.75, cfg.osk_pad_overlap);
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, cfg.osk_auto_capitalize);
             else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, cfg.double_space_period);
             else if (key == "double_space_ms")     cfg.double_space_ms     = std::clamp(std::stoi(val), 100, 1000);

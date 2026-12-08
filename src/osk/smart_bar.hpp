@@ -334,4 +334,26 @@ inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y) 
     return -1;
 }
 
+
+// Emits word letters (with capitalization flags) plus a single trailing space ONLY if
+// the last emitted character in history is not already a space. Returns total keys emitted.
+template <typename EmitFn>
+inline size_t emit_word_with_space(const std::string& word, bool capitalize_first, bool all_caps,
+                                   const TypedHistory& history, EmitFn&& emit_fn) {
+    size_t emitted = 0;
+    for (size_t i = 0; i < word.size(); ++i) {
+        uint16_t code = 0;
+        bool shifted = false;
+        if (!ascii_to_key(word[i], code, shifted) || code == 0) continue;
+        bool upper = all_caps || (capitalize_first && i == 0) || shifted;
+        emit_fn(code, upper);
+        ++emitted;
+    }
+    if (history.empty() || history.back() != ' ') {
+        emit_fn(KEY_SPACE, false);
+        ++emitted;
+    }
+    return emitted;
+}
+
 } // namespace deckglide::osk

@@ -185,6 +185,47 @@ void test_typed_history_and_smart_bar() {
     check(hit_bar_rects(rects, 10.0, 200.0) == -1, "SmartBar: hit_bar_rects misses outside bar");
 }
 
+
+void test_suggestion_accept_trailing_space_and_clear() {
+    using namespace deckglide::osk;
+    TypedHistory h;
+    std::string emitted;
+    auto emit = [&](uint16_t code, bool shifted) {
+        h.record_key(code, shifted);
+        if (code == KEY_BACKSPACE) {
+            if (!emitted.empty()) emitted.pop_back();
+        } else {
+            char c = keycode_to_ascii(code, shifted);
+            if (c) emitted.push_back(c);
+        }
+    };
+
+    // Accept word -> word + exactly one space
+    size_t n1 = emit_word_with_space("hello", false, false, h, emit);
+    check(emitted == "hello ", "Suggestion accept: emits word + single space");
+    check(n1 == 6, "Suggestion accept: emitted count is word.size() + 1");
+
+    // Empty word after trailing space does not double-space
+    size_t n2 = emit_word_with_space("", false, false, h, emit);
+    check(emitted == "hello " && n2 == 0, "Suggestion accept: does not double-space if already ending with space");
+
+    // Simulating accepting a suggestion and clearing the bar: second tap hits no WORD pill
+    std::vector<std::string> suggestions = {"hello", "help"};
+    size_t last_glide = n1;
+    // Accept "help"
+    for (size_t i = 0; i < last_glide; ++i) emit(KEY_BACKSPACE, false);
+    emit_word_with_space(suggestions[1], false, false, h, emit);
+    suggestions.clear();
+    last_glide = 0;
+    check(emitted == "help ", "Suggestion accept: replaces previous glide word cleanly with single space");
+    auto bar_after = compute_smart_bar(h, suggestions, LastCommit{});
+    bool has_word_pill = false;
+    for (const auto& item : bar_after) {
+        if (item.kind == BarKind::WORD) has_word_pill = true;
+    }
+    check(!has_word_pill, "Suggestion accept: clears WORD pills from SmartBar");
+}
+
 } // namespace
 
 int main() {
@@ -193,6 +234,7 @@ int main() {
     test_bug1_slow_drag_emits_pulses_and_rate_limits();
     test_bug1_click_stability_and_hysteresis();
     test_typed_history_and_smart_bar();
+    test_suggestion_accept_trailing_space_and_clear();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

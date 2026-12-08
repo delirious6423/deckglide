@@ -249,15 +249,12 @@ struct OskApp {
         wl_region_destroy(reg);
     }
 
-    void type_word(const std::string& word, bool capitalize_first, bool all_caps) {
-        for (size_t i = 0; i < word.size(); ++i) {
-            uint16_t code = deckglide::osk::ascii_letter_to_keycode(word[i]);
-            if (code == 0) continue;
-            bool upper = all_caps || (capitalize_first && i == 0);
-            send_key(code, upper);
-        }
-        send_key(KEY_SPACE, false);
-        last_glide_chars = word.size() + 1;
+    size_t type_word(const std::string& word, bool capitalize_first, bool all_caps) {
+        size_t emitted = deckglide::osk::emit_word_with_space(
+            word, capitalize_first, all_caps, history,
+            [this](uint16_t code, bool shifted) { send_key(code, shifted); });
+        last_glide_chars = emitted;
+        return emitted;
     }
 
     int hit_bar(double x, double y) const {
@@ -274,6 +271,9 @@ struct OskApp {
                 send_key(KEY_BACKSPACE, false);
             }
             type_word(item.payload, false, caps_lock);
+            // Clear suggestion bar & stale replacement count so a second tap cannot eat text
+            suggestions.clear();
+            last_glide_chars = 0;
         }
         refresh_smart_bar();
     }

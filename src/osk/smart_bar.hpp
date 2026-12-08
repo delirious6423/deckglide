@@ -356,4 +356,26 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
     return emitted;
 }
 
+
+// Phone-style auto-capitalization from TypedHistory tail:
+// true if empty, or last non-space char is '.', '!', '?', or '\n'; otherwise false.
+inline bool auto_shift(const TypedHistory& history) {
+    if (history.empty()) return true;
+    const std::string_view v = history.view();
+    size_t i = v.size();
+    while (i > 0 && v[i - 1] == ' ') --i;
+    if (i == 0) return true;
+    const char c = v[i - 1];
+    return c == '.' || c == '!' || c == '?' || c == '\n';
+}
+
+// Effective uppercase state for letters (Caps Lock overrides; one-key override suppresses auto-shift).
+inline bool is_effective_upper(bool shift_once, bool caps_lock, bool auto_cap_enabled,
+                               bool auto_shift_override, const TypedHistory& history) {
+    if (caps_lock) return true;
+    if (shift_once) return true;
+    if (auto_cap_enabled && !auto_shift_override && auto_shift(history)) return true;
+    return false;
+}
+
 } // namespace deckglide::osk

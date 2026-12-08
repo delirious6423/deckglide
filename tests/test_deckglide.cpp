@@ -226,6 +226,57 @@ void test_suggestion_accept_trailing_space_and_clear() {
     check(!has_word_pill, "Suggestion accept: clears WORD pills from SmartBar");
 }
 
+
+void test_auto_shift() {
+    using namespace deckglide::osk;
+    TypedHistory h;
+    auto push_str = [&](const std::string& s) {
+        h.clear();
+        for (char c : s) h.push_char(c);
+    };
+
+    // Empty -> upper
+    check(auto_shift(h), "AutoShift: empty history -> upper");
+
+    // "hello " -> lower
+    push_str("hello ");
+    check(!auto_shift(h), "AutoShift: 'hello ' -> lower");
+
+    // "hello. " -> upper
+    push_str("hello. ");
+    check(auto_shift(h), "AutoShift: 'hello. ' -> upper");
+
+    // Backspace at sentence end: "hello. " -> "hello." (upper) -> "hello" (lower)
+    h.pop();
+    check(auto_shift(h), "AutoShift: 'hello.' after 1 backspace -> upper");
+    h.pop();
+    check(!auto_shift(h), "AutoShift: 'hello' after 2 backspaces -> lower");
+
+    // Digits & mid-sentence punctuation -> lower
+    push_str("123");
+    check(!auto_shift(h), "AutoShift: '123' -> lower");
+    push_str("hello, ");
+    check(!auto_shift(h), "AutoShift: 'hello, ' -> lower");
+
+    // Enter -> upper
+    push_str("hello");
+    h.record_key(KEY_ENTER, false);
+    check(auto_shift(h), "AutoShift: after Enter -> upper");
+
+    // Exclamation / question mark -> upper
+    push_str("wow! ");
+    check(auto_shift(h), "AutoShift: 'wow! ' -> upper");
+    push_str("why? ");
+    check(auto_shift(h), "AutoShift: 'why? ' -> upper");
+
+    // Caps lock overrides; one-key override suppresses auto-shift
+    push_str("hello ");
+    check(is_effective_upper(false, true, true, false, h), "AutoShift: caps lock overrides lower");
+    h.clear();
+    check(!is_effective_upper(false, false, true, true, h), "AutoShift: one-key override suppresses auto-shift");
+    check(is_effective_upper(false, false, true, false, h), "AutoShift: active when not overridden");
+}
+
 } // namespace
 
 int main() {
@@ -235,6 +286,7 @@ int main() {
     test_bug1_click_stability_and_hysteresis();
     test_typed_history_and_smart_bar();
     test_suggestion_accept_trailing_space_and_clear();
+    test_auto_shift();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

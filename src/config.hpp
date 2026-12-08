@@ -79,6 +79,7 @@ struct Config {
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
     bool   double_space_period = true;  // Double-tap Space within window inserts ". "
     int    double_space_ms     = 350;   // Double-tap Space window in ms (100..1000)
+    bool   auto_correct        = true;  // Auto-correct unknown words on Space (with 'keep' undo pill)
     std::string osk_command =
         "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
     std::string osk_close_command =
@@ -185,6 +186,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "osk_auto_capitalize = " << (def.osk_auto_capitalize ? "true" : "false") << "\n"
         << "double_space_period = " << (def.double_space_period ? "true" : "false") << "\n"
         << "double_space_ms = " << def.double_space_ms << "\n"
+        << "auto_correct = " << (def.auto_correct ? "true" : "false") << "\n"
         << "osk_command = " << def.osk_command << "\n"
         << "osk_close_command = " << def.osk_close_command << "\n\n"
         << "[Bindings]\n"
@@ -274,6 +276,7 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, cfg.osk_auto_capitalize);
             else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, cfg.double_space_period);
             else if (key == "double_space_ms")     cfg.double_space_ms     = std::clamp(std::stoi(val), 100, 1000);
+            else if (key == "auto_correct")        cfg.auto_correct        = parse_bool(val, cfg.auto_correct);
             else if (key == "osk_command")         cfg.osk_command         = val;
             else if (key == "osk_close_command")   cfg.osk_close_command   = val;
             else if (key == "dpad_up")             cfg.bind.dpad_up        = parse_action(val);

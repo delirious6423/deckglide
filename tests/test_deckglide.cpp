@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/smart_bar.hpp"
+#include "../src/osk/glide.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -336,6 +337,28 @@ void test_double_space_period() {
     check(out == "word  ", "DoubleSpace: programmatic space does not arm double-space");
 }
 
+
+void test_auto_correct_and_keep() {
+    using namespace deckglide::osk;
+    GlideEngine eng;
+    eng.load_words({"the", "hello", "world", "steam", "deck", "keyboard"});
+    check(eng.contains("hello"), "AutoCorrect: dictionary contains 'hello'");
+    check(!eng.contains("helo"), "AutoCorrect: dictionary does not contain 'helo'");
+    check(eng.auto_correct("hello").empty(), "AutoCorrect: valid word is not altered");
+    check(eng.auto_correct("teh") == "the", "AutoCorrect: transposition 'teh' -> 'the'");
+    check(eng.auto_correct("helo") == "hello", "AutoCorrect: missing char 'helo' -> 'hello'");
+    check(eng.auto_correct("wrold") == "world", "AutoCorrect: transposition 'wrold' -> 'world'");
+    check(eng.auto_correct("zzzzzz").empty(), "AutoCorrect: distant nonsense is not altered");
+
+    // Verify SmartBar surfaces 'keep teh' with highest action priority
+    TypedHistory h;
+    for (char c : std::string("the ")) h.push_char(c);
+    CorrectionUndo cu{true, "teh", 4};
+    auto items = compute_smart_bar(h, {}, LastCommit{}, cu);
+    check(!items.empty() && items[0].action == BarAction::KEEP_ORIGINAL && items[0].label == "keep teh",
+          "AutoCorrect: SmartBar surfaces 'keep teh' first");
+}
+
 } // namespace
 
 int main() {
@@ -347,6 +370,7 @@ int main() {
     test_suggestion_accept_trailing_space_and_clear();
     test_auto_shift();
     test_double_space_period();
+    test_auto_correct_and_keep();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

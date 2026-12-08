@@ -173,6 +173,7 @@ struct OskApp {
     bool auto_shift_override = false;
     bool double_space_period = true;
     int  double_space_ms = 350;
+    bool auto_correct = true;
     deckglide::osk::DoubleSpaceTracker double_space;
     Clock::time_point last_shift_tap{};
 
@@ -313,6 +314,17 @@ struct OskApp {
             // Clear suggestion bar & stale replacement count so a second tap cannot eat text
             suggestions.clear();
             last_glide_chars = 0;
+        } else if (item.kind == deckglide::osk::BarKind::ACTION &&
+                   item.action == deckglide::osk::BarAction::KEEP_ORIGINAL) {
+            if (correction_undo.active) {
+                for (size_t i = 0; i < correction_undo.replaced_len; ++i) {
+                    send_key(KEY_BACKSPACE, false);
+                }
+                const std::string orig = correction_undo.original;
+                correction_undo = {};
+                type_word(orig, false, false);
+                last_glide_chars = 0;
+            }
         }
         refresh_smart_bar();
     }
@@ -366,6 +378,7 @@ struct OskApp {
             // Glide swipe: match top candidate words
             auto matches = glide_engine.match(glide_trail, 3);
             if (!matches.empty()) {
+                correction_undo = {};
                 suggestions = matches;
                 const bool cap = effective_upper();
                 type_word(matches[0], cap, caps_lock);
@@ -423,11 +436,41 @@ struct OskApp {
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count();
         if (double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history)) {
+            correction_undo = {};
             send_key(KEY_BACKSPACE, false);
             send_key(KEY_DOT, false);
             send_key(KEY_SPACE, false);
         } else {
-            send_key(KEY_SPACE, false);
+            correction_undo = {};
+            bool corrected_now = false;
+            if (auto_correct) {
+                const std::string raw_word = history.current_word();
+                if (raw_word.size() >= 2) {
+                    std::string lower = raw_word;
+                    bool all_upper = true;
+                    for (char& ch : lower) {
+                        if (!std::isupper(static_cast<unsigned char>(ch))) all_upper = false;
+                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    }
+                    const std::string guess = glide_engine.auto_correct(lower);
+                    if (!guess.empty() && guess != lower) {
+                        const bool cap_first = std::isupper(static_cast<unsigned char>(raw_word[0])) != 0;
+                        for (size_t i = 0; i < raw_word.size(); ++i) {
+                            send_key(KEY_BACKSPACE, false);
+                        }
+                        const size_t emitted = deckglide::osk::emit_word_with_space(
+                            guess, cap_first, all_upper && raw_word.size() > 1, history,
+                            [this](uint16_t code, bool shifted) { send_key(code, shifted); });
+                        correction_undo = {true, raw_word, emitted};
+                        suggestions.clear();
+                        last_glide_chars = 0;
+                        corrected_now = true;
+                    }
+                }
+            }
+            if (!corrected_now) {
+                send_key(KEY_SPACE, false);
+            }
         }
         if (shift_once) shift_once = false;
         auto_shift_override = false;
@@ -472,6 +515,7 @@ struct OskApp {
             return;
         }
         double_space.reset();
+        correction_undo = {};
         if (symbols) {
             send_key(k->sym_code, k->sym_shift);
         } else {
@@ -1235,6 +1279,7 @@ int main() {
     app.auto_capitalize     = cfg.osk_auto_capitalize;
     app.double_space_period = cfg.double_space_period;
     app.double_space_ms     = cfg.double_space_ms;
+    app.auto_correct        = cfg.auto_correct;
     app.glide_engine.load_dictionary();
     app.display = wl_display_connect(nullptr);
     if (!app.display) {

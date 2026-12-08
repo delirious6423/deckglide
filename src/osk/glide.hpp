@@ -36,9 +36,80 @@ class GlideEngine {
 public:
     static constexpr int kSamples = 20;
 
+    void load_words(const std::vector<std::string>& list) {
+        words_.clear();
+        word_set_.clear();
+        words_.reserve(list.size());
+        for (std::string w : list) {
+            if (w.size() < 2 || w.size() > 24) continue;
+            bool ok = true;
+            for (char& ch : w) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                if (ch < 'a' || ch > 'z') { ok = false; break; }
+            }
+            if (ok && word_set_.insert(w).second) words_.push_back(std::move(w));
+        }
+    }
+
+    bool contains(const std::string& lower_word) const {
+        return word_set_.find(lower_word) != word_set_.end();
+    }
+
+    // Damerau-Levenshtein auto-correct against the loaded frequency list.
+    // Returns empty string if lower_word is already valid or no close match exists.
+    std::string auto_correct(const std::string& lower_word) const {
+        if (lower_word.size() < 2 || lower_word.size() > 24 || words_.empty()) return {};
+        for (char ch : lower_word) {
+            if (ch < 'a' || ch > 'z') return {};
+        }
+        if (contains(lower_word)) return {};
+
+        const int max_dist = (lower_word.size() <= 4) ? 1 : 2;
+        const int n = static_cast<int>(lower_word.size());
+        double best_score = 1e9;
+        size_t best_idx = words_.size();
+
+        int dp[26][26];
+        for (size_t idx = 0; idx < words_.size(); ++idx) {
+            const std::string& w = words_[idx];
+            const int m = static_cast<int>(w.size());
+            if (std::abs(m - n) > max_dist) continue;
+
+            for (int i = 0; i <= n; ++i) dp[i][0] = i;
+            for (int j = 0; j <= m; ++j) dp[0][j] = j;
+
+            for (int i = 1; i <= n; ++i) {
+                int row_min = max_dist + 1;
+                for (int j = 1; j <= m; ++j) {
+                    int cost = (lower_word[i - 1] == w[j - 1]) ? 0 : 1;
+                    int d = std::min({dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost});
+                    if (i > 1 && j > 1 &&
+                        lower_word[i - 1] == w[j - 2] && lower_word[i - 2] == w[j - 1]) {
+                        d = std::min(d, dp[i - 2][j - 2] + 1);
+                    }
+                    dp[i][j] = d;
+                    if (d < row_min) row_min = d;
+                }
+                if (row_min > max_dist) { dp[n][m] = max_dist + 1; break; }
+            }
+
+            const int dist_val = dp[n][m];
+            if (dist_val <= max_dist) {
+                // Distance-1 always outranks distance-2; frequency breaks ties
+                const double score = dist_val * 100.0 + std::log1p(static_cast<double>(idx)) * 4.0;
+                if (score < best_score) {
+                    best_score = score;
+                    best_idx = idx;
+                }
+            }
+        }
+        return (best_idx < words_.size()) ? words_[best_idx] : std::string{};
+    }
+
     bool load_dictionary() {
         words_.clear();
-        std::unordered_set<std::string> seen;
+        word_set_.clear();
+        auto& seen = word_set_;
         auto load_file = [&](const std::filesystem::path& p) -> bool {
             std::ifstream in(p);
             if (!in) return false;
@@ -207,6 +278,7 @@ private:
     }
 
     std::vector<std::string> words_;
+    std::unordered_set<std::string> word_set_;
     std::array<Pt, 26> letter_pos_{};
     std::array<bool, 26> has_letter_{};
     double avg_key_w_ = 90.0;

@@ -46,6 +46,21 @@ void install_signals() {
     sigaction(SIGTERM, &sa, nullptr);
 }
 
+struct DamageBox {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool empty() const { return x1 <= x0 || y1 <= y0; }
+    void include_rect(double rx, double ry, double rw, double rh, int max_w, int max_h, int pad = 3) {
+        if (rw <= 0.0 || rh <= 0.0) return;
+        int nx0 = std::clamp(static_cast<int>(std::floor(rx)) - pad, 0, max_w);
+        int ny0 = std::clamp(static_cast<int>(std::floor(ry)) - pad, 0, max_h);
+        int nx1 = std::clamp(static_cast<int>(std::ceil(rx + rw)) + pad, 0, max_w);
+        int ny1 = std::clamp(static_cast<int>(std::ceil(ry + rh)) + pad, 0, max_h);
+        if (nx1 <= nx0 || ny1 <= ny0) return;
+        if (empty()) { x0 = nx0; y0 = ny0; x1 = nx1; y1 = ny1; }
+        else { x0 = std::min(x0, nx0); y0 = std::min(y0, ny0); x1 = std::max(x1, nx1); y1 = std::max(y1, ny1); }
+    }
+};
+
 struct ShmBuffer {
     wl_buffer* buffer = nullptr;
     void*      data   = nullptr;
@@ -54,12 +69,23 @@ struct ShmBuffer {
     int        height = 0;
     bool       busy   = false;
 
+    // Per-buffer static-plate generation & previous dynamic overlay positions (0-byte RssAnon dirty-rect engine)
+    uint64_t   plate_gen   = 0;
+    bool       had_lpad    = false, had_rpad = false;
+    double     prev_lcx    = 0.0,   prev_lcy = 0.0;
+    double     prev_rcx    = 0.0,   prev_rcy = 0.0;
+    int        prev_lkey   = -1,    prev_rkey = -1;
+    int        prev_lbar   = -1,    prev_rbar = -1;
+    int        prev_focus  = -1,    prev_flash = -1;
+    bool       had_glide   = false;
+
     void destroy() {
         if (buffer) { wl_buffer_destroy(buffer); buffer = nullptr; }
         if (data && data != MAP_FAILED) { munmap(data, size); data = nullptr; }
         size = 0;
         width = height = 0;
         busy = false;
+        plate_gen = 0;
     }
 };
 
@@ -136,8 +162,10 @@ struct OskApp {
 
     ShmBuffer buffers[2];
     int width  = 1280;
-    int height = 360;
+    int height = 268;
+    int opacity_mode = 0;
     bool exclusive_zone = true;
+    uint64_t plate_gen = 1;
     bool split_mode = false;
     double pad_dpi = 1.85;
     double pad_overlap = 0.62;
@@ -278,7 +306,8 @@ struct OskApp {
         }
         bar_rects = deckglide::osk::compute_bar_rects(
             bar_items, width, effective_split(),
-            left_panel.x, left_panel.w, right_panel.x, right_panel.w);
+            left_panel.x, left_panel.w, right_panel.x, right_panel.w, height);
+        ++plate_gen;
         update_input_region();
         needs_redraw = true;
     }
@@ -459,6 +488,9 @@ struct OskApp {
                 case deckglide::osk::BarAction::MACRO_TILDE:
                     send_key(KEY_GRAVE, true);
                     break;
+                case deckglide::osk::BarAction::TOGGLE_GHOST:
+                    cycle_opacity_mode();
+                    break;
                 default:
                     break;
             }
@@ -550,15 +582,30 @@ struct OskApp {
         return 0;
     }
 
+    int effective_exclusive_zone() const {
+        return (exclusive_zone && opacity_mode == 0) ? height : 0;
+    }
+
+    void cycle_opacity_mode() {
+        opacity_mode = (opacity_mode + 1) % 3;
+        ++plate_gen;
+        if (layer_surf && surface) {
+            zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, effective_exclusive_zone());
+            wl_surface_commit(surface);
+        }
+        needs_redraw = true;
+    }
+
     void toggle_anchor() {
         top_anchored = !top_anchored;
+        ++plate_gen;
         if (layer_surf) {
             uint32_t anchor = (top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
                                             : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
                               ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
                               ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
             zwlr_layer_surface_v1_set_anchor(layer_surf, anchor);
-            zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, exclusive_zone ? height : 0);
+            zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, effective_exclusive_zone());
             wl_surface_commit(surface);
         }
         needs_redraw = true;
@@ -664,21 +711,26 @@ struct OskApp {
         const auto now_tp = Clock::now();
         switch (k->special) {
             case deckglide::osk::SpecialKey::SHIFT:
-                if (symbols && k->sym_code != 0) break; // Right-Shift acts as PgDn on Symbols layer
+                if (symbols && k->sym_code != 0) break;
                 toggle_shift(now_tp);
+                ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::CTRL:
                 ctrl_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::ALT:
                 if (symbols) meta_mod.on_keycap_tap(now_ms_of(now_tp), true);
                 else         alt_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::SUPER:
                 meta_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::SYMBOLS:
                 symbols = !symbols;
+                ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::MOVE:
                 toggle_anchor();
@@ -762,7 +814,7 @@ struct OskApp {
         if (rising(deckglide::OSK_BTN_Y))       { clear_suggestions(); handle_explicit_space(now); send_haptic(0, 650); }
         if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); double_space.reset(); correction_undo = {}; last_commit = {}; send_key(KEY_ENTER, false); send_haptic(0, 750); refresh_smart_bar(); }
         if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 650); }
-        if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; needs_redraw = true; send_haptic(0, 550); }
+        if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; ++plate_gen; needs_redraw = true; send_haptic(0, 550); }
         if (rising(deckglide::OSK_BTN_L1)) {
             if (!shift_mod.is_active() && auto_capitalize && !auto_shift_override &&
                 !has_chord_mods() && deckglide::osk::auto_shift(history)) {
@@ -772,6 +824,7 @@ struct OskApp {
                 shift_mod.on_hw_press(now_ms_of(now));
                 auto_shift_override = false;
             }
+            ++plate_gen;
             send_haptic(1, 550);
             needs_redraw = true;
         } else if (!(b & deckglide::OSK_BTN_L1) && (prev_btns & deckglide::OSK_BTN_L1)) {
@@ -783,6 +836,7 @@ struct OskApp {
             } else if (shift_mod.chord_used) {
                 auto_shift_override = false;
             }
+            ++plate_gen;
             needs_redraw = true;
         }
 
@@ -1180,9 +1234,59 @@ struct OskApp {
             if (!alloc_shm_buffer(shm, *sb, width, height)) return;
         }
 
+        const auto now = Clock::now();
+        if (flash_key >= 0 && now >= flash_until) flash_key = -1;
+        const int eff_focus = (!lpad_active && !rpad_active) ? find_key_idx(focus_row, focus_col) : -1;
+        const bool drawing_glide = (glide_active && glide_len >= 28.0 && glide_trail.size() >= 2);
+
+        // Compute dirty damage bounding box when static plate state matches this buffer's last generation
+        const bool full_repaint = (sb->plate_gen != plate_gen) || drawing_glide || sb->had_glide;
+        DamageBox dmg;
+        if (full_repaint) {
+            dmg = {0, 0, width, height};
+        } else {
+            auto add_key_idx = [&](int kidx) {
+                if (kidx >= 0 && kidx < static_cast<int>(keys.size())) {
+                    const auto& r = keys[kidx];
+                    dmg.include_rect(r.x, r.y, r.w, r.h, width, height, 4);
+                }
+            };
+            auto add_bar_idx = [&](int bidx) {
+                if (bidx >= 0 && bidx < static_cast<int>(bar_rects.size())) {
+                    const auto& r = bar_rects[bidx];
+                    dmg.include_rect(r.x, r.y, r.w, r.h, width, height, 4);
+                }
+            };
+            if (sb->had_lpad) dmg.include_rect(sb->prev_lcx - 25.0, sb->prev_lcy - 25.0, 50.0, 50.0, width, height, 2);
+            if (lpad_active)  dmg.include_rect(lpad_cx - 25.0, lpad_cy - 25.0, 50.0, 50.0, width, height, 2);
+            if (sb->had_rpad) dmg.include_rect(sb->prev_rcx - 25.0, sb->prev_rcy - 25.0, 50.0, 50.0, width, height, 2);
+            if (rpad_active)  dmg.include_rect(rpad_cx - 25.0, rpad_cy - 25.0, 50.0, 50.0, width, height, 2);
+            if (sb->prev_lkey != lpad_key)   { add_key_idx(sb->prev_lkey);  add_key_idx(lpad_key); }
+            if (sb->prev_rkey != rpad_key)   { add_key_idx(sb->prev_rkey);  add_key_idx(rpad_key); }
+            if (sb->prev_focus != eff_focus) { add_key_idx(sb->prev_focus); add_key_idx(eff_focus); }
+            if (sb->prev_flash != flash_key) { add_key_idx(sb->prev_flash); add_key_idx(flash_key); }
+            if (sb->prev_lbar != lpad_bar)   { add_bar_idx(sb->prev_lbar);  add_bar_idx(lpad_bar); }
+            if (sb->prev_rbar != rpad_bar)   { add_bar_idx(sb->prev_rbar);  add_bar_idx(rpad_bar); }
+            if (dmg.empty()) {
+                needs_redraw = false;
+                return;
+            }
+        }
+
         cairo_surface_t* cs = cairo_image_surface_create_for_data(
             static_cast<unsigned char*>(sb->data), CAIRO_FORMAT_ARGB32, width, height, width * 4);
         cairo_t* cr = cairo_create(cs);
+
+        if (!full_repaint) {
+            cairo_rectangle(cr, dmg.x0, dmg.y0, dmg.x1 - dmg.x0, dmg.y1 - dmg.y0);
+            cairo_clip(cr);
+        }
+
+        const bool is_ghost = (opacity_mode == 2);
+        const bool is_trans = (opacity_mode == 1);
+        const double panel_alpha = is_ghost ? 0.05 : (is_trans ? 0.48 : 0.96);
+        const double key_alpha   = is_ghost ? 0.10 : (is_trans ? 0.56 : 0.98);
+        const double mod_alpha   = is_ghost ? 0.12 : (is_trans ? 0.52 : 0.98);
 
         // Background (full bar or two floating iPad-style split panels with transparent center gap)
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -1193,27 +1297,24 @@ struct OskApp {
 
             auto draw_panel = [&](const deckglide::osk::PanelRect& p) {
                 draw_rounded_rect(cr, p.x, p.y, p.w, p.h, 14.0);
-                cairo_set_source_rgba(cr, 0.075, 0.09, 0.12, 0.96);
+                cairo_set_source_rgba(cr, 0.075, 0.09, 0.12, panel_alpha);
                 cairo_fill_preserve(cr);
-                cairo_set_source_rgba(cr, 0.22, 0.71, 1.0, 0.45);
+                cairo_set_source_rgba(cr, 0.22, 0.71, 1.0, is_ghost ? 0.65 : 0.45);
                 cairo_set_line_width(cr, 1.5);
                 cairo_stroke(cr);
             };
             draw_panel(left_panel);
             draw_panel(right_panel);
         } else {
-            cairo_set_source_rgba(cr, 0.075, 0.09, 0.12, 0.96);
+            cairo_set_source_rgba(cr, 0.075, 0.09, 0.12, panel_alpha);
             cairo_paint(cr);
             cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
             // Subtle accent border on edge facing desktop
-            cairo_set_source_rgba(cr, 0.22, 0.71, 1.0, 0.55);
+            cairo_set_source_rgba(cr, 0.22, 0.71, 1.0, is_ghost ? 0.70 : 0.55);
             cairo_rectangle(cr, 0, top_anchored ? (height - 2) : 0, width, 2);
             cairo_fill(cr);
         }
-
-        const auto now = Clock::now();
-        if (flash_key >= 0 && now >= flash_until) flash_key = -1;
 
         const int focused_idx = find_key_idx(focus_row, focus_col);
         const bool upper_letters = effective_upper();
@@ -1223,6 +1324,11 @@ struct OskApp {
 
         for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
             const auto& kr = keys[i];
+            if (!full_repaint &&
+                (kr.x + kr.w < dmg.x0 - 2 || kr.x > dmg.x1 + 2 ||
+                 kr.y + kr.h < dmg.y0 - 2 || kr.y > dmg.y1 + 2)) {
+                continue;
+            }
             const auto* kd = kr.def;
             const bool is_flash = (i == flash_key);
             const bool is_pad_hover = (i == lpad_key || i == rpad_key);
@@ -1239,26 +1345,29 @@ struct OskApp {
             // Key fill
             draw_rounded_rect(cr, kr.x, kr.y, kr.w, kr.h, 8.0);
             if (is_flash) {
-                cairo_set_source_rgba(cr, 0.22, 0.72, 1.0, 0.95);
+                cairo_set_source_rgba(cr, 0.22, 0.72, 1.0, is_ghost ? 0.75 : 0.95);
             } else if (is_active_mod) {
-                cairo_set_source_rgba(cr, 0.10, 0.56, 0.95, 0.90);
+                cairo_set_source_rgba(cr, 0.10, 0.56, 0.95, is_ghost ? 0.55 : 0.90);
             } else if (is_pad_hover) {
-                cairo_set_source_rgba(cr, 0.23, 0.35, 0.48, 0.98);
+                cairo_set_source_rgba(cr, 0.23, 0.35, 0.48, is_ghost ? 0.38 : (is_trans ? 0.74 : 0.98));
             } else if (is_focus) {
-                cairo_set_source_rgba(cr, 0.22, 0.32, 0.44, 0.98);
+                cairo_set_source_rgba(cr, 0.22, 0.32, 0.44, is_ghost ? 0.35 : (is_trans ? 0.70 : 0.98));
             } else if (kd->is_mod) {
-                cairo_set_source_rgba(cr, 0.125, 0.15, 0.195, 0.98);
+                cairo_set_source_rgba(cr, 0.125, 0.15, 0.195, mod_alpha);
             } else {
-                cairo_set_source_rgba(cr, 0.17, 0.20, 0.255, 0.98);
+                cairo_set_source_rgba(cr, 0.17, 0.20, 0.255, key_alpha);
             }
             cairo_fill_preserve(cr);
 
-            // Key border
+            // Key border (crisp cyan/white wireframe outlines in Ghost mode)
             if (is_focus || is_pad_hover) {
-                cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, 0.95);
+                cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, 0.96);
                 cairo_set_line_width(cr, 2.2);
+            } else if (is_ghost) {
+                cairo_set_source_rgba(cr, 0.45, 0.82, 1.0, 0.55);
+                cairo_set_line_width(cr, 1.35);
             } else {
-                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.08);
+                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, is_trans ? 0.20 : 0.08);
                 cairo_set_line_width(cr, 1.0);
             }
             cairo_stroke(cr);
@@ -1300,13 +1409,24 @@ struct OskApp {
                 cairo_close_path(cr);
                 cairo_fill(cr);
             } else {
-                cairo_set_font_size(cr, std::strlen(lbl) > 2 ? 15.0 : 20.0);
+                const double base_fs = (height <= 300) ? 18.0 : 20.0;
+                cairo_set_font_size(cr, std::strlen(lbl) > 2 ? (base_fs - 4.5) : base_fs);
                 cairo_text_extents_t ext{};
                 cairo_text_extents(cr, lbl, &ext);
                 double tx = kr.x + (kr.w - ext.width) * 0.5 - ext.x_bearing;
                 double ty = kr.y + (kr.h - ext.height) * 0.5 - ext.y_bearing;
-                cairo_move_to(cr, tx, ty);
-                cairo_show_text(cr, lbl);
+                if (is_ghost && !is_flash) {
+                    cairo_move_to(cr, tx, ty);
+                    cairo_text_path(cr, lbl);
+                    cairo_set_source_rgba(cr, 0.02, 0.04, 0.07, 0.88);
+                    cairo_set_line_width(cr, 2.6);
+                    cairo_stroke_preserve(cr);
+                    cairo_set_source_rgb(cr, 0.96, 0.98, 1.0);
+                    cairo_fill(cr);
+                } else {
+                    cairo_move_to(cr, tx, ty);
+                    cairo_show_text(cr, lbl);
+                }
             }
 
             // Draw Steam Deck-style controller button badge in the top-right corner of the key
@@ -1419,12 +1539,28 @@ struct OskApp {
         cairo_destroy(cr);
         cairo_surface_destroy(cs);
 
+        sb->plate_gen  = plate_gen;
+        sb->had_lpad   = lpad_active;
+        sb->had_rpad   = rpad_active;
+        sb->prev_lcx   = lpad_cx;
+        sb->prev_lcy   = lpad_cy;
+        sb->prev_rcx   = rpad_cx;
+        sb->prev_rcy   = rpad_cy;
+        sb->prev_lkey  = lpad_key;
+        sb->prev_rkey  = rpad_key;
+        sb->prev_lbar  = lpad_bar;
+        sb->prev_rbar  = rpad_bar;
+        sb->prev_focus = eff_focus;
+        sb->prev_flash = flash_key;
+        sb->had_glide  = drawing_glide;
+
         sb->busy = true;
         wl_surface_attach(surface, sb->buffer, 0, 0);
+        const int dx = dmg.x0, dy = dmg.y0, dw = dmg.x1 - dmg.x0, dh = dmg.y1 - dmg.y0;
         if (compositor_ver >= 4) {
-            wl_surface_damage_buffer(surface, 0, 0, width, height);
+            wl_surface_damage_buffer(surface, dx, dy, dw, dh);
         } else {
-            wl_surface_damage(surface, 0, 0, width, height);
+            wl_surface_damage(surface, dx, dy, dw, dh);
         }
         wl_surface_commit(surface);
         wl_display_flush(display);
@@ -1607,7 +1743,11 @@ int main(int argc, char** argv) {
     OskApp app;
     const auto cfg = deckglide::load_config(deckglide::default_config_path());
     app.height           = cfg.osk_height;
+    app.opacity_mode     = cfg.osk_opacity_mode;
     app.exclusive_zone   = cfg.osk_exclusive_zone;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--top") == 0) app.top_anchored = true;
+    }
     app.split_mode       = cfg.osk_split;
     app.pad_dpi          = cfg.osk_pad_dpi;
     app.pad_overlap      = cfg.osk_pad_overlap;
@@ -1640,10 +1780,10 @@ int main(int argc, char** argv) {
 
     zwlr_layer_surface_v1_set_size(app.layer_surf, 0, static_cast<uint32_t>(app.height));
     zwlr_layer_surface_v1_set_anchor(app.layer_surf,
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        (app.top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.exclusive_zone ? app.height : 0);
+    zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.effective_exclusive_zone());
     zwlr_layer_surface_v1_set_keyboard_interactivity(app.layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
     zwlr_layer_surface_v1_add_listener(app.layer_surf, &kLayerListener, &app);
     wl_surface_commit(app.surface);

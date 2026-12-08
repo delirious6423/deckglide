@@ -88,7 +88,7 @@ public:
         return false;
     }
 
-    void toggle(const deckglide::Config& cfg, bool ipc_connected, bool& osk_maybe_open) {
+    void toggle(const deckglide::Config& cfg, bool ipc_connected, bool& osk_maybe_open, bool dock_top = false) {
         if (cfg.osk_backend == "none") return;
         if (!cfg.uses_builtin_osk()) {
             std::string cmd = cfg.effective_osk_command();
@@ -104,7 +104,8 @@ public:
             return;
         }
         std::string bin = deckglide::builtin_osk_binary_path();
-        char* argv_exec[2] = { bin.data(), nullptr };
+        std::string top_arg = "--top";
+        char* argv_exec[3] = { bin.data(), dock_top ? top_arg.data() : nullptr, nullptr };
         posix_spawnattr_t attr{};
         posix_spawnattr_init(&attr);
         sigset_t def_sigs{};
@@ -246,7 +247,7 @@ struct EdgeState {
 
 void handle_button(const deckglide::Config& cfg, const deckglide::ActionBinding& act,
                    bool pressed, EdgeBtn& edge, std::bitset<KEY_CNT>& frame_keys,
-                   OskLauncher& osk_launcher, bool ipc_connected,
+                   OskLauncher& osk_launcher, bool ipc_connected, bool dock_top,
                    bool& osk_maybe_open, Clock::time_point now) {
     constexpr auto kCmdDebounce = std::chrono::milliseconds(250);
     switch (act.kind) {
@@ -255,7 +256,7 @@ void handle_button(const deckglide::Config& cfg, const deckglide::ActionBinding&
             break;
         case deckglide::ActionBinding::Kind::OSK:
             if (pressed && !edge.prev && (now - edge.last_fire) >= kCmdDebounce) {
-                osk_launcher.toggle(cfg, ipc_connected, osk_maybe_open);
+                osk_launcher.toggle(cfg, ipc_connected, osk_maybe_open, dock_top);
                 edge.last_fire = now;
             }
             break;
@@ -627,7 +628,8 @@ int main(int argc, char** argv) {
                     if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::KEY)
                         desktop_dev.tap_key(cfg.bind.menu.code);
                     else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK)
-                        osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open);
+                        osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open,
+                    cfg.osk_auto_dock && desktop_dev.should_auto_dock_top(cfg.osk_exclusive_zone, cfg.osk_opacity_mode));
                     else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::CMD)
                         spawn_command(cfg.bind.menu.cmd);
                 }
@@ -650,7 +652,8 @@ int main(int argc, char** argv) {
             // Steam + X -> Toggle On-Screen Keyboard
             if (st.x && !chord_x_prev) {
                 steam_chord_used = true;
-                osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open);
+                osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open,
+                    cfg.osk_auto_dock && desktop_dev.should_auto_dock_top(cfg.osk_exclusive_zone, cfg.osk_opacity_mode));
             }
             chord_x_prev = st.x;
 
@@ -870,28 +873,30 @@ int main(int argc, char** argv) {
         }
 
         const bool ipc_conn = osk_server.is_connected();
-        handle_button(cfg, cfg.bind.dpad_up,      st.dpad_up,      edges.dpad_up,      frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.dpad_down,    st.dpad_down,    edges.dpad_down,    frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.dpad_left,    st.dpad_left,    edges.dpad_left,    frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.dpad_right,   st.dpad_right,   edges.dpad_right,   frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.a,            st.a && !suppress_a_after_osk, edges.a, frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.b,            b_active,        edges.b,            frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.x,            st.x,            edges.x,            frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.y,            st.y,            edges.y,            frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l1,           st.l1,           edges.l1,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.rpad_press,   rpad_clicked,    edges.rpad_press,   frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        const bool dock_top = cfg.osk_auto_dock &&
+            desktop_dev.should_auto_dock_top(cfg.osk_exclusive_zone, cfg.osk_opacity_mode);
+        handle_button(cfg, cfg.bind.dpad_up,      st.dpad_up,      edges.dpad_up,      frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_down,    st.dpad_down,    edges.dpad_down,    frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_left,    st.dpad_left,    edges.dpad_left,    frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_right,   st.dpad_right,   edges.dpad_right,   frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.a,            st.a && !suppress_a_after_osk, edges.a, frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.b,            b_active,        edges.b,            frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.x,            st.x,            edges.x,            frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.y,            st.y,            edges.y,            frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l1,           st.l1,           edges.l1,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.rpad_press,   rpad_clicked,    edges.rpad_press,   frame_keys, osk_launcher, ipc_conn, dock_top, osk_maybe_open, now);
 
         for (uint16_t code : desktop_dev.registered_keys()) {
             desktop_dev.set_key(code, frame_keys.test(code));

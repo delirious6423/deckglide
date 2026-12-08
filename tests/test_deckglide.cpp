@@ -6,6 +6,7 @@
 #include "../src/osk/glide.hpp"
 #include "../src/config.hpp"
 #include "../src/osk_ipc.hpp"
+#include "../src/uinput_device.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -669,7 +670,7 @@ void test_pr2_mod_latch_and_terminal_chords() {
 
     auto idle_bar = compute_idle_macro_bar();
     check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
-          "PR2: idle macro bar exposes terminal quick-pills (Tab, Ctrl+C, Ctrl+R, Paste, /, ~)");
+          "PR2: idle macro bar exposes 6 symmetric terminal quick-pills");
     PanelRect lp{}, rp{};
     double gx = 0, gy = 0, gw = 0, gh = 0;
     compute_layout(1280, 360, true, lp, rp, gx, gy, gw, gh);
@@ -749,6 +750,32 @@ void test_pr3_pad_filter_voronoi_and_smartbar_reach() {
           "PR3: 500 frames of capacitive border noise produce ZERO key-border chatter flips");
 }
 
+
+void test_pr4_compact_268px_ghost_and_autodock() {
+    using namespace deckglide::osk;
+    deckglide::Config def_cfg;
+    check(def_cfg.osk_height == 268, "PR4: default osk_height is compact 268px (33.5% of 800p)");
+    check(def_cfg.osk_opacity_mode == 0 && def_cfg.osk_auto_dock, "PR4: default opacity_mode=0 and auto_dock=true");
+
+    // Verify 268px compact layout keeps >= 42px tall keycaps and zero overlap with SmartBar
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    auto keys = compute_layout(1280, 268, false, lp, rp, gx, gy, gw, gh);
+    auto bar = compute_bar_rects(compute_idle_macro_bar(), 1280, false, 0, 0, 0, 0, 268);
+    check(!keys.empty() && keys[0].h >= 41.5, "PR4: 268px layout preserves >= 42px tall keycaps");
+    check(!bar.empty() && (bar[0].y + bar[0].h) < gy,
+          "PR4: compact SmartBar pills (5..29px) never overlap Row 0 keys (y >= 34px)");
+
+    // Verify UinputDesktop virtual cursor auto-dock threshold
+    deckglide::UinputDesktop udev;
+    udev.set_estimated_cursor_y(320.0);
+    check(!udev.should_auto_dock_top(false, 0), "PR4: cursor in top half docks OSK at bottom");
+    udev.set_estimated_cursor_y(640.0);
+    check(!udev.should_auto_dock_top(true, 0), "PR4: exclusive solid mode stays docked at bottom (KWin pushes window)");
+    check(udev.should_auto_dock_top(false, 0), "PR4: non-exclusive overlay with low cursor auto-docks at top");
+    check(udev.should_auto_dock_top(true, 2), "PR4: Ghost wireframe mode with low cursor auto-docks at top");
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -766,6 +793,7 @@ int main() {
     test_pr1_mmap_dictionary_zero_anon();
     test_pr2_mod_latch_and_terminal_chords();
     test_pr3_pad_filter_voronoi_and_smartbar_reach();
+    test_pr4_compact_268px_ghost_and_autodock();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

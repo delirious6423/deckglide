@@ -86,7 +86,9 @@ struct Config {
     bool   auto_pause_steam   = true;
     int    mode_hold_ms       = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
     std::string osk_backend   = "builtin"; // builtin | plasma | custom | none
-    int    osk_height         = 360;    // Built-in OSK height in pixels
+    int    osk_height         = 268;    // Compact 800p OSK height in pixels (220..600)
+    int    osk_opacity_mode   = 0;      // 0 = solid, 1 = translucent, 2 = wireframe ghost
+    bool   osk_auto_dock      = true;   // Auto-dock top when cursor is in bottom viewport & non-exclusive
     bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
@@ -199,6 +201,8 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "mode_hold_ms = " << def.mode_hold_ms << "\n"
         << "osk_backend = " << def.osk_backend << "   # builtin | plasma | custom | none\n"
         << "osk_height = " << def.osk_height << "\n"
+        << "osk_opacity_mode = " << def.osk_opacity_mode << "   # 0 = solid, 1 = translucent, 2 = ghost\n"
+        << "osk_auto_dock = " << (def.osk_auto_dock ? "true" : "false") << "\n"
         << "osk_exclusive_zone = true\n"
         << "osk_split = false\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
@@ -291,6 +295,8 @@ inline Config load_config(const std::filesystem::path& path) {
                     cfg.osk_backend = val;
             }
             else if (key == "osk_height")          cfg.osk_height          = std::clamp(std::stoi(val), 220, 600);
+            else if (key == "osk_opacity_mode")    cfg.osk_opacity_mode    = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "osk_auto_dock")       cfg.osk_auto_dock       = parse_bool(val, cfg.osk_auto_dock);
             else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
             else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, cfg.osk_split);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);

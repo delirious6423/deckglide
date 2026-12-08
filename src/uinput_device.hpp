@@ -98,6 +98,11 @@ public:
     }
 
     bool is_open() const { return fd_ >= 0; }
+    double estimated_cursor_y() const { return est_cursor_y_; }
+    void set_estimated_cursor_y(double y) { est_cursor_y_ = std::clamp(y, 0.0, 800.0); }
+    bool should_auto_dock_top(bool exclusive_zone, int opacity_mode) const {
+        return (!exclusive_zone || opacity_mode > 0) && est_cursor_y_ > 500.0;
+    }
     const std::vector<uint16_t>& registered_keys() const { return registered_keys_; }
 
     void set_key(uint16_t code, bool pressed) {
@@ -122,6 +127,9 @@ public:
         int32_t whole = static_cast<int32_t>(std::trunc(acc));
         if (whole != 0) {
             acc -= static_cast<double>(whole);
+            if (code == REL_Y) {
+                est_cursor_y_ = std::clamp(est_cursor_y_ + static_cast<double>(whole), 0.0, 800.0);
+            }
             emit_raw(EV_REL, code, whole);
             dirty_ = true;
         }
@@ -175,6 +183,7 @@ private:
     std::array<double, REL_CNT> rel_accum_{};
     int32_t wheel_detent_v_ = 0;
     int32_t wheel_detent_h_ = 0;
+    double est_cursor_y_ = 400.0;
 };
 
 // Lightweight virtual Xbox-style gamepad created on demand when toggling Gamepad Mode.

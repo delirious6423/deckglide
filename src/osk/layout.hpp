@@ -130,10 +130,11 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
                                            double& grid_x, double& grid_y,
                                            double& grid_w, double& grid_h) {
     const auto& rows = keyboard_rows();
-    const double pad_x = std::max(14.0, width * 0.018);
-    const double pad_top = 42.0; // Room for top glide suggestion strip
-    const double pad_bot = 14.0;
-    const double gap = 6.0;
+    const bool compact = (height <= 300);
+    const double pad_x = std::max(12.0, width * 0.016);
+    const double pad_top = compact ? 34.0 : 42.0; // Room for top SmartBar strip
+    const double pad_bot = compact ? 6.0  : 14.0;
+    const double gap     = compact ? 4.0  : 6.0;
 
     grid_x = pad_x;
     grid_y = pad_top;

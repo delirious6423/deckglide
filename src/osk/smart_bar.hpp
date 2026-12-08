@@ -226,6 +226,7 @@ enum class BarAction : uint8_t {
     MACRO_PASTE,   // Idle terminal quick-pill: Paste (Shift+Insert / Ctrl+Shift+V)
     MACRO_SLASH,   // Idle terminal quick-pill: /
     MACRO_TILDE,   // Idle terminal quick-pill: ~
+    TOGGLE_GHOST,  // Cycle Solid -> Translucent -> Ghost Wireframe overlay
 };
 
 struct BarItem {
@@ -294,7 +295,7 @@ inline std::vector<BarItem> compute_idle_macro_bar() {
         {BarKind::ACTION, BarAction::MACRO_CTRL_R, "Ctrl+R", {}},
         {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",  {}},
         {BarKind::ACTION, BarAction::MACRO_SLASH,  "/",      {}},
-        {BarKind::ACTION, BarAction::MACRO_TILDE,  "~",      {}},
+        {BarKind::ACTION, BarAction::TOGGLE_GHOST, "Ghost",  {}},
     };
 }
 
@@ -310,13 +311,15 @@ inline std::vector<BarRect> compute_bar_rects(
     const std::vector<BarItem>& items, int width,
     bool split_mode = false,
     double left_x = 0.0, double left_w = 0.0,
-    double right_x = 0.0, double right_w = 0.0) {
+    double right_x = 0.0, double right_w = 0.0,
+    int surface_h = 360) {
 
     std::vector<BarRect> rects;
     if (items.empty() || width <= 0) return rects;
 
-    const double pill_h = 28.0;
-    const double py = 8.0;
+    const bool compact = (surface_h <= 300);
+    const double pill_h = compact ? 24.0 : 28.0;
+    const double py     = compact ? 5.0  : 8.0;
 
     auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         if (idxs.empty() || box_w <= 0.0) return;

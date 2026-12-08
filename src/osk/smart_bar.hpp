@@ -142,7 +142,7 @@ inline bool ascii_to_key(char c, uint16_t& code, bool& shifted) {
 }
 
 // Bounded 32-character history of what the OSK emitted (zero heap allocations).
-// Updated exclusively through send_key() so programmatic commits and taps stay in sync.
+// Updated exclusively through send_key() when no Ctrl/Alt/Meta chord is active.
 class TypedHistory {
 public:
     static constexpr size_t kMaxChars = 32;
@@ -169,14 +169,19 @@ public:
 
     void clear() { len_ = 0; }
 
-    void record_key(uint16_t code, bool shifted) {
+    void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false) {
+        if (has_non_shift_mod) {
+            // Chords like Ctrl+C, Ctrl+W, Alt+B alter cursor/app state without typing literal letters
+            if (code == KEY_W || code == KEY_U || code == KEY_C) clear();
+            return;
+        }
         if (code == KEY_BACKSPACE) {
             pop();
             return;
         }
         // Cursor navigation invalidates our local tail assumption
         if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN ||
-            code == KEY_HOME || code == KEY_END) {
+            code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN) {
             clear();
             return;
         }
@@ -215,6 +220,12 @@ enum class BarAction : uint8_t {
     WORD_DELETE,   // Send Ctrl+Backspace (WORD_DELETE IPC)
     UNDO_COMMIT,   // Revert last glide/suggestion commit
     LANGUAGE,      // Placeholder rank slot for future multi-language toggle
+    MACRO_TAB,     // Idle terminal quick-pill: Tab
+    MACRO_CTRL_C,  // Idle terminal quick-pill: Ctrl+C
+    MACRO_CTRL_R,  // Idle terminal quick-pill: Ctrl+R (reverse history search)
+    MACRO_PASTE,   // Idle terminal quick-pill: Paste (Shift+Insert / Ctrl+Shift+V)
+    MACRO_SLASH,   // Idle terminal quick-pill: /
+    MACRO_TILDE,   // Idle terminal quick-pill: ~
 };
 
 struct BarItem {
@@ -275,6 +286,18 @@ inline std::vector<BarItem> compute_smart_bar(
     return items;
 }
 
+// Clickable terminal & shell quick-pills rendered in the SmartBar whenever no typing suggestions are active.
+inline std::vector<BarItem> compute_idle_macro_bar() {
+    return {
+        {BarKind::ACTION, BarAction::MACRO_TAB,    "Tab",    {}},
+        {BarKind::ACTION, BarAction::MACRO_CTRL_C, "Ctrl+C", {}},
+        {BarKind::ACTION, BarAction::MACRO_CTRL_R, "Ctrl+R", {}},
+        {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",  {}},
+        {BarKind::ACTION, BarAction::MACRO_SLASH,  "/",      {}},
+        {BarKind::ACTION, BarAction::MACRO_TILDE,  "~",      {}},
+    };
+}
+
 struct BarRect {
     double x = 0.0;
     double y = 0.0;
@@ -305,7 +328,7 @@ inline std::vector<BarRect> compute_bar_rects(
             const auto& it = items[idx];
             double w = (it.kind == BarKind::WORD)
                 ? std::clamp(static_cast<double>(it.label.size()) * 11.0 + 44.0, 110.0, 170.0)
-                : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 74.0, 170.0);
+                : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 62.0, 170.0);
             widths.push_back(w);
             sum_w += w;
         }
@@ -343,8 +366,16 @@ inline std::vector<BarRect> compute_bar_rects(
             else                                action_idxs.push_back(i);
         }
         const double pad = 10.0;
-        layout_group(word_idxs,   left_x + pad,  std::max(0.0, left_w - 2.0 * pad),  8.0);
-        layout_group(action_idxs, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
+        if (word_idxs.empty() && action_idxs.size() >= 4) {
+            const size_t half = action_idxs.size() / 2;
+            std::vector<size_t> l_grp(action_idxs.begin(), action_idxs.begin() + static_cast<ptrdiff_t>(half));
+            std::vector<size_t> r_grp(action_idxs.begin() + static_cast<ptrdiff_t>(half), action_idxs.end());
+            layout_group(l_grp, left_x + pad,  std::max(0.0, left_w - 2.0 * pad),  8.0);
+            layout_group(r_grp, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
+        } else {
+            layout_group(word_idxs,   left_x + pad,  std::max(0.0, left_w - 2.0 * pad),  8.0);
+            layout_group(action_idxs, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
+        }
     } else {
         std::vector<size_t> all_idxs(items.size());
         for (size_t i = 0; i < items.size(); ++i) all_idxs[i] = i;
@@ -400,10 +431,10 @@ inline bool auto_shift(const TypedHistory& history) {
 }
 
 // Effective uppercase state for letters (Caps Lock overrides; one-key override suppresses auto-shift).
-inline bool is_effective_upper(bool shift_once, bool caps_lock, bool auto_cap_enabled,
+inline bool is_effective_upper(bool shift_active, bool caps_lock, bool auto_cap_enabled,
                                bool auto_shift_override, const TypedHistory& history) {
     if (caps_lock) return true;
-    if (shift_once) return true;
+    if (shift_active) return true;
     if (auto_cap_enabled && !auto_shift_override && auto_shift(history)) return true;
     return false;
 }
@@ -411,7 +442,6 @@ inline bool is_effective_upper(bool shift_once, bool caps_lock, bool auto_cap_en
 
 // Double-tap Space -> ". " state machine.
 // Only EXPLICIT Space taps feed on_explicit_space(); programmatic spaces and any other key call reset().
-// Returns number of trailing spaces to backspace before emitting ". " (0 = none, 1 = normal, 2 = after glide/suggestion space).
 class DoubleSpaceTracker {
 public:
     int on_explicit_space(int64_t now_ms, int window_ms, bool enabled, const TypedHistory& history) {

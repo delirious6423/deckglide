@@ -11,6 +11,9 @@ namespace deckglide::osk {
 enum class SpecialKey : uint8_t {
     NONE = 0,
     SHIFT,
+    CTRL,
+    ALT,
+    SUPER,
     SYMBOLS,
     MOVE,
     SPLIT,
@@ -86,7 +89,7 @@ inline const std::vector<std::vector<KeyDef>>& keyboard_rows() {
             {"k", "K", ";",  KEY_K, KEY_SEMICOLON, false, 1.0f},
             {"l", "L", "<",  KEY_L, KEY_COMMA, true,  1.0f},
             {"'", "\"", ">", KEY_APOSTROPHE, KEY_DOT, true, 1.0f},
-            {"Enter", "Enter", "Enter", KEY_ENTER, KEY_ENTER, false, 1.8f, SpecialKey::NONE, true, "R2"},
+            {"Enter", "Enter", "Enter", KEY_ENTER, KEY_ENTER, false, 1.8f, SpecialKey::NONE, true, "Menu"},
         },
         // Row 3: ZXCV
         {
@@ -100,20 +103,22 @@ inline const std::vector<std::vector<KeyDef>>& keyboard_rows() {
             {"m", "M", "Home", KEY_M, KEY_HOME, false, 1.0f},
             {",", "<", "End",  KEY_COMMA, KEY_END, false, 1.0f},
             {".", ">", "Del",  KEY_DOT, KEY_DELETE, false, 1.0f},
-            {"/", "?", "?",    KEY_SLASH, KEY_SLASH, true, 1.0f},
-            {"Shift", "Shift", "Shift", 0, 0, false, 1.7f, SpecialKey::SHIFT, true},
+            {"/", "?", "PgUp", KEY_SLASH, KEY_PAGEUP, false, 1.0f},
+            {"Shift", "Shift", "PgDn", 0, KEY_PAGEDOWN, false, 1.7f, SpecialKey::SHIFT, true},
         },
-        // Row 4: Bottom action & spacebar row
+        // Row 4: Bottom action, terminal modifiers & spacebar row
         {
-            {"Move", "Move", "Move", 0, 0, false, 1.4f, SpecialKey::MOVE, true, "View"},
-            {"Split", "Split", "Split", 0, 0, false, 1.3f, SpecialKey::SPLIT, true},
-            {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.1f, SpecialKey::NONE, true},
-            {"Space", "Space", "Space", KEY_SPACE, KEY_SPACE, false, 4.4f, SpecialKey::NONE, false, "Y"},
-            {"<", "<", "<", KEY_LEFT, KEY_LEFT, false, 1.0f, SpecialKey::NONE, true},
-            {"Dn", "Dn", "Dn", KEY_DOWN, KEY_DOWN, false, 1.0f, SpecialKey::NONE, true},
-            {"^", "^", "^", KEY_UP, KEY_UP, false, 1.0f, SpecialKey::NONE, true},
-            {">", ">", ">", KEY_RIGHT, KEY_RIGHT, false, 1.0f, SpecialKey::NONE, true},
-            {"Close", "Close", "Close", 0, 0, false, 1.5f, SpecialKey::CLOSE, true, "B"},
+            {"Move", "Move", "Move", 0, 0, false, 1.25f, SpecialKey::MOVE, true, "View"},
+            {"Split", "Split", "Split", 0, 0, false, 1.15f, SpecialKey::SPLIT, true},
+            {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.0f, SpecialKey::NONE, true},
+            {"Ctrl", "Ctrl", "Ctrl", 0, 0, false, 1.15f, SpecialKey::CTRL, true},
+            {"Alt", "Alt", "Super", 0, 0, false, 1.10f, SpecialKey::ALT, true},
+            {"Space", "Space", "Space", KEY_SPACE, KEY_SPACE, false, 3.55f, SpecialKey::NONE, false, "Y"},
+            {"<", "<", "<", KEY_LEFT, KEY_LEFT, false, 0.92f, SpecialKey::NONE, true},
+            {"Dn", "Dn", "Dn", KEY_DOWN, KEY_DOWN, false, 0.92f, SpecialKey::NONE, true},
+            {"^", "^", "^", KEY_UP, KEY_UP, false, 0.92f, SpecialKey::NONE, true},
+            {">", ">", ">", KEY_RIGHT, KEY_RIGHT, false, 0.92f, SpecialKey::NONE, true},
+            {"Close", "Close", "Close", 0, 0, false, 1.35f, SpecialKey::CLOSE, true, "B"},
         },
     };
     return kRows;
@@ -173,8 +178,8 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const double rx0 = right_panel.x + inner_pad;
     const double rw  = right_panel.w - 2.0 * inner_pad;
 
-    // Split index per row: rows 0..3 split 6 left / 6 right; row 4 splits 4 left / 5 right
-    static constexpr int kSplitCol[5] = {6, 6, 6, 6, 4};
+    // Split index per row: rows 0..3 split 6 left / 6 right; row 4 splits 5 left / 6 right
+    static constexpr int kSplitCol[5] = {6, 6, 6, 6, 5};
 
     for (int r = 0; r < nrows; ++r) {
         const auto& row = rows[r];

@@ -448,16 +448,27 @@ int main(int argc, char** argv) {
             deckglide::OskCommand cmd{};
             while (osk_server.recv_cmd(cmd)) {
                 if (cmd.type == deckglide::OskCmdType::KEY_TAP) {
-                    const bool shifted = (cmd.flags & 1u) != 0;
-                    if (shifted) {
-                        desktop_dev.set_key(KEY_LEFTSHIFT, true);
-                        desktop_dev.sync();
-                    }
+                    const bool meta    = (cmd.flags & deckglide::OSK_MOD_META)  != 0;
+                    const bool ctrl    = (cmd.flags & deckglide::OSK_MOD_CTRL)  != 0;
+                    const bool alt     = (cmd.flags & deckglide::OSK_MOD_ALT)   != 0;
+                    const bool ralt    = (cmd.flags & deckglide::OSK_MOD_RALT)  != 0;
+                    const bool shifted = (cmd.flags & deckglide::OSK_MOD_SHIFT) != 0;
+                    const bool any_mod = meta || ctrl || alt || ralt || shifted;
+                    if (meta)    desktop_dev.set_key(KEY_LEFTMETA,  true);
+                    if (ctrl)    desktop_dev.set_key(KEY_LEFTCTRL,  true);
+                    if (alt)     desktop_dev.set_key(KEY_LEFTALT,   true);
+                    if (ralt)    desktop_dev.set_key(KEY_RIGHTALT,  true);
+                    if (shifted) desktop_dev.set_key(KEY_LEFTSHIFT, true);
+                    if (any_mod) desktop_dev.sync();
+
                     desktop_dev.tap_key(cmd.code);
-                    if (shifted) {
-                        desktop_dev.set_key(KEY_LEFTSHIFT, false);
-                        desktop_dev.sync();
-                    }
+
+                    if (shifted) desktop_dev.set_key(KEY_LEFTSHIFT, false);
+                    if (ralt)    desktop_dev.set_key(KEY_RIGHTALT,  false);
+                    if (alt)     desktop_dev.set_key(KEY_LEFTALT,   false);
+                    if (ctrl)    desktop_dev.set_key(KEY_LEFTCTRL,  false);
+                    if (meta)    desktop_dev.set_key(KEY_LEFTMETA,  false);
+                    if (any_mod) desktop_dev.sync();
                 } else if (cmd.type == deckglide::OskCmdType::HAPTIC && cfg.haptics_enabled) {
                     const uint16_t dur = (cmd.value == 0)
                         ? static_cast<uint16_t>(cfg.haptics_click_us)

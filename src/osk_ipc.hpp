@@ -44,16 +44,25 @@ struct OskInputFrame {
     uint16_t lpad_force = 0, rpad_force = 0;
 };
 
+enum OskModFlag : uint8_t {
+    OSK_MOD_NONE  = 0u,
+    OSK_MOD_SHIFT = 1u << 0,
+    OSK_MOD_CTRL  = 1u << 1,
+    OSK_MOD_ALT   = 1u << 2,
+    OSK_MOD_RALT  = 1u << 3,
+    OSK_MOD_META  = 1u << 4,
+};
+
 enum class OskCmdType : uint8_t {
-    KEY_TAP = 1,
-    HAPTIC  = 2,
+    KEY_TAP     = 1,
+    HAPTIC      = 2,
     CLOSE       = 3,
     WORD_DELETE = 4,
 };
 
 struct OskCommand {
     OskCmdType type  = OskCmdType::CLOSE;
-    uint8_t    flags = 0; // bit 0 = shift
+    uint8_t    flags = 0; // Bitmask of OskModFlag
     uint16_t   code  = 0; // Linux KEY_* code, or haptic pad (0=Right, 1=Left)
     uint16_t   value = 0; // Haptic duration_us
 };

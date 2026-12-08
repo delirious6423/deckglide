@@ -3,6 +3,7 @@
 #include "../osk_ipc.hpp"
 #include "glide.hpp"
 #include "layout.hpp"
+#include "mod_state.hpp"
 #include "smart_bar.hpp"
 
 #include <cairo/cairo.h>
@@ -172,8 +173,11 @@ struct OskApp {
 
     int  focus_row = 1;
     int  focus_col = 5;
-    bool shift_once = false;
-    bool caps_lock  = false;
+    deckglide::osk::ModLatch shift_mod;
+    deckglide::osk::ModLatch ctrl_mod;
+    deckglide::osk::ModLatch alt_mod;
+    deckglide::osk::ModLatch meta_mod;
+    bool ext_capslock = false;
     bool symbols    = false;
     bool auto_capitalize = true;
     bool auto_shift_override = false;
@@ -181,7 +185,10 @@ struct OskApp {
     int  double_space_ms = 500;
     bool auto_correct = true;
     deckglide::osk::DoubleSpaceTracker double_space;
-    Clock::time_point last_shift_tap{};
+
+    static int64_t now_ms_of(Clock::time_point tp) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+    }
 
     // Dual trackpad cursors, click-freeze stabilization, & press-and-glide state
     bool   lpad_active = false, rpad_active = false;
@@ -217,9 +224,14 @@ struct OskApp {
 
     bool effective_split() const { return split_mode && width >= 500; }
 
+    bool has_chord_mods() const {
+        return ctrl_mod.is_active() || alt_mod.is_active() || meta_mod.is_active();
+    }
+
     bool effective_upper() const {
+        if (has_chord_mods()) return shift_mod.is_active();
         return deckglide::osk::is_effective_upper(
-            shift_once, caps_lock, auto_capitalize, auto_shift_override, history);
+            shift_mod.is_active(), shift_mod.is_locked(), auto_capitalize, auto_shift_override, history);
     }
 
     static bool is_ascii_letter_key(const deckglide::osk::KeyDef* kd) {
@@ -227,28 +239,39 @@ struct OskApp {
     }
 
     void toggle_shift(Clock::time_point now) {
-        if (caps_lock) {
-            caps_lock = false;
-            shift_once = false;
+        const int64_t ms = now_ms_of(now);
+        if (shift_mod.is_locked()) {
+            shift_mod.reset();
             auto_shift_override = auto_capitalize && deckglide::osk::auto_shift(history);
-        } else if (shift_once &&
-                   std::chrono::duration_cast<std::chrono::milliseconds>(now - last_shift_tap).count() < 400) {
-            caps_lock = true;
-            shift_once = false;
-            auto_shift_override = false;
-        } else if (!shift_once && auto_capitalize && !auto_shift_override &&
-                   deckglide::osk::auto_shift(history)) {
+        } else if (!shift_mod.is_active() && auto_capitalize && !auto_shift_override &&
+                   !has_chord_mods() && deckglide::osk::auto_shift(history)) {
             // User explicitly tapped Shift OFF while auto-shift is active: suppress for one character
             auto_shift_override = true;
         } else {
-            shift_once = !shift_once;
+            shift_mod.on_keycap_tap(ms, true);
             auto_shift_override = false;
-            last_shift_tap = now;
         }
+    }
+
+    uint8_t consume_chord_mod_flags(bool shifted, bool is_letter) {
+        bool eff_shift = shifted;
+        if (is_letter && ext_capslock) eff_shift = !eff_shift;
+        uint8_t flags = eff_shift ? static_cast<uint8_t>(deckglide::OSK_MOD_SHIFT) : uint8_t{0};
+        if (ctrl_mod.is_active()) flags |= deckglide::OSK_MOD_CTRL;
+        if (alt_mod.is_active())  flags |= deckglide::OSK_MOD_ALT;
+        if (meta_mod.is_active()) flags |= deckglide::OSK_MOD_META;
+        shift_mod.on_key_emitted();
+        ctrl_mod.on_key_emitted();
+        alt_mod.on_key_emitted();
+        meta_mod.on_key_emitted();
+        return flags;
     }
 
     void refresh_smart_bar() {
         bar_items = deckglide::osk::compute_smart_bar(history, suggestions, last_commit, correction_undo);
+        if (bar_items.empty()) {
+            bar_items = deckglide::osk::compute_idle_macro_bar();
+        }
         bar_rects = deckglide::osk::compute_bar_rects(
             bar_items, width, effective_split(),
             left_panel.x, left_panel.w, right_panel.x, right_panel.w);
@@ -323,7 +346,7 @@ struct OskApp {
 
         if (item.kind == deckglide::osk::BarKind::WORD) {
             bool cap = false;
-            bool all_caps = caps_lock;
+            bool all_caps = shift_mod.is_locked();
             size_t del_count = last_glide_chars;
             std::string prev_text;
             if (suggestions_from_prefix) {
@@ -368,7 +391,7 @@ struct OskApp {
             const size_t emitted = type_word(item.payload, cap, all_caps);
             last_commit = {true, emitted, std::move(prev_text)};
             correction_undo = {};
-            if (shift_once) shift_once = false;
+            shift_mod.on_key_emitted();
             auto_shift_override = false;
             // Clear suggestion bar & stale replacement count so a second tap cannot eat text
             suggestions.clear();
@@ -407,6 +430,34 @@ struct OskApp {
             last_glide_chars = 0;
             suggestions_from_prefix = false;
             update_prefix_suggestions();
+        } else if (item.kind == deckglide::osk::BarKind::ACTION) {
+            switch (item.action) {
+                case deckglide::osk::BarAction::MACRO_TAB:
+                    send_key_flags(KEY_TAB, 0);
+                    break;
+                case deckglide::osk::BarAction::MACRO_CTRL_C:
+                    send_key_flags(KEY_C, deckglide::OSK_MOD_CTRL);
+                    break;
+                case deckglide::osk::BarAction::MACRO_CTRL_R:
+                    send_key_flags(KEY_R, deckglide::OSK_MOD_CTRL);
+                    break;
+                case deckglide::osk::BarAction::MACRO_PASTE:
+                    if (ctrl_mod.is_active()) {
+                        ctrl_mod.on_key_emitted();
+                        send_key_flags(KEY_V, deckglide::OSK_MOD_CTRL);
+                    } else {
+                        send_key_flags(KEY_V, deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_SHIFT);
+                    }
+                    break;
+                case deckglide::osk::BarAction::MACRO_SLASH:
+                    send_key(KEY_SLASH, false);
+                    break;
+                case deckglide::osk::BarAction::MACRO_TILDE:
+                    send_key(KEY_GRAVE, true);
+                    break;
+                default:
+                    break;
+            }
         }
         refresh_smart_bar();
     }
@@ -475,9 +526,9 @@ struct OskApp {
                 suggestions_from_prefix = false;
                 suggestions = matches;
                 const bool cap = effective_upper();
-                const size_t emitted = type_word(matches[0], cap, caps_lock);
+                const size_t emitted = type_word(matches[0], cap, shift_mod.is_locked());
                 last_commit = {true, emitted, ""};
-                if (shift_once) shift_once = false;
+                shift_mod.on_key_emitted();
                 auto_shift_override = false;
                 if (emit_haptic) send_haptic(haptic_pad, 0);
             }
@@ -509,14 +560,30 @@ struct OskApp {
         needs_redraw = true;
     }
 
-    void send_key(uint16_t code, bool shifted) {
+    void send_key_flags(uint16_t code, uint8_t mod_flags) {
         if (code == 0) return;
-        history.record_key(code, shifted);
+        const bool shifted = (mod_flags & deckglide::OSK_MOD_SHIFT) != 0;
+        const bool non_shift = (mod_flags & (deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_ALT |
+                                             deckglide::OSK_MOD_RALT | deckglide::OSK_MOD_META)) != 0;
+        history.record_key(code, shifted, non_shift);
         deckglide::OskCommand cmd{};
         cmd.type  = deckglide::OskCmdType::KEY_TAP;
-        cmd.flags = shifted ? 1u : 0u;
+        cmd.flags = mod_flags;
         cmd.code  = code;
         ipc.send_cmd(cmd);
+    }
+
+    void send_key(uint16_t code, bool shifted) {
+        bool eff_shift = shifted;
+        if (ext_capslock) {
+            for (char c = 'a'; c <= 'z'; ++c) {
+                if (deckglide::osk::ascii_letter_to_keycode(c) == code) {
+                    eff_shift = !eff_shift;
+                    break;
+                }
+            }
+        }
+        send_key_flags(code, eff_shift ? static_cast<uint8_t>(deckglide::OSK_MOD_SHIFT) : uint8_t{0});
     }
 
     void send_haptic(uint8_t pad, uint16_t us) {
@@ -577,7 +644,7 @@ struct OskApp {
                 send_key(KEY_SPACE, false);
             }
         }
-        if (shift_once) shift_once = false;
+        shift_mod.on_key_emitted();
         auto_shift_override = false;
         refresh_smart_bar();
     }
@@ -590,9 +657,21 @@ struct OskApp {
         needs_redraw = true;
         if (emit_haptic) send_haptic(haptic_pad, 0); // 0 = use user's configured haptics_click_us
 
+        const auto now_tp = Clock::now();
         switch (k->special) {
             case deckglide::osk::SpecialKey::SHIFT:
-                toggle_shift(Clock::now());
+                if (symbols && k->sym_code != 0) break; // Right-Shift acts as PgDn on Symbols layer
+                toggle_shift(now_tp);
+                return;
+            case deckglide::osk::SpecialKey::CTRL:
+                ctrl_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                return;
+            case deckglide::osk::SpecialKey::ALT:
+                if (symbols) meta_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                else         alt_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                return;
+            case deckglide::osk::SpecialKey::SUPER:
+                meta_mod.on_keycap_tap(now_ms_of(now_tp), true);
                 return;
             case deckglide::osk::SpecialKey::SYMBOLS:
                 symbols = !symbols;
@@ -631,15 +710,18 @@ struct OskApp {
         suggestions.clear();
         last_glide_chars = 0;
         suggestions_from_prefix = false;
+        const bool had_chord = has_chord_mods();
         if (symbols) {
-            send_key(k->sym_code, k->sym_shift);
+            const uint8_t flags = consume_chord_mod_flags(k->sym_shift || shift_mod.is_active(), false);
+            send_key_flags(k->sym_code, flags);
         } else {
-            const bool upper = is_ascii_letter_key(k) ? effective_upper() : (shift_once || caps_lock);
-            send_key(k->code, upper);
-            if (shift_once) shift_once = false;
+            const bool is_let = is_ascii_letter_key(k);
+            const bool upper = is_let ? effective_upper() : shift_mod.is_active();
+            const uint8_t flags = consume_chord_mod_flags(upper, is_let);
+            send_key_flags(k->code, flags);
             auto_shift_override = false;
         }
-        update_prefix_suggestions();
+        if (!had_chord) update_prefix_suggestions();
         refresh_smart_bar();
     }
 
@@ -678,8 +760,25 @@ struct OskApp {
         if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 650); }
         if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; needs_redraw = true; send_haptic(0, 550); }
         if (rising(deckglide::OSK_BTN_L1)) {
-            toggle_shift(now);
+            if (!shift_mod.is_active() && auto_capitalize && !auto_shift_override &&
+                !has_chord_mods() && deckglide::osk::auto_shift(history)) {
+                shift_mod.on_hw_press(now_ms_of(now));
+                auto_shift_override = true;
+            } else {
+                shift_mod.on_hw_press(now_ms_of(now));
+                auto_shift_override = false;
+            }
             send_haptic(1, 550);
+            needs_redraw = true;
+        } else if (!(b & deckglide::OSK_BTN_L1) && (prev_btns & deckglide::OSK_BTN_L1)) {
+            const bool was_override_candidate = auto_shift_override && !shift_mod.chord_used;
+            shift_mod.on_hw_release(now_ms_of(now), true);
+            if (was_override_candidate) {
+                shift_mod.reset();
+                auto_shift_override = true;
+            } else if (shift_mod.chord_used) {
+                auto_shift_override = false;
+            }
             needs_redraw = true;
         }
 
@@ -1056,7 +1155,7 @@ struct OskApp {
 
         const int focused_idx = find_key_idx(focus_row, focus_col);
         const bool upper_letters = effective_upper();
-        const bool upper_other   = shift_once || caps_lock;
+        const bool upper_other   = shift_mod.is_active();
 
         cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
 
@@ -1066,8 +1165,12 @@ struct OskApp {
             const bool is_flash = (i == flash_key);
             const bool is_pad_hover = (i == lpad_key || i == rpad_key);
             const bool is_focus = (i == focused_idx && !lpad_active && !rpad_active);
+            const bool is_shift_key = (kd->special == deckglide::osk::SpecialKey::SHIFT && !(symbols && kd->sym_code != 0));
             const bool is_active_mod =
-                (kd->special == deckglide::osk::SpecialKey::SHIFT && upper_letters) ||
+                (is_shift_key && upper_letters) ||
+                (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_active()) ||
+                (kd->special == deckglide::osk::SpecialKey::ALT && (symbols ? meta_mod.is_active() : alt_mod.is_active())) ||
+                (kd->special == deckglide::osk::SpecialKey::SUPER && meta_mod.is_active()) ||
                 (kd->special == deckglide::osk::SpecialKey::SYMBOLS && symbols) ||
                 (kd->special == deckglide::osk::SpecialKey::SPLIT && split_mode);
 
@@ -1101,7 +1204,10 @@ struct OskApp {
             // Label (or crisp Cairo vector arrows for arrow keys — zero font fallback issues)
             const bool key_upper = is_ascii_letter_key(kd) ? upper_letters : upper_other;
             const char* lbl = symbols ? kd->sym : (key_upper ? kd->upper : kd->lower);
-            if (kd->special == deckglide::osk::SpecialKey::SHIFT && caps_lock) lbl = "CAPS";
+            if (is_shift_key && shift_mod.is_locked()) lbl = "CAPS";
+            else if (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_locked()) lbl = "CTRL*";
+            else if (kd->special == deckglide::osk::SpecialKey::ALT && !symbols && alt_mod.is_locked()) lbl = "ALT*";
+            else if (kd->special == deckglide::osk::SpecialKey::ALT && symbols && meta_mod.is_locked()) lbl = "SUP*";
 
             if (is_flash) cairo_set_source_rgb(cr, 0.05, 0.08, 0.12);
             else          cairo_set_source_rgb(cr, 0.93, 0.95, 0.98);
@@ -1445,6 +1551,7 @@ int main(int argc, char** argv) {
     app.double_space_period = cfg.double_space_period;
     app.double_space_ms     = cfg.double_space_ms;
     app.auto_correct        = cfg.auto_correct;
+    app.ext_capslock = deckglide::osk::read_system_capslock_led();
     app.glide_engine.load_dictionary();
     app.display = wl_display_connect(nullptr);
     if (!app.display) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/pad_tracker.hpp"
+#include "../src/osk/mod_state.hpp"
 #include "../src/osk/smart_bar.hpp"
 #include "../src/osk/glide.hpp"
 #include "../src/config.hpp"
@@ -619,6 +620,65 @@ void test_pr1_mmap_dictionary_zero_anon() {
     std::filesystem::remove(tmp_bin, ec);
 }
 
+
+void test_pr2_mod_latch_and_terminal_chords() {
+    using namespace deckglide::osk;
+    ModLatch m;
+    check(!m.is_active(), "PR2: ModLatch starts OFF");
+
+    m.on_keycap_tap(1000);
+    check(m.mode == ModMode::ONE_SHOT && m.is_active(), "PR2: single keycap tap latches ONE_SHOT");
+    m.on_key_emitted();
+    check(!m.is_active(), "PR2: ONE_SHOT clears after one emitted key");
+
+    m.on_keycap_tap(2000);
+    m.on_keycap_tap(2200);
+    check(m.is_locked(), "PR2: double tap <= 350ms enters LOCKED");
+    m.on_key_emitted();
+    m.on_key_emitted();
+    check(m.is_locked(), "PR2: LOCKED persists across multiple emitted keys");
+    m.on_keycap_tap(3000);
+    check(!m.is_active(), "PR2: tapping LOCKED modifier clears to OFF");
+
+    m.on_hw_press(4000);
+    check(m.is_held(), "PR2: L1 press enters HELD");
+    m.on_key_emitted();
+    check(m.is_held(), "PR2: L1 HELD persists after key 1");
+    m.on_key_emitted();
+    m.on_key_emitted();
+    check(m.is_held(), "PR2: L1 HELD persists after keys 2 & 3");
+    m.on_hw_release(4500);
+    check(!m.is_active(), "PR2: L1 release after chord drops cleanly to OFF");
+
+    m.on_hw_press(5000);
+    m.on_hw_release(5120);
+    check(m.mode == ModMode::ONE_SHOT, "PR2: L1 quick tap with no chord latches ONE_SHOT");
+    m.on_hw_press(5250);
+    m.on_hw_release(5340);
+    check(m.is_locked(), "PR2: L1 quick double-tap latches LOCKED (Caps Lock)");
+
+    TypedHistory h;
+    h.record_key(KEY_L, false, false);
+    h.record_key(KEY_S, false, false);
+    check(h.view() == "ls", "PR2: normal keys recorded");
+    h.record_key(KEY_R, false, true);
+    check(h.view() == "ls", "PR2: Ctrl+R does not append 'r' to TypedHistory");
+    h.record_key(KEY_C, false, true);
+    check(h.empty(), "PR2: Ctrl+C clears stale TypedHistory");
+
+    auto idle_bar = compute_idle_macro_bar();
+    check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
+          "PR2: idle macro bar exposes terminal quick-pills (Tab, Ctrl+C, Ctrl+R, Paste, /, ~)");
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    compute_layout(1280, 360, true, lp, rp, gx, gy, gw, gh);
+    auto split_idle = compute_bar_rects(idle_bar, 1280, true, lp.x, lp.w, rp.x, rp.w);
+    check(split_idle.size() == 6 &&
+          split_idle[0].x >= lp.x && (split_idle[2].x + split_idle[2].w) <= (lp.x + lp.w) &&
+          split_idle[3].x >= rp.x && (split_idle[5].x + split_idle[5].w) <= (rp.x + rp.w),
+          "PR2: Split Mode distributes idle terminal pills across left and right panels");
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -634,6 +694,7 @@ int main() {
     test_word_delete_and_config();
     test_regression_fixes();
     test_pr1_mmap_dictionary_zero_anon();
+    test_pr2_mod_latch_and_terminal_chords();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

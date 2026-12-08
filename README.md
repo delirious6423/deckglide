@@ -13,14 +13,16 @@ In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller in
 
 ## Features
 * **Apache-2.0 Licensed** — clean-room C++20 implementation.
-* **Built-in Native Wayland OSK (`deckglide-osk`, default-on & optional):**
-  * **0 MB RAM when closed**, spawns only when toggled via `X` or `Steam + X`.
-  * **Pushes windows cleanly above the keyboard** (Wayland `wlr-layer-shell` exclusive zone) so bottom text boxes are never blocked—and **never steals window focus**.
-  * **Dual-Trackpad Typing & Trackpad Press-and-Glide:** Glowing thumb cursors, LRA haptic ticks across keys, matching soft-press clicks, and **Trackpad Press-and-Glide** (short click = key tap, press-and-drag across keys = glide word).
+* **Built-in Native Wayland & Gamescope OSK (`deckglide-osk`, default-on & optional):**
+  * **0 MB RAM when closed** — spawns via direct `posix_spawn` when toggled with `X` or `Steam + X` (no `/bin/sh` or `pkill` scan), and maps its precompiled 10,000-word dictionary (`words.bin`) read-only via `mmap` (**`12 kB` `RssAnon`**, `14×` faster cold load).
+  * **Compact `268 px` Viewport, 3-State Ghost Alpha & Auto-Dock:** Pushes windows cleanly above the keyboard (Wayland `wlr-layer-shell` exclusive zone) without stealing focus, reclaims `92 px` on `1280×800` displays, cycles **Solid → Translucent → Ghost wireframe** (`L3` / `osk_opacity_mode`), auto-docks away from the cursor (`osk_auto_dock`), and clips redraws with zero-`RssAnon` dirty-rect damage.
+  * **Dual-Trackpad Typing, Adaptive Hover Filter & Trigger Glide:** Glowing thumb cursors with `PadHoverFilter` jitter suppression, `+3.5 px` Voronoi key hysteresis, full-surface SmartBar trackpad reach, symmetric `osk_pad_overlap = 0.62`, **Trackpad Press-and-Glide**, and friction-free **`L2`/`R2` hold-and-glide** swiping.
   * **iPad-style Split Mode (`Split` key / `osk_split`):** Splits the keyboard into left/right floating panels with a transparent click-through center gap and independent 2-thumb rollover.
-  * **Glide / Swipe Typing & Unified SmartBar:** 10,000-word frequency dictionary, glowing cyan trail, personal wordlist (`~/.config/deckglide/user_words.txt`), and a unified **SmartBar** displaying blue word/prefix completion pills alongside amber contextual action pills (`keep <word>`, `word` delete via `Ctrl+Backspace`, `undo` last commit).
-  * **Smart Typing Helpers:** Phone-style **auto-capitalization** (`osk_auto_capitalize`) with one-key Shift override, **double-tap Space to `. `** (`double_space_period`, `double_space_ms`), and **auto-correct on Space** (`auto_correct`) with instant `keep <word>` undo.
-  * **Steam Deck-style on-key controller badges & shortcuts:** `X` Backspace (hold-to-repeat), `Y` Space, `L1` Shift/Caps, `R1` Symbols, `Menu` Enter, `L2`/`R2` dual behavior (clicks hovered trackpad key when pad is touched, or Backspace / Enter when unhovered), `View` (`Options`) Move Top/Bottom, `B` Close.
+  * **Terminal Modifiers, Dual-Role `L1` & Idle Macro SmartBar:** Full `Ctrl`/`Alt`/`Super`/`Shift` modifier support with 4-state `ModLatch` (one-shot tap, hold-chord across multiple letters, double-tap lock), CapsLock LED sync, `Ctrl`/`Alt`/`PgUp`/`PgDn` keys, and clickable idle terminal macro pills in the SmartBar.
+  * **Glide / Swipe Typing & Unified SmartBar:** 10,000-word `mmap` frequency dictionary, glowing cyan trail, personal wordlist (`~/.config/deckglide/user_words.txt`), and a unified **SmartBar** displaying blue word/prefix completion pills alongside amber contextual action pills (`keep <word>`, `word` delete via `Ctrl+Backspace`, `undo` last commit).
+  * **Smart Typing Helpers:** Phone-style **auto-capitalization** (`osk_auto_capitalize`) with one-key Shift override, **double-tap Space to `. `** (`double_space_period`, `double_space_ms`), **auto-correct on Space** (`auto_correct`) with 26-bit char-mask pruning and instant `keep <word>` undo, and a **3-stage accelerated Backspace** repeat curve.
+  * **Steam Deck-style on-key controller badges & back-grip shortcuts:** `X` Backspace (3-stage hold-to-repeat), `Y` Space, `L1` dual-role Shift/Caps, `R1` Symbols, `Menu` Enter, `L2`/`R2` click/hold-to-glide (or Backspace / Enter when unhovered), `View` (`Options`) Move Top/Bottom, `B` Close, plus back grips (`L3` Ghost alpha, `L5` Ctrl, `R4` word-delete, `R5` accept suggestion; `L4` left unbound by default for external dictation tools).
+  * **Gamescope Gaming Mode Overlay (`steam_mode = osk_only`):** Zero-build-dependency lazy `dlopen("libxcb.so.1")` `STEAM_OVERLAY` presenter for non-focus-stealing OSK coexistence in Gaming Mode.
   * **Optional:** Switch to KDE Plasma Keyboard, any custom keyboard, or none via `osk_backend = builtin | plasma | custom | none` in `config.ini` (or install with `./install.sh --no-osk`).
 * **Dual Trackpads + Real LRA Haptics:**
   * Right trackpad pointer with micro-jitter filter, smooth acceleration, trackball inertia, 3-stage click-freeze stabilization, soft-press clicks (`rpad_click_force = 0.06`), and real `HIDIOCSFEATURE` LRA haptics.
@@ -60,13 +62,13 @@ To uninstall cleanly at any time:
 
 ## Building from Source
 
-Using any container with `g++` (C++20), `make`, `wayland-scanner`, `cairo`, `wayland-protocols`, and `wlr-protocols` (e.g., an Arch Distrobox):
+Using any container with `g++` (C++20), `make`, `wayland-scanner`, `cairo`, and `wayland-protocols` (e.g., an Arch Distrobox — `wlr-layer-shell-unstable-v1.xml` is vendored in `protocols/` and `libxcb` is loaded lazily at runtime via `dlopen`):
 ```bash
 git clone https://github.com/delirious6423/deckglide.git
 cd deckglide
-make
-make test
-make memcheck
+make          # builds build/deckglide, build/deckglide-osk, and build/words.bin
+make test     # runs 154 unit & regression assertions
+make memcheck # verifies daemon RssAnon <= 1,024 kB
 ./scripts/install.sh
 ```
 
@@ -84,6 +86,7 @@ On first run, DeckGlide creates `~/.config/deckglide/config.ini`. Any edits you 
 ---
 
 ## License & Attribution
+* See [CHANGELOG.md](CHANGELOG.md) for full release history.
 * Licensed under the **Apache License, Version 2.0**—see [LICENSE](LICENSE).
-* Includes the 10,000-word English frequency list (`data/words.txt`) derived from [first20hours/google-10000-english](https://github.com/first20hours/google-10000-english) (MIT License).
+* Includes the 10,000-word English frequency list (`data/words.txt`) derived from [first20hours/google-10000-english](https://github.com/first20hours/google-10000-english) (MIT License) and the vendored `protocols/wlr-layer-shell-unstable-v1.xml` protocol definition (Copyright © 2017 Drew DeVault)—see [NOTICE](NOTICE).
 * This project is an independent open-source project and is not affiliated with or endorsed by Valve Corporation. Steam, Steam Deck, and SteamOS are trademarks of Valve Corporation.

@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 
 namespace deckglide {
 
@@ -39,6 +40,18 @@ struct ButtonBindings {
     ActionBinding lpad_press   = parse_action("BTN_MIDDLE");
     ActionBinding rpad_press   = parse_action("BTN_LEFT");
 };
+
+inline std::string builtin_osk_binary_path() {
+    if (const char* env_bin = std::getenv("DECKGLIDE_OSK_BIN"); env_bin && *env_bin) {
+        if (::access(env_bin, X_OK) == 0) return env_bin;
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        std::string p = std::string(home) + "/.local/bin/deckglide-osk";
+        if (::access(p.c_str(), X_OK) == 0) return p;
+    }
+    if (::access("./build/deckglide-osk", X_OK) == 0) return "./build/deckglide-osk";
+    return "/usr/bin/deckglide-osk";
+}
 
 struct Config {
     // Right trackpad pointer tuning
@@ -88,6 +101,8 @@ struct Config {
 
     ButtonBindings bind;
 
+    bool uses_builtin_osk() const { return osk_backend == "builtin"; }
+
     std::string effective_osk_command() const {
         if (osk_backend == "none") return {};
         if (osk_backend == "plasma") {
@@ -99,7 +114,7 @@ struct Config {
                    "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.forceActivate; fi";
         }
         if (osk_backend == "custom") return osk_command;
-        // "builtin" (default)
+        // "builtin" (fallback shell string; daemon uses direct posix_spawn)
         return "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
     }
 

@@ -41,6 +41,15 @@ if [ "$INSTALL_OSK" -eq 1 ]; then
         chmod 755 "$HOME/.local/bin/deckglide-osk.new"
         mv -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
         [ -f "$DATA_DIR/words.txt" ] && cp "$DATA_DIR/words.txt" "$HOME/.local/share/deckglide/words.txt"
+        if [ -f "$BIN_DIR/words.bin" ]; then
+            cp "$BIN_DIR/words.bin" "$HOME/.local/share/deckglide/words.bin"
+        elif [ -f "$DATA_DIR/words.bin" ]; then
+            cp "$DATA_DIR/words.bin" "$HOME/.local/share/deckglide/words.bin"
+        elif [ -f "$HOME/.local/share/deckglide/words.txt" ]; then
+            "$HOME/.local/bin/deckglide-osk" --compile-dict \
+                "$HOME/.local/share/deckglide/words.txt" \
+                "$HOME/.local/share/deckglide/words.bin" || true
+        fi
     else
         echo "Warning: deckglide-osk not found or not executable in $BIN_DIR; skipping OSK install." >&2
     fi

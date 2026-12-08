@@ -4,10 +4,12 @@ CXXFLAGS  ?= -std=c++20 -O2 -Wall -Wextra -pthread -static-libstdc++ -static-lib
 CFLAGS    ?= -O2 -Wall
 TARGET    := build/deckglide
 OSK_BIN   := build/deckglide-osk
+WORDS_BIN := build/words.bin
 SRCS      := src/main.cpp
 HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp
 
-WLR_LAYER_XML ?= /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
+SYS_WLR_XML   := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
+WLR_LAYER_XML ?= $(shell [ -f $(SYS_WLR_XML) ] && echo $(SYS_WLR_XML) || echo protocols/wlr-layer-shell-unstable-v1.xml)
 XDG_SHELL_XML ?= /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
 GEN_DIR       := build/proto
 LAYER_H       := $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.h
@@ -20,7 +22,7 @@ OSK_LIBS   := $(shell pkg-config --libs wayland-client cairo)
 
 .PHONY: all clean install test memcheck
 
-all: $(TARGET) $(OSK_BIN)
+all: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 
 $(TARGET): $(SRCS) $(HDRS)
 	@mkdir -p build
@@ -48,7 +50,10 @@ $(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(LAYER_C) -o $(GEN_DIR)/wlr-layer-shell.o
 	$(CXX) $(CXXFLAGS) -I$(GEN_DIR) $(OSK_CFLAGS) src/osk/main.cpp $(GEN_DIR)/xdg-shell.o $(GEN_DIR)/wlr-layer-shell.o $(OSK_LIBS) -o $(OSK_BIN)
 
-install: $(TARGET) $(OSK_BIN)
+$(WORDS_BIN): $(OSK_BIN) data/words.txt
+	./$(OSK_BIN) --compile-dict data/words.txt $(WORDS_BIN)
+
+install: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 	@mkdir -p $(HOME)/.local/bin $(HOME)/.local/share/deckglide $(HOME)/.config/systemd/user
 	cp $(TARGET) $(HOME)/.local/bin/deckglide.new
 	chmod 755 $(HOME)/.local/bin/deckglide.new
@@ -57,12 +62,13 @@ install: $(TARGET) $(OSK_BIN)
 	chmod 755 $(HOME)/.local/bin/deckglide-osk.new
 	mv -f $(HOME)/.local/bin/deckglide-osk.new $(HOME)/.local/bin/deckglide-osk
 	cp data/words.txt $(HOME)/.local/share/deckglide/words.txt
+	cp $(WORDS_BIN) $(HOME)/.local/share/deckglide/words.bin
 	cp systemd/deckglide.service $(HOME)/.config/systemd/user/deckglide.service
 
 TEST_BIN  := build/test_deckglide
 TEST_SRCS := tests/test_deckglide.cpp
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) $(WORDS_BIN)
 	./$(TEST_BIN)
 
 $(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp

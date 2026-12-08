@@ -579,6 +579,46 @@ void test_regression_fixes() {
 
 } // namespace
 
+
+void test_pr1_mmap_dictionary_zero_anon() {
+    using namespace deckglide::osk;
+    const std::filesystem::path tmp_bin = "/tmp/deckglide_test_words_" + std::to_string(::getpid()) + ".bin";
+    check(GlideEngine::compile_dictionary_file("data/words.txt", tmp_bin),
+          "PR1: compile_dictionary_file builds words.bin from data/words.txt");
+
+    GlideEngine eng;
+    check(eng.mmap_dictionary_file(tmp_bin), "PR1: mmap_dictionary_file maps words.bin");
+    check(eng.is_mmapped(), "PR1: GlideEngine reports is_mmapped() == true");
+    check(eng.word_count() > 9000, "PR1: mapped dictionary contains >9000 valid words");
+    check(eng.contains("keyboard") && eng.contains("steam") && !eng.contains("kyeboard"),
+          "PR1: O(log N) binary search contains() works on mmapped arena");
+    check(eng.auto_correct("kyeboard") == "keyboard",
+          "PR1: bitmask-pruned auto_correct resolves 'kyeboard' -> 'keyboard'");
+    auto prefs = eng.prefix_complete("stea", 3);
+    check(!prefs.empty() && prefs[0] == "steam",
+          "PR1: sorted-arena prefix_complete preserves top frequency rank");
+
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    auto keys = compute_layout(1280, 360, false, lp, rp, gx, gy, gw, gh);
+    eng.update_key_centers(keys);
+
+    // Construct an exact synthetic swipe across h -> e -> l -> l -> o
+    auto key_pt = [&](char c) -> Pt {
+        for (const auto& kr : keys) {
+            if (kr.def && kr.def->lower && kr.def->lower[0] == c && kr.def->lower[1] == '\0')
+                return {kr.x + kr.w * 0.5, kr.y + kr.h * 0.5};
+        }
+        return {};
+    };
+    std::vector<Pt> hello_path = {key_pt('h'), key_pt('e'), key_pt('l'), key_pt('o')};
+    auto m = eng.match(hello_path, 3);
+    check(!m.empty() && m[0] == "hello", "PR1: bucket-pruned match() resolves 'hello' path");
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_bin, ec);
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -593,6 +633,7 @@ int main() {
     test_undo_commit_pill();
     test_word_delete_and_config();
     test_regression_fixes();
+    test_pr1_mmap_dictionary_zero_anon();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

@@ -1423,7 +1423,14 @@ const wl_registry_listener kRegistryListener = { registry_global, registry_remov
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--compile-dict") == 0) {
+        if (!deckglide::osk::GlideEngine::compile_dictionary_file(argv[2], argv[3])) {
+            std::cerr << "[deckglide-osk] failed to compile dictionary: " << argv[2] << "\n";
+            return 1;
+        }
+        return 0;
+    }
     install_signals();
 
     OskApp app;

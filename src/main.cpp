@@ -15,9 +15,12 @@
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
+#include <spawn.h>
 #include <sys/inotify.h>
 #include <thread>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace {
 
@@ -75,6 +78,73 @@ void spawn_command(const std::string& cmd) {
     }
 }
 
+// Direct posix_spawn launcher for built-in deckglide-osk (eliminates /bin/sh + pkill /proc scan).
+class OskLauncher {
+public:
+    bool is_builtin_alive() {
+        if (pid_ <= 0) return false;
+        if (::kill(pid_, 0) == 0) return true;
+        pid_ = -1;
+        return false;
+    }
+
+    void toggle(const deckglide::Config& cfg, bool ipc_connected, bool& osk_maybe_open) {
+        if (cfg.osk_backend == "none") return;
+        if (!cfg.uses_builtin_osk()) {
+            std::string cmd = cfg.effective_osk_command();
+            if (!cmd.empty()) {
+                spawn_command(cmd);
+                osk_maybe_open = true;
+            }
+            return;
+        }
+        if (ipc_connected || is_builtin_alive()) {
+            close(cfg);
+            osk_maybe_open = false;
+            return;
+        }
+        std::string bin = deckglide::builtin_osk_binary_path();
+        char* argv_exec[2] = { bin.data(), nullptr };
+        posix_spawnattr_t attr{};
+        posix_spawnattr_init(&attr);
+        sigset_t def_sigs{};
+        sigemptyset(&def_sigs);
+        sigaddset(&def_sigs, SIGINT);
+        sigaddset(&def_sigs, SIGTERM);
+        sigaddset(&def_sigs, SIGHUP);
+        sigaddset(&def_sigs, SIGCHLD);
+        posix_spawnattr_setsigdefault(&attr, &def_sigs);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+
+        pid_t child = -1;
+        int rc = ::posix_spawn(&child, bin.c_str(), nullptr, &attr, argv_exec, environ);
+        posix_spawnattr_destroy(&attr);
+        if (rc == 0 && child > 0) {
+            pid_ = child;
+            osk_maybe_open = true;
+        } else {
+            // Fallback to configured shell command if binary path differs
+            spawn_command(cfg.effective_osk_command());
+            osk_maybe_open = true;
+        }
+    }
+
+    void close(const deckglide::Config& cfg) {
+        if (cfg.uses_builtin_osk()) {
+            if (is_builtin_alive()) {
+                ::kill(pid_, SIGTERM);
+            }
+            pid_ = -1;
+            return;
+        }
+        std::string cmd = cfg.effective_osk_close_command();
+        if (!cmd.empty()) spawn_command(cmd);
+    }
+
+private:
+    pid_t pid_ = -1;
+};
+
 struct TriggerTracker {
     bool pulled = false;
 
@@ -122,21 +192,23 @@ public:
     }
 
     bool poll_changed() {
-        if (fd_ < 0) return false;
-        alignas(inotify_event) char buf[1024];
-        bool changed = false;
-        for (;;) {
-            ssize_t len = ::read(fd_, buf, sizeof(buf));
-            if (len <= 0) break;
-            for (char* p = buf; p < buf + len; ) {
-                auto* ev = reinterpret_cast<inotify_event*>(p);
-                if (ev->len > 0 && filename_ == ev->name) {
-                    changed = true;
+        if (fd_ >= 0) {
+            alignas(inotify_event) char buf[1024];
+            bool changed = false;
+            for (;;) {
+                ssize_t len = ::read(fd_, buf, sizeof(buf));
+                if (len <= 0) break;
+                for (char* p = buf; p < buf + len; ) {
+                    auto* ev = reinterpret_cast<inotify_event*>(p);
+                    if (ev->len > 0 && filename_ == ev->name) {
+                        changed = true;
+                    }
+                    p += sizeof(inotify_event) + ev->len;
                 }
-                p += sizeof(inotify_event) + ev->len;
             }
+            return changed;
         }
-        return changed;
+        return false;
     }
 
 private:
@@ -174,6 +246,7 @@ struct EdgeState {
 
 void handle_button(const deckglide::Config& cfg, const deckglide::ActionBinding& act,
                    bool pressed, EdgeBtn& edge, std::bitset<KEY_CNT>& frame_keys,
+                   OskLauncher& osk_launcher, bool ipc_connected,
                    bool& osk_maybe_open, Clock::time_point now) {
     constexpr auto kCmdDebounce = std::chrono::milliseconds(250);
     switch (act.kind) {
@@ -182,12 +255,8 @@ void handle_button(const deckglide::Config& cfg, const deckglide::ActionBinding&
             break;
         case deckglide::ActionBinding::Kind::OSK:
             if (pressed && !edge.prev && (now - edge.last_fire) >= kCmdDebounce) {
-                std::string cmd = cfg.effective_osk_command();
-                if (!cmd.empty()) {
-                    spawn_command(cmd);
-                    osk_maybe_open = true;
-                    edge.last_fire = now;
-                }
+                osk_launcher.toggle(cfg, ipc_connected, osk_maybe_open);
+                edge.last_fire = now;
             }
             break;
         case deckglide::ActionBinding::Kind::CMD:
@@ -235,6 +304,7 @@ int main(int argc, char** argv) {
     deckglide::UinputGamepad gamepad_dev;
     deckglide::SteamWatcher steam_watcher;
     deckglide::OskServer osk_server;
+    OskLauncher osk_launcher;
     if (!osk_server.start()) {
         std::cerr << "[deckglide] warning: failed to start OSK IPC socket\n";
     }
@@ -323,9 +393,9 @@ int main(int argc, char** argv) {
             const bool steam_up = steam_watcher.is_running();
             if (steam_up && !paused_for_steam) {
                 std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
-                if (osk_server.is_connected()) {
+                if (osk_server.is_connected() || osk_maybe_open) {
                     osk_server.close_client();
-                    spawn_command(cfg.effective_osk_close_command());
+                    osk_launcher.close(cfg);
                 }
                 reset_all_inputs();
                 desktop_dev.close_device();
@@ -336,7 +406,7 @@ int main(int argc, char** argv) {
                 std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
                 paused_for_steam = false;
                 osk_maybe_open = false;
-                spawn_command(cfg.effective_osk_close_command());
+                osk_launcher.close(cfg);
                 std::this_thread::sleep_for(std::chrono::milliseconds(800));
                 last_boot_ms = boottime_ms();
             }
@@ -545,13 +615,9 @@ int main(int argc, char** argv) {
                 } else {
                     if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::KEY)
                         desktop_dev.tap_key(cfg.bind.menu.code);
-                    else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK) {
-                        std::string cmd = cfg.effective_osk_command();
-                        if (!cmd.empty()) {
-                            spawn_command(cmd);
-                            osk_maybe_open = true;
-                        }
-                    } else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::CMD)
+                    else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK)
+                        osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open);
+                    else if (cfg.bind.menu.kind == deckglide::ActionBinding::Kind::CMD)
                         spawn_command(cfg.bind.menu.cmd);
                 }
             }
@@ -573,11 +639,7 @@ int main(int argc, char** argv) {
             // Steam + X -> Toggle On-Screen Keyboard
             if (st.x && !chord_x_prev) {
                 steam_chord_used = true;
-                std::string cmd = cfg.effective_osk_command();
-                if (!cmd.empty()) {
-                    spawn_command(cmd);
-                    osk_maybe_open = true;
-                }
+                osk_launcher.toggle(cfg, osk_server.is_connected(), osk_maybe_open);
             }
             chord_x_prev = st.x;
 
@@ -792,32 +854,33 @@ int main(int argc, char** argv) {
         // Pressing B dismisses external OSK if toggled open
         const bool b_active = st.b && !suppress_b_after_osk;
         if (b_active && !edges.b.prev && osk_maybe_open) {
-            spawn_command(cfg.effective_osk_close_command());
+            osk_launcher.close(cfg);
             osk_maybe_open = false;
         }
 
-        handle_button(cfg, cfg.bind.dpad_up,      st.dpad_up,      edges.dpad_up,      frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.dpad_down,    st.dpad_down,    edges.dpad_down,    frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.dpad_left,    st.dpad_left,    edges.dpad_left,    frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.dpad_right,   st.dpad_right,   edges.dpad_right,   frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.a,            st.a && !suppress_a_after_osk, edges.a, frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.b,            b_active,        edges.b,            frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.x,            st.x,            edges.x,            frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.y,            st.y,            edges.y,            frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l1,           st.l1,           edges.l1,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_maybe_open, now);
-        handle_button(cfg, cfg.bind.rpad_press,   rpad_clicked,    edges.rpad_press,   frame_keys, osk_maybe_open, now);
+        const bool ipc_conn = osk_server.is_connected();
+        handle_button(cfg, cfg.bind.dpad_up,      st.dpad_up,      edges.dpad_up,      frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_down,    st.dpad_down,    edges.dpad_down,    frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_left,    st.dpad_left,    edges.dpad_left,    frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.dpad_right,   st.dpad_right,   edges.dpad_right,   frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.a,            st.a && !suppress_a_after_osk, edges.a, frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.b,            b_active,        edges.b,            frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.x,            st.x,            edges.x,            frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.y,            st.y,            edges.y,            frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l1,           st.l1,           edges.l1,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r1,           st.r1,           edges.r1,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l2,           l2_pulled,       edges.l2,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r2,           r2_pulled,       edges.r2,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l3,           st.l3,           edges.l3,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r3,           st.r3,           edges.r3,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l4,           st.l4,           edges.l4,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r4,           st.r4,           edges.r4,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.l5,           st.l5,           edges.l5,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.r5,           st.r5,           edges.r5,           frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.options,      st.options,      edges.options,      frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.quick_access, st.quick_access, edges.quick_access, frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.lpad_press,   lpad_clicked,    edges.lpad_press,   frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
+        handle_button(cfg, cfg.bind.rpad_press,   rpad_clicked,    edges.rpad_press,   frame_keys, osk_launcher, ipc_conn, osk_maybe_open, now);
 
         for (uint16_t code : desktop_dev.registered_keys()) {
             desktop_dev.set_key(code, frame_keys.test(code));
@@ -827,6 +890,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "[deckglide] shutting down\n" << std::flush;
+    osk_launcher.close(cfg);
     desktop_dev.close_device();
     gamepad_dev.close_device();
     hid.close_device(!deckglide::is_steam_running());

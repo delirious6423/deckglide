@@ -106,6 +106,25 @@ public:
         return (best_idx < words_.size()) ? words_[best_idx] : std::string{};
     }
 
+
+    // Top-N frequency-ordered prefix completions for tap-typing.
+    std::vector<std::string> prefix_complete(const std::string& lower_prefix, int top_n = 3) const {
+        std::vector<std::string> out;
+        if (top_n <= 0 || lower_prefix.size() < 2 || words_.empty()) return out;
+        for (char ch : lower_prefix) {
+            if (ch < 'a' || ch > 'z') return out;
+        }
+        out.reserve(static_cast<size_t>(top_n));
+        for (const auto& w : words_) {
+            if (w.size() > lower_prefix.size() &&
+                w.compare(0, lower_prefix.size(), lower_prefix) == 0) {
+                out.push_back(w);
+                if (static_cast<int>(out.size()) >= top_n) break;
+            }
+        }
+        return out;
+    }
+
     bool load_dictionary() {
         words_.clear();
         word_set_.clear();

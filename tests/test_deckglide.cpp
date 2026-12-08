@@ -359,6 +359,25 @@ void test_auto_correct_and_keep() {
           "AutoCorrect: SmartBar surfaces 'keep teh' first");
 }
 
+
+void test_prefix_completion() {
+    using namespace deckglide::osk;
+    GlideEngine eng;
+    eng.load_words({"the", "their", "there", "these", "them", "hello", "help", "helmet", "hero"});
+
+    auto res = eng.prefix_complete("hel", 3);
+    check(res.size() == 3, "Prefix: returns top 3 completions");
+    check(res[0] == "hello" && res[1] == "help" && res[2] == "helmet",
+          "Prefix: preserves frequency ordering");
+
+    auto res_the = eng.prefix_complete("the", 3);
+    check(res_the.size() == 3 && res_the[0] == "their" && res_the[1] == "there" && res_the[2] == "these",
+          "Prefix: skips exact match and returns longer completions");
+
+    check(eng.prefix_complete("h", 3).empty(), "Prefix: requires at least 2 characters");
+    check(eng.prefix_complete("xyz", 3).empty(), "Prefix: returns empty when no match");
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +390,7 @@ int main() {
     test_auto_shift();
     test_double_space_period();
     test_auto_correct_and_keep();
+    test_prefix_completion();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

@@ -153,6 +153,7 @@ struct OskApp {
     deckglide::osk::GlideEngine glide_engine;
     std::vector<std::string> suggestions;
     size_t last_glide_chars = 0; // Length of last committed word + space (for suggestion replacement)
+    bool   suggestions_from_prefix = false;
     deckglide::osk::TypedHistory history;
     deckglide::osk::LastCommit last_commit;
     deckglide::osk::CorrectionUndo correction_undo;
@@ -249,11 +250,27 @@ struct OskApp {
     }
 
     void clear_suggestions() {
-        if (!suggestions.empty() || last_glide_chars != 0) {
+        if (!suggestions.empty() || last_glide_chars != 0 || suggestions_from_prefix) {
             suggestions.clear();
             last_glide_chars = 0;
+            suggestions_from_prefix = false;
         }
         refresh_smart_bar();
+    }
+
+    void update_prefix_suggestions() {
+        const std::string partial = history.current_word();
+        if (partial.size() >= 2) {
+            std::string lower = partial;
+            for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            suggestions = glide_engine.prefix_complete(lower, 3);
+            suggestions_from_prefix = !suggestions.empty();
+            last_glide_chars = suggestions_from_prefix ? partial.size() : 0;
+        } else if (suggestions_from_prefix) {
+            suggestions.clear();
+            last_glide_chars = 0;
+            suggestions_from_prefix = false;
+        }
     }
 
     void rebuild_layout() {
@@ -304,16 +321,36 @@ struct OskApp {
         if (emit_haptic) send_haptic(haptic_pad, 140); // Light haptic tick on pill press
 
         if (item.kind == deckglide::osk::BarKind::WORD) {
-            for (size_t i = 0; i < last_glide_chars; ++i) {
+            bool cap = false;
+            bool all_caps = caps_lock;
+            size_t del_count = last_glide_chars;
+            if (suggestions_from_prefix) {
+                const std::string partial = history.current_word();
+                del_count = partial.size();
+                if (!partial.empty() && std::isupper(static_cast<unsigned char>(partial[0]))) {
+                    cap = true;
+                }
+                if (partial.size() > 1) {
+                    bool all_up = true;
+                    for (char ch : partial) {
+                        if (!std::isupper(static_cast<unsigned char>(ch))) { all_up = false; break; }
+                    }
+                    if (all_up) all_caps = true;
+                }
+            }
+            for (size_t i = 0; i < del_count; ++i) {
                 send_key(KEY_BACKSPACE, false);
             }
-            const bool cap = effective_upper();
-            type_word(item.payload, cap, caps_lock);
+            if (!suggestions_from_prefix) {
+                cap = effective_upper();
+            }
+            type_word(item.payload, cap, all_caps);
             if (shift_once) shift_once = false;
             auto_shift_override = false;
             // Clear suggestion bar & stale replacement count so a second tap cannot eat text
             suggestions.clear();
             last_glide_chars = 0;
+            suggestions_from_prefix = false;
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::KEEP_ORIGINAL) {
             if (correction_undo.active) {
@@ -379,6 +416,7 @@ struct OskApp {
             auto matches = glide_engine.match(glide_trail, 3);
             if (!matches.empty()) {
                 correction_undo = {};
+                suggestions_from_prefix = false;
                 suggestions = matches;
                 const bool cap = effective_upper();
                 type_word(matches[0], cap, caps_lock);
@@ -524,6 +562,7 @@ struct OskApp {
             if (shift_once) shift_once = false;
             auto_shift_override = false;
         }
+        update_prefix_suggestions();
         refresh_smart_bar();
     }
 
@@ -577,10 +616,14 @@ struct OskApp {
                 double_space.reset();
                 send_key(KEY_BACKSPACE, false);
                 send_haptic(0, 350);
+                update_prefix_suggestions();
+                refresh_smart_bar();
                 bs_next_repeat = now + std::chrono::milliseconds(360);
             } else if (now >= bs_next_repeat) {
                 send_key(KEY_BACKSPACE, false);
                 send_haptic(0, 120);
+                update_prefix_suggestions();
+                refresh_smart_bar();
                 bs_next_repeat = now + std::chrono::milliseconds(70);
             }
         } else {

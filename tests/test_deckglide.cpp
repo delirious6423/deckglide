@@ -1612,6 +1612,13 @@ void test_pr2_mod_latch_and_terminal_chords() {
     h.record_key(KEY_A, false, false);
     h.record_key(KEY_B, false, true);
     check(h.empty(), "PR2: Alt+B clears after Ctrl+H/M/J sequence");
+    h.record_key(KEY_A, false, false);
+    h.record_key(KEY_B, false, false);
+    h.record_key(KEY_Y, false, true, true); // Ctrl+Y yank: unknown text inserted
+    check(h.empty(), "PR2: Ctrl+Y clears history (yanked text unknown)");
+    h.record_key(KEY_A, false, false);
+    h.record_key(KEY_D, false, true); // Alt+D delete-word forward
+    check(h.empty(), "PR2: Alt+D clears history");
 
     auto idle_bar = compute_idle_macro_bar();
     check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
@@ -1820,6 +1827,9 @@ void test_pr6_gamescope_xcb_loader_and_steam_mode() {
                   GamescopeX11Backend::clamp_size(std::numeric_limits<double>::infinity()) == 65535 &&
                   GamescopeX11Backend::clamp_size(std::nan("")) == 0,
               "PR6: clamp_size saturates incl. infinities, NaN -> 0");
+        check(GamescopeX11Backend::clamp_coord(std::numeric_limits<double>::infinity()) == 32767 &&
+                  GamescopeX11Backend::clamp_coord(-std::numeric_limits<double>::infinity()) == -32768,
+              "PR6: clamp_coord saturates infinities");
         check(GamescopeX11Backend::clamp_coord(40000.0) == 32767 &&
                   GamescopeX11Backend::clamp_coord(-40000.0) == -32768 &&
                   GamescopeX11Backend::clamp_coord(std::nan("")) == 0,

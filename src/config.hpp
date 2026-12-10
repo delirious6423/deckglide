@@ -279,6 +279,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
     int file_version = -1; // -1 = absent
     bool seen_auto_pause = false, seen_steam_mode = false;
     bool seen_valid_steam_mode = false, version_seen_invalid = false;
+    std::string steam_invalid_token;
     std::string assigned_keys; // " key " per line seen (fallback: earlier line > previous)
     bool file_auto_pause = false;
     std::string file_steam_mode;
@@ -387,9 +388,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     file_steam_mode = val;
                     seen_valid_steam_mode = true;
                 } else {
-                    std::cerr << "[deckglide] WARNING: invalid steam_mode '" << val
-                              << "' — keeping previous value '"
-                              << (seen_valid_steam_mode ? file_steam_mode : prev.steam_mode) << "'\n";
+                    steam_invalid_token = val; // warn after coupling with final value
                 }
             }
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = parse_int(val, 300, 5000, (assigned_keys.find(" mode_hold_ms ") != std::string::npos ? cfg.mode_hold_ms : prev.mode_hold_ms));
@@ -470,6 +469,9 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
         cfg.steam_mode = prev.steam_mode;
         cfg.auto_pause_steam = prev.auto_pause_steam;
     }
+    if (!steam_invalid_token.empty())
+        std::cerr << "[deckglide] WARNING: invalid steam_mode '" << steam_invalid_token
+                  << "' — keeping value '" << cfg.steam_mode << "'\n";
     // Migration (never auto-edit user config): old/absent version loads values as-is,
     // with ONE warning listing back-button keys still at pre-stock defaults.
     const int effective_version =

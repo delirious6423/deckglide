@@ -201,6 +201,7 @@ public:
             if (ctrl && code == KEY_I) { clear(); return; }      // Ctrl+I = Tab
             // Cursor-motion/edit chords invalidate the tail unless already cleared above.
             if (code == KEY_W || code == KEY_U || code == KEY_C ||
+                code == KEY_Y || code == KEY_D || code == KEY_T ||
                 code == KEY_N || code == KEY_P ||
                 code == KEY_A || code == KEY_B || code == KEY_E || code == KEY_F ||
                 code == KEY_K || code == KEY_LEFT || code == KEY_RIGHT ||
@@ -423,7 +424,7 @@ inline std::vector<BarRect> compute_bar_rects(
     } else {
         std::vector<size_t> all_idxs(items.size());
         for (size_t i = 0; i < items.size(); ++i) all_idxs[i] = i;
-        layout_group(all_idxs, 14.0, std::max(100.0, static_cast<double>(width) - 28.0), 10.0);
+        layout_group(all_idxs, 14.0, std::max(0.0, static_cast<double>(width) - 28.0), 10.0);
     }
     return rects;
 }
@@ -432,6 +433,7 @@ inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y,
                          double grid_y = 1e9) {
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
+        if (r.w <= 0.0 || r.h <= 0.0) continue; // degenerate empty rects never hit
         // Vertical tolerance below the pill reaches into the gap before the
         // number row but never into it: compact pills end at 29 with grid_y
         // 34 (tolerance 4), non-compact pills end at 46 with grid_y 58 (6).

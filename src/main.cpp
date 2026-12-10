@@ -574,6 +574,7 @@ int main(int argc, char** argv) {
     bool opening_buffer = false;
     bool opening_toggle_prev = false; // OSK-toggle button level last frame of the spawn window
     bool opening_menu_prev = false;   // Menu level last frame (Menu-OSK fires on release)
+    Clock::time_point opening_menu_since{}; // Menu press start in window (tap vs long-hold)
     Clock::time_point opening_since{};
     deckglide::OskInputFrame last_osk_sent{};
     bool have_last_osk_sent = false;
@@ -1356,6 +1357,7 @@ int main(int argc, char** argv) {
             opening_ring.clear();
             opening_toggle_prev = true; // the spawning press itself is not a cancel
             opening_menu_prev = false;
+            opening_menu_since = Clock::time_point{};
         }
         if (!osk_maybe_open) opening_buffer = false;
         if (opening_buffer && !osk_server.is_connected()) {
@@ -1418,8 +1420,12 @@ int main(int argc, char** argv) {
                        (steam_osk_coexist && ((st.quick_access && st.x) || (st.steam && st.l5))) ||
                        (st.steam && st.x); // Steam+X toggles unconditionally (chord layer)
             };
-            const bool menu_cancel = cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK &&
-                                     opening_menu_prev && !st.menu;
+            if (st.menu && !opening_menu_prev) opening_menu_since = now;
+            const bool menu_tap = opening_menu_prev && !st.menu && opening_menu_since != Clock::time_point{} &&
+                                  std::chrono::duration_cast<std::chrono::milliseconds>(now - opening_menu_since).count() <
+                                      cfg.mode_hold_ms;
+            const bool menu_cancel = cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK && menu_tap;
+            if (!st.menu) opening_menu_since = Clock::time_point{};
             opening_menu_prev = st.menu;
             const bool toggle_cancel = (osk_toggle_held() && !opening_toggle_prev) || menu_cancel;
             opening_toggle_prev = osk_toggle_held();

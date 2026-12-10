@@ -93,7 +93,8 @@ public:
 
     bool is_builtin_alive() {
         if (pid_ <= 0) return false;
-        if (::kill(pid_, 0) != 0) { pid_ = -1; return false; }
+        auto clear_pid = [&]() { pid_ = -1; spawned_path_.clear(); spawned_canon_.clear(); };
+        if (::kill(pid_, 0) != 0) { clear_pid(); return false; }
         // Guard against pid reuse: compare /proc/<pid>/exe with the spawned
         // path (works for renamed DECKGLIDE_OSK_BIN copies, unlike cmdline grep).
         if (!spawned_path_.empty()) {
@@ -107,14 +108,14 @@ public:
                     exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
                                 deleted_suffix) == 0)
                     exe.resize(exe.size() - deleted_suffix.size()); // binary replaced in place
-                if (exe != spawned_canon_) { pid_ = -1; return false; }
+                if (exe != spawned_canon_) { clear_pid(); return false; }
                 return true;
             }
         }
         std::ifstream cmdline("/proc/" + std::to_string(pid_) + "/cmdline");
         std::string data((std::istreambuf_iterator<char>(cmdline)), std::istreambuf_iterator<char>());
         if (!data.empty() && data.find("deckglide-osk") == std::string::npos) {
-            pid_ = -1;
+            clear_pid();
             return false;
         }
         return true;
@@ -146,6 +147,8 @@ public:
             osk_maybe_open = false;
             return;
         }
+        spawned_path_.clear();
+        spawned_canon_.clear(); // stale canon must not judge this spawn's peer
         std::string bin = deckglide::builtin_osk_binary_path();
         if (::access(bin.c_str(), X_OK) != 0) {
             std::cerr << "[deckglide] builtin OSK binary not found/executable: " << bin

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "../src/brightness.hpp"
+#include "../src/double_tap.hpp"
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/smart_bar.hpp"
 #include "../src/osk/glide.hpp"
@@ -9,8 +11,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <random>
+#include <unistd.h>
 #include <string>
 
 namespace {
@@ -450,7 +454,8 @@ void test_word_delete_and_config() {
     check(cmd.type == deckglide::OskCmdType::WORD_DELETE, "WordDelete: IPC command type present");
 
     // Config round-trip & clamping
-    const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_config.ini";
+    const std::filesystem::path tmp_cfg =
+        "/tmp/deckglide_test_config_" + std::to_string(::getpid()) + ".ini";
     std::filesystem::remove(tmp_cfg);
     deckglide::write_default_config(tmp_cfg);
     auto def_cfg = deckglide::load_config(tmp_cfg);
@@ -458,6 +463,15 @@ void test_word_delete_and_config() {
     check(def_cfg.double_space_period == true, "Config: default double_space_period is true");
     check(def_cfg.double_space_ms == 500, "Config: default double_space_ms is 500");
     check(def_cfg.auto_correct == true, "Config: default auto_correct is true");
+    check(def_cfg.bind.l3.kind == deckglide::ActionBinding::Kind::NONE, "Stock: l3 default none");
+    check(def_cfg.bind.r3.kind == deckglide::ActionBinding::Kind::KEY && def_cfg.bind.r3.code == BTN_LEFT, "Stock: r3 default BTN_LEFT");
+    check(def_cfg.bind.l4.kind == deckglide::ActionBinding::Kind::KEY && def_cfg.bind.l4.code == KEY_LEFTSHIFT, "Stock: l4 default KEY_LEFTSHIFT");
+    check(def_cfg.bind.r4.kind == deckglide::ActionBinding::Kind::KEY && def_cfg.bind.r4.code == KEY_PAGEUP, "Stock: r4 default KEY_PAGEUP");
+    check(def_cfg.bind.l5.kind == deckglide::ActionBinding::Kind::KEY && def_cfg.bind.l5.code == KEY_LEFTMETA, "Stock: l5 default KEY_LEFTMETA");
+    check(def_cfg.bind.r5.kind == deckglide::ActionBinding::Kind::KEY && def_cfg.bind.r5.code == KEY_PAGEDOWN, "Stock: r5 default KEY_PAGEDOWN");
+    check(def_cfg.brightness_remember == true, "Config: default brightness_remember is true");
+    check(def_cfg.desktop_double_tap == true, "Config: default desktop_double_tap is true");
+    check(def_cfg.desktop_double_tap_ms == 300, "Config: default desktop_double_tap_ms is 300");
 
     {
         std::ofstream out(tmp_cfg);
@@ -472,6 +486,23 @@ void test_word_delete_and_config() {
     check(!custom_cfg.double_space_period, "Config: parses double_space_period=false");
     check(custom_cfg.double_space_ms == 1000, "Config: clamps double_space_ms to [100, 1000]");
     check(!custom_cfg.auto_correct, "Config: parses auto_correct=false");
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\n"
+            << "brightness_remember = false\n"
+            << "desktop_double_tap = false\n"
+            << "desktop_double_tap_ms = 9999\n";
+    }
+    auto custom2 = deckglide::load_config(tmp_cfg);
+    check(!custom2.brightness_remember, "Config: parses brightness_remember=false");
+    check(!custom2.desktop_double_tap, "Config: parses desktop_double_tap=false");
+    check(custom2.desktop_double_tap_ms == 600, "Config: clamps desktop_double_tap_ms to 600");
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\ndesktop_double_tap_ms = 10\n";
+    }
+    check(deckglide::load_config(tmp_cfg).desktop_double_tap_ms == 150,
+          "Config: clamps desktop_double_tap_ms to 150");
     std::filesystem::remove(tmp_cfg);
 }
 
@@ -493,7 +524,8 @@ void test_regression_fixes() {
 
     // 2. Case-insensitive parse_bool via load_config()
     {
-        const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_case_bool.ini";
+        const std::filesystem::path tmp_cfg =
+            "/tmp/deckglide_test_case_bool_" + std::to_string(::getpid()) + ".ini";
         std::filesystem::remove(tmp_cfg);
         {
             std::ofstream out(tmp_cfg);
@@ -577,6 +609,270 @@ void test_regression_fixes() {
     }
 }
 
+void test_brightness_tracker() {
+    const std::filesystem::path root =
+        "/tmp/deckglide_test_bright_" + std::to_string(::getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto dev = root / "sys" / "amdgpu_bl0";
+    const auto state = root / "state" / "deckglide" / "brightness";
+    std::filesystem::create_directories(dev, ec);
+    auto write_file = [](const std::filesystem::path& p, const std::string& v) {
+        std::ofstream o(p); o << v;
+    };
+    auto read_file = [](const std::filesystem::path& p) {
+        std::ifstream i(p); std::string s; std::getline(i, s); return s;
+    };
+    write_file(dev / "brightness", "300000\n");
+    write_file(dev / "max_brightness", "600000\n");
+
+    deckglide::BacklightTracker t(root / "sys", state);
+    check(t.device_name() == "amdgpu_bl0", "Brightness: discovers amdgpu_bl0");
+    check(t.poll_and_save(), "Brightness: save-on-change persists");
+    check(read_file(state) == "300000 600000", "Brightness: state format 'raw max'");
+    check(!t.poll_and_save(), "Brightness: no rewrite when unchanged");
+
+    write_file(dev / "brightness", "120000\n");
+    check(t.poll_and_save(), "Brightness: saves changed value");
+    check(read_file(state) == "120000 600000", "Brightness: updated state saved");
+
+    // Restore with proportional scaling on max mismatch: 50% of new max.
+    write_file(state, "300000 600000\n");
+    write_file(dev / "max_brightness", "300000\n");
+    write_file(dev / "brightness", "99999\n");
+    deckglide::BacklightTracker t2(root / "sys", state);
+    auto info = t2.restore();
+    check(info && info->raw == 150000 && info->percent == 50, "Brightness: restore scales on max mismatch");
+    check(read_file(dev / "brightness") == "150000", "Brightness: restore writes scaled value");
+
+    // Saved 0 clamps to >=1% of current max (never black-screen).
+    write_file(state, "0 600000\n");
+    write_file(dev / "max_brightness", "600000\n");
+    deckglide::BacklightTracker t3(root / "sys", state);
+    auto info3 = t3.restore();
+    check(info3 && info3->raw == 6000 && info3->percent == 1, "Brightness: restore clamps saved 0 to 1%");
+    check(read_file(dev / "brightness") == "6000", "Brightness: 1% clamp value written to sysfs");
+
+    // Saved raw above current max clamps to max.
+    write_file(state, "900000 600000\n");
+    write_file(dev / "brightness", "100000\n");
+    deckglide::BacklightTracker t3b(root / "sys", state);
+    auto info3b = t3b.restore();
+    check(info3b && info3b->raw == 600000 && info3b->percent == 100, "Brightness: saved raw > max clamps to max");
+
+    // Corrupt state variants are all rejected by load_saved.
+    for (const char* bad : {"300000 garbage\n", "-5 600000\n", "300000 0\n", "300000\n"}) {
+        write_file(state, bad);
+        deckglide::BacklightTracker tb(root / "sys", state);
+        check(!tb.load_saved(), "Brightness: corrupt state variant rejected");
+    }
+
+    // Corrupt / missing state: adopt current, no hardware write.
+    write_file(state, "garbage\n");
+    write_file(dev / "brightness", "200000\n");
+    deckglide::BacklightTracker t4(root / "sys", state);
+    check(!t4.restore() && read_file(dev / "brightness") == "200000",
+          "Brightness: corrupt state = no restore write");
+    check(t4.poll_and_save() && read_file(state) == "200000 600000",
+          "Brightness: corrupt state adopts current on poll");
+    std::filesystem::remove(state, ec);
+    deckglide::BacklightTracker t5(root / "sys", state);
+    check(!t5.restore() && read_file(dev / "brightness") == "200000",
+          "Brightness: missing state = no restore write");
+
+    // A zero-max amdgpu_bl0 must not shadow a working fallback device.
+    const auto dev2 = root / "sys2" / "amdgpu_bl0";
+    const auto dev3 = root / "sys2" / "zzz_bl";
+    std::filesystem::create_directories(dev2, ec);
+    std::filesystem::create_directories(dev3, ec);
+    write_file(dev2 / "brightness", "0\n");
+    write_file(dev2 / "max_brightness", "0\n");
+    write_file(dev3 / "brightness", "500\n");
+    write_file(dev3 / "max_brightness", "1000\n");
+    deckglide::BacklightTracker t6(root / "sys2", state);
+    check(t6.device_name() == "zzz_bl", "Brightness: zero-max preferred device falls back");
+
+    // Default state path honours XDG_STATE_HOME.
+    {
+        const char* prev = std::getenv("XDG_STATE_HOME");
+        const std::string saved_env = prev ? prev : "";
+        ::setenv("XDG_STATE_HOME", (root / "xdgstate").c_str(), 1);
+        deckglide::BacklightTracker t7(root / "sys");
+        check(t7.state_path() == root / "xdgstate" / "deckglide" / "brightness",
+              "Brightness: default state path uses XDG_STATE_HOME");
+        if (prev) ::setenv("XDG_STATE_HOME", saved_env.c_str(), 1);
+        else ::unsetenv("XDG_STATE_HOME");
+    }
+    std::filesystem::remove_all(root, ec);
+}
+
+void test_double_tap_detector() {
+    auto tap = [](deckglide::DoubleTapDetector& d, int64_t down, int64_t up, bool clean, int64_t win = 300) {
+        d.update(true, clean, down, win);
+        d.update(true, clean, (down + up) / 2, win);
+        return d.update(false, clean, up, win);
+    };
+    {   // clean double-tap fires on second release
+        deckglide::DoubleTapDetector d;
+        check(!tap(d, 0, 100, true), "DoubleTap: first clean tap arms only");
+        check(tap(d, 200, 300, true), "DoubleTap: second clean tap fires");
+    }
+    {   // dirty second tap neither fires; dirty first does not arm
+        deckglide::DoubleTapDetector d;
+        tap(d, 0, 100, true);
+        check(!tap(d, 200, 300, false), "DoubleTap: dirty tap does not fire");
+        deckglide::DoubleTapDetector d2;
+        tap(d2, 0, 100, false);
+        check(!tap(d2, 200, 300, true), "DoubleTap: dirty tap does not arm");
+    }
+    {   // becoming dirty mid-hold spoils the tap
+        deckglide::DoubleTapDetector d;
+        d.update(true, true, 0, 300);
+        d.update(true, false, 50, 300);
+        check(!d.update(false, true, 100, 300), "DoubleTap: mid-hold dirty does not arm");
+        check(!tap(d, 200, 300, true), "DoubleTap: tap after spoiled tap only arms");
+    }
+    {   // long hold doesn't arm
+        deckglide::DoubleTapDetector d;
+        check(!tap(d, 0, 500, true), "DoubleTap: long hold does not arm");
+        check(!tap(d, 600, 700, true), "DoubleTap: tap after long hold only arms");
+        check(tap(d, 800, 900, true), "DoubleTap: pair after long hold fires");
+    }
+    {   // window expiry, then re-arm
+        deckglide::DoubleTapDetector d;
+        tap(d, 0, 50, true);
+        check(!tap(d, 1000, 1050, true), "DoubleTap: expired window does not fire");
+        check(tap(d, 1200, 1250, true), "DoubleTap: re-armed tap fires");
+    }
+    {   // triple/quad rapid taps: exactly two fires, no double-fire
+        deckglide::DoubleTapDetector d;
+        int fires = 0;
+        int64_t t = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (tap(d, t, t + 50, true)) ++fires;
+            t += 150;
+        }
+        check(fires == 2, "DoubleTap: rapid x4 taps = two switches");
+    }
+    {   // L/R independence + reset
+        deckglide::DoubleTapDetector l, r;
+        tap(l, 0, 50, true);
+        tap(r, 0, 50, true);
+        check(tap(l, 100, 150, true), "DoubleTap: L fires independently");
+        check(tap(r, 100, 150, true), "DoubleTap: R fires independently");
+        l.reset();
+        check(!tap(l, 200, 250, true), "DoubleTap: reset clears armed state");
+    }
+    {   // dirty second tap disarms the first (third tap only re-arms)
+        deckglide::DoubleTapDetector d;
+        check(!tap(d, 0, 50, true), "DoubleTapDisarm: first clean arms");
+        check(!tap(d, 100, 150, false), "DoubleTapDisarm: dirty tap no fire");
+        check(!tap(d, 200, 250, true), "DoubleTapDisarm: dirty tap cleared the arm");
+        check(tap(d, 300, 350, true), "DoubleTapDisarm: fresh pair fires");
+    }
+    {   // contamination on the release frame spoils the tap
+        deckglide::DoubleTapDetector d;
+        tap(d, 0, 50, true);
+        d.update(true, true, 100, 300);
+        check(!d.update(false, false, 150, 300), "DoubleTap: dirty release frame does not fire");
+    }
+    {   // boundaries: tap duration == window arms; release gap == window fires, 301 does not
+        deckglide::DoubleTapDetector d;
+        check(!tap(d, 0, 300, true, 300), "DoubleTapBoundary: dur==window arms only");
+        check(tap(d, 350, 400, true, 300), "DoubleTapBoundary: second tap fires");
+        deckglide::DoubleTapDetector d2;
+        tap(d2, 0, 100, true, 300);
+        check(tap(d2, 200, 400, true, 300), "DoubleTapBoundary: gap==window fires");
+        deckglide::DoubleTapDetector d3;
+        tap(d3, 0, 50, true, 300);
+        check(!tap(d3, 300, 351, true, 300), "DoubleTapBoundary: gap==301 does not fire");
+    }
+    {   // reset while physically held must not synthesise a phantom tap
+        deckglide::DoubleTapDetector d;
+        d.update(true, true, 0, 300);
+        d.update(true, true, 50, 300);
+        d.reset();
+        check(!d.update(false, true, 100, 300), "DoubleTapPhantom: release after reset no arm");
+        check(!tap(d, 200, 250, true), "DoubleTapPhantom: first real tap only arms");
+        check(tap(d, 300, 350, true), "DoubleTapPhantom: second real tap fires");
+    }
+}
+
+void test_hold_both_detector() {
+    constexpr int64_t kHold = 800;
+    {   // fires at >=800ms clean hold, not at 799ms
+        deckglide::HoldBothDetector d;
+        check(!d.update(true, true, true, 0, kHold), "HoldBoth: press frame does not fire");
+        check(!d.update(true, true, true, 799, kHold), "HoldBoth: 799ms does not fire");
+        check(d.active(), "HoldBoth: active while clean hold pending");
+        check(d.update(true, true, true, 800, kHold), "HoldBoth: fires at 800ms clean hold");
+        check(!d.active(), "HoldBoth: inactive after firing (latched)");
+    }
+    {   // one bumper alone never fires
+        deckglide::HoldBothDetector d;
+        check(!d.update(true, false, true, 0, kHold), "HoldBoth: L1 alone no fire (start)");
+        check(!d.update(true, false, true, 2000, kHold), "HoldBoth: L1 alone no fire (2s)");
+        check(!d.update(false, true, true, 3000, kHold), "HoldBoth: R1 alone no fire");
+    }
+    {   // other input mid-hold cancels until both released
+        deckglide::HoldBothDetector d;
+        d.update(true, true, true, 0, kHold);
+        d.update(true, true, false, 400, kHold);
+        check(!d.active(), "HoldBoth: inactive once dirtied");
+        check(!d.update(true, true, true, 900, kHold), "HoldBoth: cancelled hold stays cancelled");
+        check(!d.update(true, true, true, 2000, kHold), "HoldBoth: still cancelled at 2s");
+        d.update(true, false, true, 2100, kHold); // release one bumper
+        d.update(true, true, true, 2200, kHold);  // fresh both-hold
+        check(d.update(true, true, true, 3000, kHold), "HoldBoth: fresh hold after cancel fires");
+    }
+    {   // latch: holding 2s fires exactly once
+        deckglide::HoldBothDetector d;
+        int fires = 0;
+        for (int64_t t = 0; t <= 2000; t += 100)
+            if (d.update(true, true, true, t, kHold)) ++fires;
+        check(fires == 1, "HoldBoth: 2s hold fires exactly once");
+    }
+    {   // releasing either bumper before 800ms resets the timer
+        deckglide::HoldBothDetector d;
+        d.update(true, true, true, 0, kHold);
+        d.update(true, false, true, 500, kHold);
+        d.update(true, true, true, 600, kHold);
+        check(!d.update(true, true, true, 1000, kHold), "HoldBoth: early release resets timer");
+        check(d.update(true, true, true, 1400, kHold), "HoldBoth: refires after full fresh hold");
+    }
+    {   // dirty from the first frame never fires
+        deckglide::HoldBothDetector d;
+        d.update(true, true, false, 0, kHold);
+        check(!d.update(true, true, true, 1000, kHold), "HoldBoth: dirty start never fires");
+    }
+    {   // quick simultaneous tap: no hold fire AND leaves double-taps unarmed
+        deckglide::HoldBothDetector hold;
+        deckglide::DoubleTapDetector dt_l, dt_r;
+        auto frame = [&](bool l1, bool r1, bool other, int64_t t) {
+            // mirror main.cpp context computation: other bumper is other input
+            dt_l.update(l1, !other && !r1, t, 300);
+            dt_r.update(r1, !other && !l1, t, 300);
+            return hold.update(l1, r1, !other, t, kHold);
+        };
+        check(!frame(true, true, false, 0), "HoldBoth: quick tap press no fire");
+        check(!frame(false, false, false, 100), "HoldBoth: quick tap release no fire");
+        // a following single clean tap must only arm, not fire (proves unarmed before)
+        bool fired_l = false, fired_r = false;
+        fired_l = dt_l.update(true, true, 200, 300) || dt_l.update(false, true, 300, 300);
+        fired_r = dt_r.update(true, true, 400, 300) || dt_r.update(false, true, 500, 300);
+        check(!fired_l && !fired_r, "HoldBoth: simultaneous tap leaves double-taps unarmed");
+    }
+    {   // reset clears a pending hold
+        deckglide::HoldBothDetector d;
+        d.update(true, true, true, 0, kHold);
+        d.reset();
+        check(!d.update(true, true, true, 900, kHold), "HoldBoth: reset cancels pending hold");
+        d.update(true, false, true, 1000, kHold); // release one bumper (clears latch)
+        d.update(true, true, true, 1100, kHold);
+        check(d.update(true, true, true, 1900, kHold), "HoldBoth: fresh hold after reset fires");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -593,6 +889,9 @@ int main() {
     test_undo_commit_pill();
     test_word_delete_and_config();
     test_regression_fixes();
+    test_brightness_tracker();
+    test_double_tap_detector();
+    test_hold_both_detector();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

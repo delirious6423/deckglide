@@ -27,11 +27,11 @@ struct ButtonBindings {
     ActionBinding r1           = parse_action("KEY_LEFTALT");
     ActionBinding l2           = parse_action("BTN_RIGHT");
     ActionBinding r2           = parse_action("BTN_LEFT");
-    ActionBinding l3           = parse_action("KEY_LEFTSHIFT");
-    ActionBinding r3           = parse_action("BTN_MIDDLE");
-    ActionBinding l4           = parse_action("none");       // Unbound by default (safe for dictation)
-    ActionBinding r4           = parse_action("BTN_EXTRA");
-    ActionBinding l5           = parse_action("KEY_PAGEUP");
+    ActionBinding l3           = parse_action("none");
+    ActionBinding r3           = parse_action("BTN_LEFT");
+    ActionBinding l4           = parse_action("KEY_LEFTSHIFT");
+    ActionBinding r4           = parse_action("KEY_PAGEUP");
+    ActionBinding l5           = parse_action("KEY_LEFTMETA");
     ActionBinding r5           = parse_action("KEY_PAGEDOWN");
     ActionBinding menu         = parse_action("KEY_ESC");
     ActionBinding options      = parse_action("KEY_TAB");
@@ -70,6 +70,9 @@ struct Config {
     double haptics_scroll_step = 18.0;
 
     // Steam auto-yield & OSK settings
+    bool   brightness_remember = true;
+    bool   desktop_double_tap = true;
+    int    desktop_double_tap_ms = 300;
     bool   auto_pause_steam   = true;
     int    mode_hold_ms       = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
     std::string osk_backend   = "builtin"; // builtin | plasma | custom | none
@@ -179,6 +182,9 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "haptics_move_step = " << def.haptics_move_step << "\n"
         << "haptics_scroll_step = " << def.haptics_scroll_step << "\n\n"
         << "[General]\n"
+        << "brightness_remember = true\n"
+        << "desktop_double_tap = true\n"
+        << "desktop_double_tap_ms = " << def.desktop_double_tap_ms << "\n"
         << "auto_pause_steam = true\n"
         << "mode_hold_ms = " << def.mode_hold_ms << "\n"
         << "osk_backend = " << def.osk_backend << "   # builtin | plasma | custom | none\n"
@@ -206,11 +212,11 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "r1 = KEY_LEFTALT\n"
         << "l2 = BTN_RIGHT\n"
         << "r2 = BTN_LEFT\n"
-        << "l3 = KEY_LEFTSHIFT\n"
-        << "r3 = BTN_MIDDLE\n"
-        << "l4 = none\n"
-        << "r4 = BTN_EXTRA\n"
-        << "l5 = KEY_PAGEUP\n"
+        << "l3 = none\n"
+        << "r3 = BTN_LEFT\n"
+        << "l4 = KEY_LEFTSHIFT\n"
+        << "r4 = KEY_PAGEUP\n"
+        << "l5 = KEY_LEFTMETA\n"
         << "r5 = KEY_PAGEDOWN\n"
         << "menu = KEY_ESC\n"
         << "options = KEY_TAB\n"
@@ -267,6 +273,9 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = std::clamp(std::stoi(val), 0, 10000);
             else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, cfg.haptics_move_step);
             else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, cfg.haptics_scroll_step);
+            else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, cfg.brightness_remember);
+            else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, cfg.desktop_double_tap);
+            else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = std::clamp(std::stoi(val), 150, 600);
             else if (key == "auto_pause_steam")    cfg.auto_pause_steam    = parse_bool(val, cfg.auto_pause_steam);
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = std::clamp(std::stoi(val), 300, 5000);
             else if (key == "osk_backend") {

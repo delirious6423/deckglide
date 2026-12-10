@@ -34,6 +34,8 @@ In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller in
   * `Steam + D-Pad / Left Stick Up/Down`: Screen Brightness
   * `Steam + Right Trackpad`: Zoom (`Ctrl + Scroll`) in Desktop Mode, or temporary mouse cursor in Gamepad Mode
 * **Desktop ↔ Gamepad Mode Toggle:** Hold `Menu` for 1.2s (double haptic pulse) to switch to a standard virtual Xbox-compatible gamepad for non-Steam games/emulators.
+* **Virtual Desktops via Double-Tap (`desktop_double_tap`, on by default):** In Desktop Mode, clean double-tap `L1` = previous desktop, clean double-tap `R1` = next desktop. "Next" on the last desktop auto-creates a new one (up to 10, then wraps); previous wraps to last. Only clean taps count — any other button/pad/stick input during the hold marks the tap dirty, so Ctrl+click, Ctrl+C and Alt+Tab never switch desktops. Holding `L1`+`R1` together for 0.8s deletes the current desktop if it is empty (refused when occupied or when it is the only desktop). Requires the bundled KWin script (installed by default; `./install.sh --no-vd-script` opts out and double-tap then falls back to plain prev/next). Set `desktop_double_tap = false` to disable; `desktop_double_tap_ms` (150–600, default 300) tunes the window.
+* **Brightness Memory (`brightness_remember`, on by default):** Remembers your last screen brightness across reboots, suspend/resume, and Steam/Gaming Mode transitions (including changes made in Gaming Mode), restoring it shortly after startup. Saved to `~/.local/state/deckglide/brightness`. Set `brightness_remember = false` to disable.
 * **Auto-Pause for Steam & Suspend/Resume Safe:** Automatically yields when Steam/Gaming Mode runs, and uses `CLOCK_BOOTTIME` to recover cleanly from sleep.
 * **Live Hot-Reload (`inotify` + `SIGHUP`):** Edit `~/.config/deckglide/config.ini` and save—changes apply immediately.
 
@@ -47,8 +49,9 @@ Download the latest release from [GitHub Releases](https://github.com/delirious6
 ```bash
 tar -xzf deckglide-v0.4.0-linux-x86_64.tar.gz
 cd deckglide-v0.4.0-linux-x86_64
-./install.sh          # Full install (daemon + built-in OSK)
+./install.sh          # Full install (daemon + built-in OSK + KWin virtual-desktop script)
 # or: ./install.sh --no-osk   (daemon only)
+# or: ./install.sh --no-vd-script   (skip the KWin virtual-desktop script)
 ```
 
 To uninstall cleanly at any time:
@@ -77,9 +80,17 @@ On first run, DeckGlide creates `~/.config/deckglide/config.ini`. Any edits you 
 * **`[Trackpads]`:** `rpad_sensitivity`, `rpad_accel`, `rpad_jitter`, `rpad_decay`, `rpad_click_force`, `lpad_click_force`, `lpad_scroll_mode` (`circular` or `linear`), `lpad_scroll_sens`, `lpad_circular_sens`, `lpad_decay`, `natural_scroll`
 * **`[Sticks]`:** `rstick_speed`, `stick_deadzone`, `trigger_click_threshold`
 * **`[Haptics]`:** `haptics_enabled`, `haptics_click_us`, `haptics_move_us`, `haptics_scroll_us`, `haptics_move_step`, `haptics_scroll_step`
-* **`[General]`:** `auto_pause_steam`, `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `osk_command`, `osk_close_command`
+* **`[General]`:** `auto_pause_steam`, `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `osk_command`, `osk_close_command`, `brightness_remember`, `desktop_double_tap`, `desktop_double_tap_ms`
 * **Personal Glide Words:** Add custom words (one per line; `#` comments and leading/trailing spaces are ignored) to `~/.config/deckglide/user_words.txt`
-* **`[Bindings]`:** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5` (`l4 = none` by default), `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`.
+* **`[Bindings]`:** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5`, `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`. Defaults match stock SteamOS Desktop Mode back controls (`l5` = Super, `r4` = Page Up, etc.). Changed defaults do **not** migrate existing `config.ini` files — existing users who want the new stock back-button defaults should paste these six lines into the `[Bindings]` section of `~/.config/deckglide/config.ini`:
+  ```
+  l3 = none
+  r3 = BTN_LEFT
+  l4 = KEY_LEFTSHIFT
+  r4 = KEY_PAGEUP
+  l5 = KEY_LEFTMETA
+  r5 = KEY_PAGEDOWN
+  ```
 
 ---
 

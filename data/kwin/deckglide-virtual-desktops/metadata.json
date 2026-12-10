@@ -1,0 +1,10 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Id": "deckglide-virtual-desktops",
+        "Name": "DeckGlide Virtual Desktops",
+        "Description": "Next/previous virtual desktop with auto-create (invoked by DeckGlide double-tap)",
+        "License": "Apache-2.0"
+    },
+    "X-Plasma-API": "javascript"
+}

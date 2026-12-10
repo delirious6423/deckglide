@@ -368,7 +368,8 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     cfg.config_version = file_version;
                 } catch (...) {
                     version_seen_invalid = true;
-                    cfg.config_version = prev.config_version;
+                    cfg.config_version =
+                        file_version >= 0 ? file_version : prev.config_version;
                     std::cerr << "[deckglide] WARNING: invalid config_version '" << val
                               << "' — keeping previous value '" << prev.config_version << "'\n";
                 }

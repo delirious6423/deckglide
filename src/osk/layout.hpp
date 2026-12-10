@@ -137,7 +137,7 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const double pad_top = compact ? 34.0 : 58.0; // Room for top SmartBar strip (40px pills at y=6..46 + gap)
     const double pad_bot = compact ? 6.0  : 14.0;
     const double gap     = compact ? 4.0  : 6.0;
-    grid_x = pad_x;
+    grid_x = std::min(pad_x, std::max(0.0, static_cast<double>(width)));
     grid_y = pad_top;
     grid_w = std::max(0.0, width - 2.0 * pad_x);
     grid_h = std::max(0.0, height - pad_top - pad_bot);
@@ -159,7 +159,7 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
             for (const auto& k : row) total_w += k.weight;
             const double usable_w = std::max(0.0, grid_w - gap * (row.size() - 1));
             double cx = grid_x;
-            const double cy = grid_y + r * (row_h + gap);
+            const double cy = std::min(grid_y + r * (row_h + gap), grid_y + grid_h);
 
             for (int c = 0; c < static_cast<int>(row.size()); ++c) {
                 const double kw = usable_w * (row[c].weight / total_w);
@@ -189,7 +189,7 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     for (int r = 0; r < nrows; ++r) {
         const auto& row = rows[r];
         const int split_c = std::min(kSplitCol[r], static_cast<int>(row.size()));
-        const double cy = grid_y + r * (row_h + gap);
+        const double cy = std::min(grid_y + r * (row_h + gap), grid_y + grid_h);
 
         // Left half
         double l_total = 0.0;

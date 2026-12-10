@@ -174,6 +174,17 @@ public:
         return true;
     }
 
+    // Accept and immediately close the new connection WITHOUT touching the
+    // incumbent client (duplicate/reconnecting OSK instances must not kick
+    // the live session). Returns true if a connection was consumed.
+    bool poll_accept_reject() {
+        if (listen_fd_ < 0 || client_fd_ < 0) return false;
+        int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) return false;
+        ::close(fd);
+        return true;
+    }
+
     bool is_connected() const { return client_fd_ >= 0; }
     int  listen_fd()    const { return listen_fd_; }
     int  client_fd()    const { return client_fd_; }

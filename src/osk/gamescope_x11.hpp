@@ -101,9 +101,9 @@ public:
             cmap_    // colormap
         };
 
-        const int16_t wy = static_cast<int16_t>(top_ ? 0 : (screen_h_ - height_));
+        const int16_t wy = clamp_coord(top_ ? 0 : (screen_h_ - height_));
         api_.create_window(conn_, depth_, win_, scr->root,
-                           0, wy, static_cast<uint16_t>(width_), static_cast<uint16_t>(height_),
+                           0, wy, clamp_size(width_), clamp_size(height_),
                            0, 1 /* INPUT_OUTPUT */, visual, kMask, vals);
 
         // Set Gamescope & EWMH non-focus overlay atoms

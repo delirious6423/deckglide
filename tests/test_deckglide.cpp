@@ -525,6 +525,7 @@ void test_undo_commit_pill() {
         h.record_key(code, shifted);
         if (code == KEY_BACKSPACE) { if (!text.empty()) text.pop_back(); }
         else { char c = keycode_to_ascii(code, shifted); if (c) text.push_back(c); }
+        return true;
     };
 
     // Simulate prefix "Hel" accepted as "Hello "
@@ -1692,6 +1693,17 @@ void test_pr4_compact_268px_ghost_and_autodock() {
         auto tiny2 = compute_layout(1280, 0, true, lp, rp, gx, gy, gw, gh);
         check(lp.h >= 0.0 && rp.h >= 0.0 && lp.w >= 0.0 && rp.w >= 0.0,
               "PR4: zero-height split layout panels stay non-negative");
+        {
+            auto tiny3 = compute_layout(0, 0, false, lp, rp, gx, gy, gw, gh);
+            bool inside = true;
+            for (const auto& k : tiny3)
+                inside = inside && k.x >= 0.0 && k.y >= 0.0 && k.x + k.w <= 0.0 + 1.0 && k.y + k.h <= 0.0 + 1.0 + 34.0;
+            check(inside, "PR4: zero-size layout keys stay within degenerate bounds");
+            auto tiny4 = compute_layout(1280, 0, false, lp, rp, gx, gy, gw, gh);
+            bool inside2 = true;
+            for (const auto& k : tiny4) inside2 = inside2 && k.y + k.h <= 34.0 + 1.0;
+            check(inside2, "PR4: zero-height layout keys do not extend below grid top + tolerance");
+        }
     }
 
     // Verify UinputDesktop virtual cursor auto-dock threshold
@@ -1833,7 +1845,7 @@ void test_cmd_retry_queue() {
         };
         auto apply = [&](const PendingCmd& p) {
             if (p.history == PendingHistory::RecordKey)
-                h.record_key(p.cmd.code, p.shifted, p.non_shift);
+                h.record_key(p.cmd.code, p.shifted, p.non_shift, p.ctrl);
             else if (p.history == PendingHistory::PopWord)
                 h.pop_word();
         };
@@ -1862,7 +1874,7 @@ void test_cmd_retry_queue() {
             sent.push_back(c.code);
             return true;
         };
-        auto apply = [&](const PendingCmd& p) { h.record_key(p.cmd.code, p.shifted, p.non_shift); };
+        auto apply = [&](const PendingCmd& p) { h.record_key(p.cmd.code, p.shifted, p.non_shift, p.ctrl); };
         q.push(mk(KEY_A));
         q.push(mk(KEY_B));
         budget = 1;
@@ -1883,7 +1895,7 @@ void test_cmd_retry_queue() {
         TypedHistory h;
         std::vector<uint16_t> sent;
         auto send = [&](const deckglide::OskCommand& c) { sent.push_back(c.code); return true; };
-        auto apply = [&](const PendingCmd& p) { h.record_key(p.cmd.code, p.shifted, p.non_shift); };
+        auto apply = [&](const PendingCmd& p) { h.record_key(p.cmd.code, p.shifted, p.non_shift, p.ctrl); };
         q.push(mk(KEY_X));
         q.push(mk(KEY_Y));
         q.push(mk(KEY_BACKSPACE));
@@ -1901,7 +1913,7 @@ void test_cmd_retry_queue() {
         auto send = [&](const deckglide::OskCommand&) { return link_up; };
         auto apply = [&](const PendingCmd& p) {
             if (p.history == PendingHistory::RecordKey)
-                h.record_key(p.cmd.code, p.shifted, p.non_shift);
+                h.record_key(p.cmd.code, p.shifted, p.non_shift, p.ctrl);
             else if (p.history == PendingHistory::PopWord)
                 h.pop_word();
         };

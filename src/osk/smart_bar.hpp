@@ -188,19 +188,17 @@ public:
     void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false, bool ctrl = false) {
         if (has_non_shift_mod) {
             // Chords like Ctrl+C, Ctrl+W, Alt+B alter cursor/app state without typing literal letters
-            if (ctrl && code == KEY_BACKSPACE) {
-                pop_word(); // Ctrl+Bksp deletes a word in the field
+            if (code == KEY_BACKSPACE) {
+                pop_word(); // Ctrl/Alt+Bksp deletes a word in the field
                 return;
             }
+            if (code == KEY_ENTER || code == KEY_TAB) { clear(); return; }
             if (ctrl && code == KEY_H) { pop(); return; }        // Ctrl+H = Backspace
             if (ctrl && (code == KEY_M || code == KEY_J)) {      // Ctrl+M/J = Enter
                 push_char('\n');
                 return;
             }
-            if (ctrl && (code == KEY_ENTER || code == KEY_TAB || code == KEY_I)) {
-                clear();
-                return;
-            }
+            if (ctrl && code == KEY_I) { clear(); return; }      // Ctrl+I = Tab
             // Cursor-motion/edit chords invalidate the tail unless already cleared above.
             if (code == KEY_W || code == KEY_U || code == KEY_C ||
                 code == KEY_N || code == KEY_P ||
@@ -453,11 +451,16 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
                                    const TypedHistory& history, EmitFn&& emit_fn) {
     size_t emitted = 0;
     char last_emitted = '\0';
+    bool first_letter_done = false;
     for (size_t i = 0; i < word.size(); ++i) {
         uint16_t code = 0;
         bool shifted = false;
         if (!ascii_to_key(word[i], code, shifted) || code == 0) continue;
-        bool upper = all_caps || (capitalize_first && i == 0) || shifted;
+        const bool is_letter =
+            (word[i] >= 'a' && word[i] <= 'z') || (word[i] >= 'A' && word[i] <= 'Z');
+        bool upper = shifted || (all_caps && is_letter) ||
+                     (capitalize_first && is_letter && !first_letter_done);
+        if (is_letter) first_letter_done = true;
         emit_fn(code, upper);
         ++emitted;
         last_emitted = word[i];
@@ -556,14 +559,18 @@ private:
 template <typename EmitFn>
 inline void apply_commit_undo(LastCommit& commit, EmitFn&& emit_fn) {
     if (!commit.active) return;
-    for (size_t i = 0; i < commit.committed_len; ++i) {
-        emit_fn(KEY_BACKSPACE, false);
+    // emit_fn returns false to abort (queue dropped mid-composite); the
+    // commit is cleared either way (enqueue-side drop already cleared it).
+    bool ok = true;
+    for (size_t i = 0; i < commit.committed_len && ok; ++i) {
+        ok = emit_fn(KEY_BACKSPACE, false);
     }
     for (char ch : commit.previous_text) {
+        if (!ok) break;
         uint16_t code = 0;
         bool shifted = false;
         if (ascii_to_key(ch, code, shifted) && code != 0) {
-            emit_fn(code, shifted);
+            ok = emit_fn(code, shifted);
         }
     }
     commit = {};

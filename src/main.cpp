@@ -91,7 +91,21 @@ public:
     bool is_builtin_alive() {
         if (pid_ <= 0) return false;
         if (::kill(pid_, 0) != 0) { pid_ = -1; return false; }
-        // Guard against pid reuse: the process must look like deckglide-osk.
+        // Guard against pid reuse: compare /proc/<pid>/exe with the spawned
+        // path (works for renamed DECKGLIDE_OSK_BIN copies, unlike cmdline grep).
+        if (!spawned_path_.empty()) {
+            char exe_buf[4096];
+            const ssize_t n = ::readlink(("/proc/" + std::to_string(pid_) + "/exe").c_str(),
+                                         exe_buf, sizeof(exe_buf) - 1);
+            if (n > 0) {
+                std::string exe(exe_buf, static_cast<size_t>(n));
+                std::error_code ec;
+                auto canon = std::filesystem::canonical(spawned_path_, ec);
+                const std::string want = ec ? spawned_path_ : canon.string();
+                if (exe != want) { pid_ = -1; return false; }
+                return true;
+            }
+        }
         std::ifstream cmdline("/proc/" + std::to_string(pid_) + "/cmdline");
         std::string data((std::istreambuf_iterator<char>(cmdline)), std::istreambuf_iterator<char>());
         if (!data.empty() && data.find("deckglide-osk") == std::string::npos) {
@@ -146,6 +160,7 @@ public:
         posix_spawnattr_setsigdefault(&attr, &def_sigs);
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
 
+        spawned_path_ = bin;
         pid_t child = -1;
         int rc = ::posix_spawn(&child, bin.c_str(), nullptr, &attr, argv_exec, environ);
         posix_spawnattr_destroy(&attr);
@@ -192,6 +207,7 @@ public:
 
 private:
     pid_t pid_ = -1;
+    std::string spawned_path_;
 };
 
 struct TriggerTracker {
@@ -521,7 +537,7 @@ int main(int argc, char** argv) {
     // A previous daemon may have died by signal leaving its tracked OSK alive;
     // two survivors would ping-pong the single IPC slot forever. Clear them.
     spawn_command("pkill -x deckglide-osk 2>/dev/null || true");
-    spawn_command("pkill -f deckglide-osk 2>/dev/null || true");
+    spawn_command("pkill -f '(^|/)deckglide-osk( |$)' 2>/dev/null || true");
     if (!osk_server.start()) {
         std::cerr << "[deckglide] warning: failed to start OSK IPC socket\n";
     }
@@ -683,9 +699,14 @@ int main(int argc, char** argv) {
         suppress_l5_after_osk = st.l5;
         suppress_r5_after_osk = st.r5;
         suppress_held_mask = held_buttons_mask(l2_p, r2_p);
-        if (!osk_server.is_connected() && cfg.uses_builtin_osk()) osk_maybe_open = false;
-        opening_buffer = false;
-        opening_ring.clear();
+        if (!osk_launcher.is_builtin_alive()) {
+            // No spawn in flight: safe to abandon any opening window. With a
+            // live spawn (pid_-tracked), keep buffering until it connects or
+            // the opening timeout/cancel aborts it (resetting here orphaned it).
+            if (!osk_server.is_connected() && cfg.uses_builtin_osk()) osk_maybe_open = false;
+            opening_buffer = false;
+            opening_ring.clear();
+        }
     };
 
     auto handle_system_resume = [&](Clock::time_point now) {
@@ -870,8 +891,16 @@ int main(int argc, char** argv) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(800));
                     now = Clock::now();
                     if (boottime_ms() - boot_pre_sleep >= 3000) {
-                        // Suspended inside the sleep: full resume handling
-                        // instead of blindly re-baselining.
+                        // Suspended inside the sleep: capture any pause-end
+                        // brightness FIRST (user-won must not be clobbered by
+                        // the handler's restore attempt), clear pending, then
+                        // run full resume handling.
+                        if (cfg.brightness_remember) {
+                            if (backlight.poll_and_save()) bright_saved_during_pause = true;
+                            bright_resume_pending = false;
+                            bright_resume_tries = 0;
+                            bright_pending_baseline.reset();
+                        }
                         handle_system_resume(now);
                     }
                     last_boot_ms = boottime_ms();
@@ -1004,14 +1033,19 @@ int main(int argc, char** argv) {
                                 osk_server.client_fd(), &osk_client_ready,
                                 !gamepad_mode);
         {
-            const bool osk_client_expected = opening_buffer || osk_maybe_open || was_osk_connected ||
+            const bool osk_client_expected = opening_buffer || osk_maybe_open ||
                                              osk_launcher.is_builtin_alive();
             const bool osk_backend_ok = cfg.osk_backend != "plasma" && cfg.osk_backend != "none";
             if (osk_accept_ready && osk_backend_ok && !osk_client_expected && osk_server.poll_accept()) {
                 std::cerr << "[deckglide] rejecting unexpected OSK client (no spawn expected)\n";
                 osk_server.close_client();
             }
-            if (osk_accept_ready && osk_backend_ok && osk_client_expected && osk_server.poll_accept()) {
+            if (osk_accept_ready && osk_backend_ok && osk_server.is_connected() &&
+                osk_server.poll_accept_reject()) {
+                std::cerr << "[deckglide] dropped duplicate OSK client connection\n";
+            }
+            if (osk_accept_ready && osk_backend_ok && osk_client_expected &&
+                !osk_server.is_connected() && osk_server.poll_accept()) {
             desktop_dev.release_all_keys();
             if (gamepad_mode) gamepad_dev.release_all();
             dt_l1.reset();
@@ -1161,6 +1195,12 @@ int main(int argc, char** argv) {
                 suppress_rpad_after_osk = rpad.soft_pressed || st.rpad_press ||
                     pad_force_held(st.rpad_touch, st.rpad_force, cfg.rpad_click_force);
                 suppress_held_mask = held_buttons_mask(l2_pulled, r2_pulled);
+                suppress_a_after_osk = st.a;
+                suppress_b_after_osk = st.b;
+                suppress_l3_after_osk = st.l3;
+                suppress_r4_after_osk = st.r4;
+                suppress_l5_after_osk = st.l5;
+                suppress_r5_after_osk = st.r5;
                 lpad.reset();
                 rpad.reset();
             };
@@ -1169,9 +1209,24 @@ int main(int argc, char** argv) {
             // fresh X edge (which it would read as Backspace).
             auto osk_toggle_held = [&]() {
                 using K = deckglide::ActionBinding::Kind;
-                return (cfg.bind.x.kind == K::OSK && st.x) ||
-                       (cfg.bind.menu.kind == K::OSK && st.menu) ||
-                       (st.quick_access && st.x) || (st.steam && st.l5);
+                auto is_osk = [](const deckglide::ActionBinding& b) { return b.kind == K::OSK; };
+                return (is_osk(cfg.bind.a) && st.a) || (is_osk(cfg.bind.b) && st.b) ||
+                       (is_osk(cfg.bind.x) && st.x) || (is_osk(cfg.bind.y) && st.y) ||
+                       (is_osk(cfg.bind.l1) && st.l1) || (is_osk(cfg.bind.r1) && st.r1) ||
+                       (is_osk(cfg.bind.l2) && l2_pulled) || (is_osk(cfg.bind.r2) && r2_pulled) ||
+                       (is_osk(cfg.bind.l3) && st.l3) || (is_osk(cfg.bind.r3) && st.r3) ||
+                       (is_osk(cfg.bind.l4) && st.l4) || (is_osk(cfg.bind.r4) && st.r4) ||
+                       (is_osk(cfg.bind.l5) && st.l5) || (is_osk(cfg.bind.r5) && st.r5) ||
+                       (is_osk(cfg.bind.menu) && st.menu) ||
+                       (is_osk(cfg.bind.options) && st.options) ||
+                       (is_osk(cfg.bind.quick_access) && st.quick_access) ||
+                       (is_osk(cfg.bind.lpad_press) && lpad.soft_pressed) ||
+                       (is_osk(cfg.bind.rpad_press) && rpad.soft_pressed) ||
+                       (is_osk(cfg.bind.dpad_up) && st.dpad_up) ||
+                       (is_osk(cfg.bind.dpad_down) && st.dpad_down) ||
+                       (is_osk(cfg.bind.dpad_left) && st.dpad_left) ||
+                       (is_osk(cfg.bind.dpad_right) && st.dpad_right) ||
+                       (steam_osk_coexist && ((st.quick_access && st.x) || (st.steam && st.l5)));
             };
             const bool toggle_cancel = osk_toggle_held() && !opening_toggle_prev;
             opening_toggle_prev = osk_toggle_held();

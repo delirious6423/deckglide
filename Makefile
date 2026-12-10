@@ -9,8 +9,9 @@ SRCS      := src/main.cpp
 HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp src/brightness.hpp src/double_tap.hpp
 
 SYS_WLR_XML   := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
+SYS_XDG_XML   := /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
 WLR_LAYER_XML ?= $(shell [ -f $(SYS_WLR_XML) ] && echo $(SYS_WLR_XML) || echo protocols/wlr-layer-shell-unstable-v1.xml)
-XDG_SHELL_XML ?= /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
+XDG_SHELL_XML ?= $(shell [ -f $(SYS_XDG_XML) ] && echo $(SYS_XDG_XML) || echo protocols/xdg-shell.xml)
 GEN_DIR       := build/proto
 LAYER_H       := $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.h
 LAYER_C       := $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.c
@@ -46,7 +47,7 @@ $(XDG_C): $(XDG_SHELL_XML)
 	@mkdir -p $(GEN_DIR)
 	wayland-scanner private-code $< $@
 
-$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk_ipc.hpp src/config.hpp src/keycodes.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
+$(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk/cmd_queue.hpp src/osk_ipc.hpp src/config.hpp src/keycodes.hpp $(LAYER_H) $(LAYER_C) $(XDG_H) $(XDG_C)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(XDG_C) -o $(GEN_DIR)/xdg-shell.o
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(LAYER_C) -o $(GEN_DIR)/wlr-layer-shell.o
@@ -71,8 +72,8 @@ dist: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 	cp data/words.txt $$STAGE/words.txt; \
 	cp -r data/kwin/deckglide-virtual-desktops $$STAGE/kwin/; \
 	cp scripts/install.sh scripts/uninstall.sh $$STAGE/; \
-	cp LICENSE NOTICE $$STAGE/; \
-	for f in deckglide deckglide-osk words.bin deckglide.service words.txt install.sh uninstall.sh LICENSE NOTICE \
+	cp LICENSE NOTICE README.md CHANGELOG.md $$STAGE/; \
+	for f in deckglide deckglide-osk words.bin deckglide.service words.txt install.sh uninstall.sh LICENSE NOTICE README.md CHANGELOG.md \
 	         kwin/deckglide-virtual-desktops/contents/code/main.js \
 	         kwin/deckglide-virtual-desktops/metadata.json; do \
 		test -f $$STAGE/$$f || { echo "dist: missing $$STAGE/$$f" >&2; exit 1; }; \
@@ -81,6 +82,7 @@ dist: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 		test -x $$STAGE/$$f || { echo "dist: not executable $$STAGE/$$f" >&2; exit 1; }; \
 	done; \
 	tar -czf dist/deckglide-v$(VERSION)-linux-x86_64.tar.gz -C dist deckglide-v$(VERSION)-linux-x86_64; \
+	rm -rf $$STAGE; \
 	echo "dist: built dist/deckglide-v$(VERSION)-linux-x86_64.tar.gz"
 
 TEST_BIN  := build/test_deckglide
@@ -88,8 +90,11 @@ TEST_SRCS := tests/test_deckglide.cpp
 
 test: $(TEST_BIN) $(WORDS_BIN)
 	./$(TEST_BIN)
+	@grep -q "deckglide-v$(VERSION)-linux-x86_64.tar.gz" README.md || { echo "test: README tarball name does not match kDeckGlideVersion ($(VERSION))" >&2; exit 1; }
+	@head_v=$$(sed -n 's/^## \[v\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1); \
+	if [ "$$head_v" != "$(VERSION)" ]; then echo "test: CHANGELOG top version ($$head_v) != kDeckGlideVersion ($(VERSION))" >&2; exit 1; fi
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/brightness.hpp src/double_tap.hpp src/uinput_device.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk/cmd_queue.hpp src/brightness.hpp src/double_tap.hpp src/uinput_device.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -ldl -o $(TEST_BIN)
 
@@ -115,4 +120,4 @@ memcheck: $(TARGET)
 	fi
 
 clean:
-	rm -rf build
+	rm -rf build dist

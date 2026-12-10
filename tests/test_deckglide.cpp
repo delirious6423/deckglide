@@ -1296,7 +1296,7 @@ void test_pr1_mmap_dictionary_zero_anon() {
     GlideEngine eng;
     check(eng.mmap_dictionary_file(tmp_bin), "PR1: mmap_dictionary_file maps words.bin");
     check(eng.is_mmapped(), "PR1: GlideEngine reports is_mmapped() == true");
-    check(eng.word_count() > 9000, "PR1: mapped dictionary contains >9000 valid words");
+    check(eng.word_count() == 9963, "PR1: mapped dictionary contains the documented 9963 words");
     check(eng.contains("keyboard") && eng.contains("steam") && !eng.contains("kyeboard"),
           "PR1: O(log N) binary search contains() works on mmapped arena");
     check(eng.auto_correct("kyeboard") == "keyboard",
@@ -1536,11 +1536,20 @@ void test_pr5_backspace_curve_and_grip_ipc() {
 void test_pr6_gamescope_xcb_loader_and_steam_mode() {
     using namespace deckglide::osk;
 
-    // 1. Live dlopen probe of libxcb.so.1 & libxcb-shape.so.0 runtime symbols
-    if (GamescopeX11Backend::probe_xcb_runtime()) {
-        check(true, "PR6: GamescopeX11Backend resolves libxcb.so.1 + libxcb-shape.so.0 via dlopen");
-    } else {
-        check(true, "PR6: XCB probe skipped (libxcb-shape absent on test host)");
+    // 1. Live dlopen probe of libxcb.so.1 & libxcb-shape.so.0 runtime symbols.
+    //    Only a test failure if the libraries are actually present on this
+    //    host (otherwise the probe legitimately cannot succeed).
+    {
+        const bool shape_present =
+            std::filesystem::exists("/usr/lib/libxcb-shape.so.0") ||
+            std::filesystem::exists("/usr/lib64/libxcb-shape.so.0") ||
+            std::filesystem::exists("/usr/lib/x86_64-linux-gnu/libxcb-shape.so.0");
+        if (shape_present) {
+            check(GamescopeX11Backend::probe_xcb_runtime(),
+                  "PR6: GamescopeX11Backend resolves libxcb.so.1 + libxcb-shape.so.0 via dlopen");
+        } else {
+            check(true, "PR6: XCB probe skipped (libxcb-shape absent on test host)");
+        }
     }
 
     // One-sided panel geometry must be a no-op (not a crash) when inactive.

@@ -19,7 +19,7 @@ In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller in
   * **Dual-Trackpad Typing, Adaptive Hover Filter & Trigger Glide:** Glowing thumb cursors with `PadHoverFilter` jitter suppression, `+3.5 px` Voronoi key hysteresis, full-surface SmartBar trackpad reach, symmetric `osk_pad_overlap = 0.62`, **Trackpad Press-and-Glide**, and friction-free **`L2`/`R2` hold-and-glide** swiping.
   * **iPad-style Split Mode (`Split` key / `osk_split`):** Splits the keyboard into left/right floating panels with a transparent click-through center gap and independent 2-thumb rollover.
   * **Terminal Modifiers, Dual-Role `L1` & Idle Macro SmartBar:** Full `Ctrl`/`Alt`/`Super`/`Shift` modifier support with 4-state `ModLatch` (one-shot tap, hold-chord across multiple letters, double-tap lock), CapsLock LED sync, `Ctrl`/`Alt`/`PgUp`/`PgDn` keys, and clickable idle terminal macro pills in the SmartBar.
-  * **One-Sided Mode (`1Hand` key / `osk_one_hand = left|right`):** Compact ~640×360 panel (~0.55 height/width like phone keyboards) anchored to one side (bottom by default; `Move` flips top/bottom) so a single thumb/trackpad reaches every key without spanning the whole screen — either pad maps the whole panel. (Wayland panel; the Gamescope/X11 presenter keeps its full-width strip.) `1Hand` cycles Full → Right → Left → Full; panel size via `osk_one_hand_width`/`osk_one_hand_height`.
+  * **One-Sided Mode (`1Hand` key / `osk_one_hand = left|right`):** Compact ~640×360 panel (~0.55 height/width like phone keyboards) anchored to one side (bottom by default; `Move` flips top/bottom) so a single thumb/trackpad reaches every key without spanning the whole screen — either pad maps the whole panel. (Wayland panel resize; on the Gamescope/X11 presenter the window resize is implemented but still needs live Gaming-Mode verification.) `1Hand` cycles Full → Right → Left → Full; panel size via `osk_one_hand_width`/`osk_one_hand_height`.
   * **Glide / Swipe Typing & Unified SmartBar:** ~10,000-word (9,963 compiled) `mmap` frequency dictionary, glowing cyan trail, personal wordlist (`~/.config/deckglide/user_words.txt`), and a unified **SmartBar** displaying blue word/prefix completion pills alongside amber contextual action pills (`keep <word>`, `word` delete via `Ctrl+Backspace`, `undo` last commit).
   * **Smart Typing Helpers:** Phone-style **auto-capitalization** (`osk_auto_capitalize`) with one-key Shift override, **double-tap Space to `. `** (`double_space_period`, `double_space_ms`), **auto-correct on Space** (`auto_correct`) with 26-bit char-mask pruning and instant `keep <word>` undo, and a **3-stage accelerated Backspace** repeat curve.
   * **Touchscreen input:** tap and glide-type directly on the touchscreen, plus full gamepad navigation — D-Pad / left stick moves key focus, `A` selects the focused key.
@@ -51,13 +51,13 @@ No `steamos-readonly disable`, `sudo`, or compiler required—SteamOS already gr
 
 Download the latest release from [GitHub Releases](https://github.com/delirious6423/deckglide/releases/latest) and run:
 ```bash
-tar -xzf deckglide-v0.6.0-linux-x86_64.tar.gz
-cd deckglide-v0.6.0-linux-x86_64
+tar -xzf deckglide-v0.6.2-linux-x86_64.tar.gz
+cd deckglide-v0.6.2-linux-x86_64
 ./install.sh          # Full install (daemon + built-in OSK)
 # or: ./install.sh --no-osk   (daemon only)
 ```
 
-To uninstall cleanly at any time:
+To uninstall at any time (binaries, service and KWin script are removed; your config in `~/.config/deckglide/` — including `user_words.txt` — is kept, remove it manually if desired):
 ```bash
 ./uninstall.sh
 ```
@@ -126,7 +126,7 @@ Hold `Menu` 1.2s toggles Desktop/Gamepad mode. Steam chords: tap = Super, `+X` =
 * **Logs:** `journalctl --user -u deckglide.service -f`
 * **Diagnostics:** run `deckglide --doctor` — checks hidraw/uinput access, KWin script + shortcut registration, OSK binary vs `osk_backend`, config version, and backlight state, with a fix hint per failure (exit code non-zero on failure; KWin checks run only when `desktop_double_tap` is on, backlight checks only when `brightness_remember` is on).
 * **Controller does nothing?** If Steam is running (Gaming Mode or Steam client open on desktop), DeckGlide intentionally pauses/yields (see `steam_mode`) — quit Steam or use Gaming Mode's own input. Check with `deckglide --doctor`.
-* **Dev env vars:** `DECKGLIDE_OSK_BIN` (custom OSK binary path), `DECKGLIDE_FORCE_X11=1` (force the Gamescope/X11 presenter).
+* **Dev env vars:** `DECKGLIDE_OSK_BIN` (custom OSK binary path), `DECKGLIDE_FORCE_X11=1` (force the Gamescope/X11 presenter), `DECKGLIDE_X11_DISPLAY` (X11 display for the Gamescope presenter, e.g. to pick `:1` vs `:0`), `DECKGLIDE_OSK_DEBUG=1` (OSK pad-tap diagnostics), `DECKGLIDE_DEBUG_PAD=1` (daemon pad diagnostics).
 * **hidraw permissions:** `ls -l /dev/hidraw*` — SteamOS normally grants the `deck` user read/write; `--doctor` verifies this.
 * **Virtual desktops not switching?** Verify the KWin script: `deckglide --doctor`, or `qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames | grep DeckGlide` should list all three DeckGlide shortcuts. Re-run `./install.sh` to reinstall/re-enable the script.
 

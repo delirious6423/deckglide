@@ -15,7 +15,7 @@
 
 namespace deckglide {
 
-inline constexpr const char* kDeckGlideVersion = "0.6.1";
+inline constexpr const char* kDeckGlideVersion = "0.6.2";
 
 struct ButtonBindings {
     ActionBinding dpad_up      = parse_action("KEY_UP");

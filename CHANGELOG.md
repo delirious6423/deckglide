@@ -2,6 +2,19 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [v0.6.2] - 2026-12-10
+
+### Fixed
+- **Hold-to-repeat on the on-screen Bksp key.** Holding a finger/thumb on
+  Bksp previously did nothing beyond the single release-tap (the accelerated
+  repeat curve existed only on the gamepad X button). A stationary hold past
+  320ms now feeds the same 3-stage curve for touch/pad/pointer alike: char
+  repeats that accelerate, then whole-word delete on a long hold. Sliding
+  off Bksp cancels a pending hold, glide swipes starting on Bksp are
+  unaffected, and the release-tap is suppressed if repeats already fired.
+
+---
+
 ## [v0.6.1] - 2026-12-10
 
 ### Fixed

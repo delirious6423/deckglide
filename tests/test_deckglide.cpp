@@ -270,6 +270,23 @@ void test_suggestion_accept_trailing_space_and_clear() {
     check(emitted == "hello ", "Suggestion accept: emits word + single space");
     check(n1 == 6, "Suggestion accept: emitted count is word.size() + 1");
 
+    {
+        TypedHistory he;
+        std::string out;
+        auto emit2 = [&](uint16_t code, bool shifted) {
+            char c = keycode_to_ascii(code, shifted);
+            if (c) out.push_back(c);
+        };
+        emit_word_with_space("1st", true, false, he, emit2);
+        check(out == "1st ", "Emit: digit consumes capitalize eligibility");
+        out.clear();
+        emit_word_with_space("!hi", true, false, he, emit2);
+        check(out == "!Hi ", "Emit: shifted symbol does not consume capitalize");
+        out.clear();
+        emit_word_with_space("don't", false, true, he, emit2);
+        check(out == "DON'T ", "Emit: all-caps applies to letters only");
+    }
+
     // Empty word after trailing space does not double-space
     size_t n2 = emit_word_with_space("", false, false, h, emit);
     check(emitted == "hello " && n2 == 0, "Suggestion accept: does not double-space if already ending with space");
@@ -1346,6 +1363,14 @@ void test_config_hardening() {
         write("[General]\nconfig_version = garbage\n");
         auto cs5 = deckglide::load_config(tmp_cfg, &prevv);
         check(cs5.config_version == 2, "CfgHard: invalid config_version retains previous");
+        deckglide::Config prev7;
+        prev7.config_version = 7;
+        write("[General]\nconfig_version = garbage\n");
+        check(deckglide::load_config(tmp_cfg, &prev7).config_version == 7,
+              "CfgHard: invalid config_version retains previous > 2");
+        write("[General]\nconfig_version = 5\nconfig_version = garbage\n");
+        check(deckglide::load_config(tmp_cfg, &prev7).config_version == 5,
+              "CfgHard: valid-then-invalid config_version keeps valid line");
     }
 
     std::filesystem::remove(tmp_cfg);
@@ -1578,6 +1603,12 @@ void test_pr2_mod_latch_and_terminal_chords() {
     check(h.view() == "hi\n", "PR2: Ctrl+J pushes newline into TypedHistory");
     h.record_key(KEY_N, false, true); // Ctrl+N: next-history motion chord (any mod)
     check(h.empty(), "PR2: Ctrl+N clears TypedHistory");
+    for (char c : std::string("hi there")) { uint16_t code = 0; bool sh = false;
+        deckglide::osk::ascii_to_key(c, code, sh); h.record_key(code, sh); }
+    h.record_key(KEY_BACKSPACE, false, true); // Alt+Bksp (ctrl=false)
+    check(h.view() == "hi ", "PR2: Alt+Bksp pops word from TypedHistory");
+    h.record_key(KEY_ENTER, false, true, true); // Ctrl+Enter
+    check(h.empty(), "PR2: Ctrl+Enter clears TypedHistory");
     h.record_key(KEY_A, false, false);
     h.record_key(KEY_B, false, true);
     check(h.empty(), "PR2: Alt+B clears after Ctrl+H/M/J sequence");
@@ -1703,6 +1734,10 @@ void test_pr4_compact_268px_ghost_and_autodock() {
             bool inside2 = true;
             for (const auto& k : tiny4) inside2 = inside2 && k.y + k.h <= 34.0 + 1.0;
             check(inside2, "PR4: zero-height layout keys do not extend below grid top + tolerance");
+            auto tiny5 = compute_layout(500, 0, true, lp, rp, gx, gy, gw, gh);
+            bool inside3 = true;
+            for (const auto& k : tiny5) inside3 = inside3 && k.y + k.h <= 1.0 && k.x >= 0.0;
+            check(inside3, "PR4: zero-height split keys stay within surface bounds");
         }
     }
 
@@ -1780,6 +1815,15 @@ void test_pr6_gamescope_xcb_loader_and_steam_mode() {
         check(!inactive.is_active() &&
                   !inactive.set_panel_geometry(true, 640, 360, 268, true, false),
               "PR6: set_panel_geometry no-ops on inactive X11 backend");
+        check(GamescopeX11Backend::clamp_size(-1.0) == 0 &&
+                  GamescopeX11Backend::clamp_size(70000.0) == 65535 &&
+                  GamescopeX11Backend::clamp_size(std::numeric_limits<double>::infinity()) == 65535 &&
+                  GamescopeX11Backend::clamp_size(std::nan("")) == 0,
+              "PR6: clamp_size saturates incl. infinities, NaN -> 0");
+        check(GamescopeX11Backend::clamp_coord(40000.0) == 32767 &&
+                  GamescopeX11Backend::clamp_coord(-40000.0) == -32768 &&
+                  GamescopeX11Backend::clamp_coord(std::nan("")) == 0,
+              "PR6: clamp_coord saturates incl. infinities, NaN -> 0");
     }
 
     // 2. Verify steam_mode & auto_pause_steam config compatibility

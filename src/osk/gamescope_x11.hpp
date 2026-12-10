@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <vector>
 
 namespace deckglide::osk {
@@ -182,11 +183,14 @@ public:
 
     // Range-clamped double->int conversions for X11 rects (NaN/out-of-range safe).
     static int16_t clamp_coord(double v) {
-        if (!std::isfinite(v)) return 0;
+        if (std::isnan(v)) return 0;
+        if (v == std::numeric_limits<double>::infinity()) return 32767;
+        if (v == -std::numeric_limits<double>::infinity()) return -32768;
         return static_cast<int16_t>(std::clamp(v, -32768.0, 32767.0));
     }
     static uint16_t clamp_size(double v) {
-        if (!std::isfinite(v)) return 0;
+        if (std::isnan(v)) return 0;
+        if (v == std::numeric_limits<double>::infinity()) return 65535;
         return static_cast<uint16_t>(std::clamp(v, 0.0, 65535.0));
     }
 

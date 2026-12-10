@@ -138,7 +138,7 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const double pad_bot = compact ? 6.0  : 14.0;
     const double gap     = compact ? 4.0  : 6.0;
     grid_x = std::min(pad_x, std::max(0.0, static_cast<double>(width)));
-    grid_y = pad_top;
+    grid_y = std::min(pad_top, std::max(0.0, static_cast<double>(height)));
     grid_w = std::max(0.0, width - 2.0 * pad_x);
     grid_h = std::max(0.0, height - pad_top - pad_bot);
 
@@ -237,6 +237,7 @@ inline int hit_test(const std::vector<KeyRect>& rects, double x, double y) {
 // 3) Exact hit_test match, or nearest key within 8px inter-key trench (eliminates dead gap clicks).
 inline int resolve_key_hover(const std::vector<KeyRect>& rects, double x, double y,
                              int prev_key, double grid_y, double hysteresis_px = 3.5) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return -1;
     if (y < grid_y - 2.0 || rects.empty()) return -1;
 
     if (prev_key >= 0 && prev_key < static_cast<int>(rects.size())) {

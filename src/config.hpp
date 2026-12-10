@@ -343,7 +343,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                 if (val == "linear" || val == "circular") cfg.lpad_scroll_mode = val;
                 else {
                     std::cerr << "[deckglide] WARNING: invalid lpad_scroll_mode '" << val
-                              << "' — keeping previous value '" << cfg.lpad_scroll_mode << "'\n";
+                              << "' — keeping previous value '" << (assigned_keys.find(" lpad_scroll_mode ") != std::string::npos ? cfg.lpad_scroll_mode : prev.lpad_scroll_mode) << "'\n";
                     if (assigned_keys.find(" lpad_scroll_mode ") == std::string::npos) cfg.lpad_scroll_mode = prev.lpad_scroll_mode;
                 }
             }
@@ -398,7 +398,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     cfg.osk_backend = val;
                 else {
                     std::cerr << "[deckglide] WARNING: invalid osk_backend '" << val
-                              << "' — keeping previous value '" << cfg.osk_backend << "'\n";
+                              << "' — keeping previous value '" << (assigned_keys.find(" osk_backend ") != std::string::npos ? cfg.osk_backend : prev.osk_backend) << "'\n";
                     if (assigned_keys.find(" osk_backend ") == std::string::npos) cfg.osk_backend = prev.osk_backend;
                 }
             }
@@ -411,7 +411,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                 if (val == "off" || val == "left" || val == "right") cfg.osk_one_hand = val;
                 else {
                     std::cerr << "[deckglide] WARNING: invalid osk_one_hand '" << val
-                              << "' — keeping previous value '" << cfg.osk_one_hand << "'\n";
+                              << "' — keeping previous value '" << (assigned_keys.find(" osk_one_hand ") != std::string::npos ? cfg.osk_one_hand : prev.osk_one_hand) << "'\n";
                     if (assigned_keys.find(" osk_one_hand ") == std::string::npos) cfg.osk_one_hand = prev.osk_one_hand;
                 }
             }

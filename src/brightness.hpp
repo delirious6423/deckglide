@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,14 @@
 #include <vector>
 
 namespace deckglide {
+
+// User-won detection: true only if brightness *changed from its value at daemon
+// startup* during the grace/pause window. Comparing against the saved value is
+// wrong at cold boot, where the panel starts at a firmware default != saved.
+inline bool brightness_user_won(const std::optional<long long>& initial,
+                                const std::optional<long long>& current) {
+    return initial && current && *current != *initial;
+}
 
 inline std::filesystem::path default_brightness_state_path() {
     const char* xdg = std::getenv("XDG_STATE_HOME");
@@ -137,12 +146,35 @@ private:
     }
 
     bool write_brightness(long long value) {
-        std::ofstream out(device_path() / "brightness");
-        if (!out) { log_hw_fail(); return false; }
-        out << value << "\n";
-        out.flush();
-        if (!out) { log_hw_fail(); return false; }
-        return true;
+        {
+            std::ofstream out(device_path() / "brightness");
+            if (out) {
+                out << value << "\n";
+                out.flush();
+                if (out) return true;
+            }
+        }
+        // After a cold boot the sysfs file is 644 root (SteamOS resets it; it only
+        // becomes deck-writable after Steam's privileged helper runs). Fall back
+        // to that same polkit helper (allow-any, no prompt) which also chgrp/chmods.
+        if (try_priv_write(value)) return true;
+        log_hw_fail();
+        return false;
+    }
+
+    bool try_priv_write(long long value) {
+        if (base_path_ != "/sys/class/backlight" || device_name_.empty()) return false;
+        for (char ch : device_name_) {
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+            if (!ok) return false;
+        }
+        const std::string cmd = "pkexec /usr/bin/steamos-polkit-helpers/steamos-priv-write " +
+                                (device_path() / "brightness").string() + " " +
+                                std::to_string(value) + " 2>/dev/null";
+        FILE* pipe = ::popen(cmd.c_str(), "r");
+        if (!pipe) return false;
+        return ::pclose(pipe) == 0;
     }
 
     bool write_state(long long raw, long long mx) {

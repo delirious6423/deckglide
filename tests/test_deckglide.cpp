@@ -703,6 +703,29 @@ void test_brightness_tracker() {
         if (prev) ::setenv("XDG_STATE_HOME", saved_env.c_str(), 1);
         else ::unsetenv("XDG_STATE_HOME");
     }
+    // Cold-boot regression: panel starts at firmware default (192000) != saved (138001).
+    // That must NOT count as user-won; restore must proceed and write the saved value.
+    {
+        check(!deckglide::brightness_user_won(192000, 192000),
+              "BrightnessGate: cold-boot initial==current (firmware default) is not user-won");
+        check(deckglide::brightness_user_won(138001, 150000),
+              "BrightnessGate: change from startup baseline is user-won");
+        check(!deckglide::brightness_user_won(138001, 138001),
+              "BrightnessGate: unchanged from baseline is not user-won");
+        check(!deckglide::brightness_user_won(std::nullopt, 150000),
+              "BrightnessGate: unknown baseline is not user-won");
+        write_file(dev / "max_brightness", "600000\n");
+        write_file(state, "138001 600000\n");       // saved 23% from previous session
+        write_file(dev / "brightness", "192000\n"); // cold boot: firmware default 32%
+        deckglide::BacklightTracker tc(root / "sys", state);
+        auto init_cur = tc.read_current();
+        check(!deckglide::brightness_user_won(init_cur, tc.read_current()),
+              "BrightnessGate: cold-boot sequence does not trigger user-won");
+        auto infoc = tc.restore();
+        check(infoc && infoc->raw == 138001 && read_file(dev / "brightness") == "138001",
+              "BrightnessGate: cold-boot restore writes saved 23% over firmware default");
+    }
+
     // User-won during startup grace / Steam pause: polling captures the change, so a
     // later restore writes the new value instead of clobbering it with the old saved one.
     {

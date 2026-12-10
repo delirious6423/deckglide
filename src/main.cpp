@@ -410,6 +410,7 @@ int main(int argc, char** argv) {
     bool startup_restore_done = false;
     bool bright_saved_during_pause = false;
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_start;
+    std::optional<long long> bright_initial_current = backlight.read_current(); // startup baseline for user-won detection
     auto last_bright_poll_tick = loop_start;
     auto fire_desktop_switch = [](bool next) {
         const char* name = next ? "DeckGlide: Next Desktop" : "DeckGlide: Previous Desktop";
@@ -523,8 +524,8 @@ int main(int argc, char** argv) {
                     last_bright_poll_tick = now;
                     if (!startup_restore_done) {
                         auto cur = backlight.read_current();
-                        const bool user_won = bright_saved_at_start && cur &&
-                            *cur != bright_saved_at_start->raw;
+                        if (!bright_initial_current && cur) bright_initial_current = cur;
+                        const bool user_won = deckglide::brightness_user_won(bright_initial_current, cur);
                         if (user_won) {
                             backlight.poll_and_save();
                             startup_restore_done = true; // skip pending restore
@@ -540,19 +541,17 @@ int main(int argc, char** argv) {
                     last_bright_poll = now;
                 }
                 if (!startup_restore_done && !paused_for_steam &&
-                    (now - loop_start) >= std::chrono::seconds(3) &&
-                    (now - last_bright_poll_tick) < std::chrono::seconds(1)) {
-                    // Grace expired with no user change; restore (before next poll) then done.
-                    if (do_brightness_restore()) {
+                    (now - loop_start) >= std::chrono::seconds(3)) {
+                    // Re-check right before restoring: a change in the poll gap is user-won.
+                    auto cur = backlight.read_current();
+                    if (deckglide::brightness_user_won(bright_initial_current, cur)) {
+                        backlight.poll_and_save();
+                        startup_restore_done = true;
+                        if (paused_for_steam) bright_saved_during_pause = true;
+                    } else if (do_brightness_restore()) {
                         startup_restore_done = true;
                         backlight.poll_and_save();
                         last_bright_poll_tick = now;
-                    }
-                } else if (!startup_restore_done && !paused_for_steam &&
-                           (now - loop_start) >= std::chrono::seconds(3) && poll_due) {
-                    if (do_brightness_restore()) {
-                        startup_restore_done = true;
-                        backlight.poll_and_save();
                     }
                 }
             }
@@ -565,6 +564,7 @@ int main(int argc, char** argv) {
                 startup_restore_done = false;
                 bright_saved_at_start.reset();
                 bright_saved_during_pause = false;
+                bright_initial_current = backlight.read_current();
             }
             if (!cfg.auto_pause_steam && paused_for_steam) {
                 paused_for_steam = false;

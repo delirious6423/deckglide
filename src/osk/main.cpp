@@ -1970,10 +1970,14 @@ struct OskApp {
         if (rising(deckglide::OSK_BTN_L2)) {
             trig_l_armed = true;
             if (lpad_active) {
+                const bool split_before = effective_split();
+                const OneHandSide oh_before = one_hand;
                 if (glide_active && glide_source == GlideSource::TRIG_R && glide_len < 24.0) {
                     end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, false);
                 }
-                if (!glide_active) {
+                if (!glide_active && g_running && effective_split() == split_before &&
+                    one_hand == oh_before) {
+                    snap_pad(true); // re-project under current layout before seeding the trail
                     begin_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L);
                     send_haptic(1, 0);
                 }
@@ -2015,10 +2019,14 @@ struct OskApp {
         if (rising(deckglide::OSK_BTN_R2)) {
             trig_r_armed = true;
             if (rpad_active) {
+                const bool split_before = effective_split();
+                const OneHandSide oh_before = one_hand;
                 if (glide_active && glide_source == GlideSource::TRIG_L && glide_len < 24.0) {
                     end_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1, false);
                 }
-                if (!glide_active) {
+                if (!glide_active && g_running && effective_split() == split_before &&
+                    one_hand == oh_before) {
+                    snap_pad(false);
                     begin_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R);
                     send_haptic(0, 0);
                 }

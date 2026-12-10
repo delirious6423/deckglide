@@ -264,6 +264,7 @@ struct OskApp {
     Clock::time_point lpad_press_time{}, rpad_press_time{};
     int    pad_glide_side = -1; // -1 = none, 0 = right pad, 1 = left pad
     bool   pending_lpad_press = false, pending_rpad_press = false; // dual-press same-frame deferral
+    int64_t pending_lpad_since_ms_ = -1, pending_rpad_since_ms_ = -1; // boottime stamps (1s dwell cap)
     bool   trig_l_armed = false, trig_r_armed = false; // set by real rising edges; gates re-touch re-begin
     int64_t last_type_ms_ = -1; // last key emission (delivery/enqueue) for idle history invalidation
     bool   pad_glide_locked = false; // Once dragged >= 24px, stays gliding until thumb lifts
@@ -778,6 +779,8 @@ struct OskApp {
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
+        pending_lpad_press = pending_rpad_press = false;
+        pending_lpad_since_ms_ = pending_rpad_since_ms_ = -1;
         needs_redraw = true;
     }
 
@@ -803,6 +806,7 @@ struct OskApp {
                 }
             }
         } else {
+            flush_cmd_queue(0); // drop stale entries before cap/shadow decisions
             // Glide swipe: match top candidate words
             auto matches = glide_engine.match(glide_trail, 3);
             if (!matches.empty()) {
@@ -1552,6 +1556,8 @@ struct OskApp {
         // A -> Type D-pad focused key
         if (rising(deckglide::OSK_BTN_A)) {
             trigger_key(find_key_idx(focus_row, focus_col), 0);
+            if (effective_split() != was_split)
+                eff_rising &= ~(deckglide::OSK_BTN_LPAD_PRESS | deckglide::OSK_BTN_RPAD_PRESS);
         }
 
         // Dual Trackpad Typing + Press-and-Glide across full keyboard
@@ -1562,10 +1568,20 @@ struct OskApp {
         const bool rp = (b & deckglide::OSK_BTN_RPAD_PRESS) != 0;
         const bool lt_rising = lt && !lpad_active;
         const bool rt_rising = rt && !rpad_active;
-        if (!lt) pending_lpad_press = false;
-        if (!rt) pending_rpad_press = false;
-        if (!lp) pending_lpad_press = false; // press ended while glide locked: expire
-        if (!rp) pending_rpad_press = false;
+        if (!lt) { pending_lpad_press = false; pending_lpad_since_ms_ = -1; }
+        if (!rt) { pending_rpad_press = false; pending_rpad_since_ms_ = -1; }
+        pending_lpad_since_ms_ = pending_lpad_press
+            ? (pending_lpad_since_ms_ < 0 ? osk_boottime_ms() : pending_lpad_since_ms_) : -1;
+        pending_rpad_since_ms_ = pending_rpad_press
+            ? (pending_rpad_since_ms_ < 0 ? osk_boottime_ms() : pending_rpad_since_ms_) : -1;
+        if (pending_lpad_since_ms_ > 0 && osk_boottime_ms() - pending_lpad_since_ms_ > 1000) {
+            pending_lpad_press = false; pending_lpad_since_ms_ = -1;
+        }
+        if (pending_rpad_since_ms_ > 0 && osk_boottime_ms() - pending_rpad_since_ms_ > 1000) {
+            pending_rpad_press = false; pending_rpad_since_ms_ = -1;
+        }
+        // NOTE: press-fall (!lp/!rp) expiry is deferred to frame end (below) so
+        // a press released in the glide-end frame still fires its deferred tap.
 
         // If actively press-gliding on a trackpad (Full Mode):
         // - If the OTHER pad is pressed before glide locks (<24px), the user is fast dual-thumb
@@ -1595,11 +1611,13 @@ struct OskApp {
                 const int16_t rx = (pad_glide_side == 0) ? frm.rpad_x : frm.lpad_x;
                 const int16_t ry = (pad_glide_side == 0) ? frm.rpad_y : frm.lpad_y;
 
+                // Record the other pad's rising edge even on the lift frame
+                // (keep_going==false path below returns early).
+                if (pad_glide_side == 0 && rising(deckglide::OSK_BTN_LPAD_PRESS))
+                    pending_lpad_press = true;
+                if (pad_glide_side == 1 && rising(deckglide::OSK_BTN_RPAD_PRESS))
+                    pending_rpad_press = true;
                 if (keep_going) {
-                    if (pad_glide_side == 0 && rising(deckglide::OSK_BTN_LPAD_PRESS))
-                        pending_lpad_press = true;
-                    if (pad_glide_side == 1 && rising(deckglide::OSK_BTN_RPAD_PRESS))
-                        pending_rpad_press = true;
                     double raw_dx = static_cast<double>(rx - pad_glide_prev_x) * (grid_w / (2.6 * kPadSpan));
                     double raw_dy = static_cast<double>(-(ry - pad_glide_prev_y)) * (grid_h / (2.6 * kPadSpan));
                     pad_glide_prev_x = rx;
@@ -1925,6 +1943,8 @@ struct OskApp {
             end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, glide_len >= 28.0);
         }
 
+        if (!lp) { pending_lpad_press = false; pending_lpad_since_ms_ = -1; }
+        if (!rp) { pending_rpad_press = false; pending_rpad_since_ms_ = -1; }
         prev_btns = b;
     }
 
@@ -2589,27 +2609,14 @@ int main(int argc, char** argv) {
             }
             osk_last_boot_ms = boot_now; // baseline tracks continuously; only gaps jump
         }
-        if (app.flush_cmd_queue() > 0) app.refresh_smart_bar();
+        {
+            const size_t queue_before = app.cmd_queue.size();
+            if (app.flush_cmd_queue() > 0 || app.cmd_queue.size() != queue_before)
+                app.refresh_smart_bar(); // delivered>0 or stale-only drain shrank the queue
+        }
         if (app.cmd_queue.empty()) app.cmd_drop_happened_ = false;
         app.tick_touch_backspace();
         app.tick_idle_invalidation();
-        if ((Clock::now() - last_cfg_check) >= std::chrono::seconds(1)) {
-            last_cfg_check = Clock::now();
-            const auto cpath = deckglide::default_config_path();
-            std::error_code ec2;
-            const auto mt = std::filesystem::last_write_time(cpath, ec2);
-            if (!ec2 && mt != cfg_mtime) {
-                cfg_mtime = mt;
-                auto new_cfg = deckglide::load_config(cpath, &cfg);
-                if (app.apply_config(cfg, new_cfg)) {
-                    app.cancel_all_gestures(); // old-layout coordinates are meaningless now
-                    app.first_frame = true;    // re-seed held-at-open masking for repeaters/nav
-                    app.apply_surface_mode();
-                    app.rebuild_layout();
-                }
-                cfg = new_cfg;
-            }
-        }
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
             app.needs_redraw = true;
@@ -2748,6 +2755,24 @@ int main(int argc, char** argv) {
             }
         }
     }
+        if ((Clock::now() - last_cfg_check) >= std::chrono::seconds(1)) {
+            last_cfg_check = Clock::now();
+            const auto cpath = deckglide::default_config_path();
+            std::error_code ec2;
+            const auto mt = std::filesystem::last_write_time(cpath, ec2);
+            if (!ec2 && mt != cfg_mtime) {
+                cfg_mtime = mt;
+                auto new_cfg = deckglide::load_config(cpath, &cfg);
+                if (app.apply_config(cfg, new_cfg)) {
+                    app.cancel_all_gestures(); // old-layout coordinates are meaningless now
+                    app.first_frame = true;    // re-seed held-at-open masking for repeaters/nav
+                    app.apply_surface_mode();
+                    app.rebuild_layout();
+                }
+                cfg = new_cfg;
+            }
+        }
+
 
     if (app.ipc.is_connected()) {
         // Bounded-retry delivery of queued keystrokes before CLOSE so they

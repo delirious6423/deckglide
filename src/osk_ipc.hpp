@@ -178,11 +178,20 @@ public:
     // incumbent client (duplicate/reconnecting OSK instances must not kick
     // the live session). Returns true if a connection was consumed.
     bool poll_accept_reject() {
-        if (listen_fd_ < 0 || client_fd_ < 0) return false;
+        if (listen_fd_ < 0) return false; // caller guards incumbent when required
         int fd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) return false;
         ::close(fd);
         return true;
+    }
+
+    // PID of the connected peer via SO_PEERCRED (-1 if unavailable).
+    pid_t peer_pid() const {
+        if (client_fd_ < 0) return -1;
+        struct ucred cred {};
+        socklen_t len = sizeof(cred);
+        if (::getsockopt(client_fd_, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return -1;
+        return cred.pid;
     }
 
     bool is_connected() const { return client_fd_ >= 0; }

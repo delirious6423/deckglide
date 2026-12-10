@@ -2,6 +2,38 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [v0.6.3] - 2026-12-10
+
+### Fixed
+- **Eleven-round swarm review hardening** (branch `fix/swarm-round1`, ~90
+  confirmed findings across daemon, OSK, headers, build and docs; each
+  round re-verified by independent reviewers until only latent/low
+  residuals remained). Highlights:
+  - Daemon: first-frame resync after HID (re)open/resume (no phantom
+    actions from held buttons); brightness restore can no longer be
+    clobbered by firmware defaults or failed captures, with pending-aware
+    retry/backoff; OSK peer validation (generation-checked pid/exe,
+    duplicate-reject without kicking the incumbent, spawn-window
+    toggle-cancel); backend hot-reload no longer strands OSKs.
+  - OSK: history transforms read shadow history while commands are queued
+    (no text corruption during daemon gaps); chord latches can no longer
+    leak through direct sends; replay timestamps unified; mode-toggle
+    same-frame fires eliminated; Bksp hold-repeat, live config reload,
+    idle/cancel history invalidation; split/full pending-tap deferral
+    completed with re-projection at fire time.
+  - Headers/build: inflection-aware dictionary contains() (incl. -ie/-ier
+    forms), bind_blob invariant validation, brightness UB/cast bounds,
+    config duplicate-key retention semantics, vendored xdg-shell,
+    installer XDG/failure-mode hardening, docs/version consistency
+    checks in `make test`.
+- Known residual (accepted): replay virtual-clock oscillation can delay
+  repeats by up to ~250ms across batch boundaries (no corruption);
+  time-based history invalidation remains the guard for sub-2s
+  focus switches (no focus signal exists in-process).
+
+---
+
+
 ## [v0.6.2] - 2026-12-10
 
 ### Fixed

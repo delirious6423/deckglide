@@ -215,9 +215,12 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
 }
 
 inline int hit_test(const std::vector<KeyRect>& rects, double x, double y) {
+    // 1px tolerance: accumulated key edges can fall a float epsilon short of the
+    // clamped cursor position at the grid boundary (taps there were lost).
+    // Key gaps are 6px, so ±1px expansion cannot overlap a neighbouring key.
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
-        if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+        if (x >= r.x - 1.0 && x <= r.x + r.w + 1.0 && y >= r.y - 1.0 && y <= r.y + r.h + 1.0) {
             return i;
         }
     }

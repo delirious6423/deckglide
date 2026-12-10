@@ -250,6 +250,7 @@ struct OskApp {
     uint32_t prev_btns = 0;
     bool     first_frame = true;
     bool     replaying = false; // true while processing a multi-frame drained batch (compressed time)
+    bool     debug = false; // DECKGLIDE_OSK_DEBUG=1: pad tap path diagnostics
     int      nav_dir_x = 0, nav_dir_y = 0;
     bool     nav_wait_release = false;
     Clock::time_point nav_next_repeat{};
@@ -505,6 +506,7 @@ struct OskApp {
     }
 
     void begin_glide(double x, double y, GlideSource src) {
+        if (debug) std::cerr << "[oskdbg] begin_glide src=" << (int)src << " x=" << x << " y=" << y << "\n";
         if (glide_active && glide_source != src) return;
         glide_trail.clear();
         glide_trail.push_back({x, y});
@@ -544,6 +546,8 @@ struct OskApp {
     }
 
     void end_glide(double x, double y, GlideSource src, uint8_t haptic_pad = 0, bool emit_haptic = true) {
+        if (debug) std::cerr << "[oskdbg] end_glide src=" << (int)src << " x=" << x << " y=" << y
+                             << " len=" << glide_len << " active=" << glide_active << "\n";
         if (!glide_active || glide_source != src) return;
         update_glide(x, y, src, haptic_pad);
         glide_active = false;
@@ -740,6 +744,7 @@ struct OskApp {
     }
 
     void trigger_key(int idx, uint8_t haptic_pad = 0, bool emit_haptic = true) {
+        if (debug) std::cerr << "[oskdbg] trigger_key idx=" << idx << "\n";
         if (idx < 0 || idx >= static_cast<int>(keys.size())) return;
         const auto* k = keys[idx].def;
         flash_key = idx;
@@ -1945,6 +1950,7 @@ int main(int argc, char** argv) {
     int last_overflow_logged = 0;
     auto last_ipc_retry = Clock::now();
     bool ipc_unavailable_logged = !app.ipc.is_connected();
+    app.debug = (std::getenv("DECKGLIDE_OSK_DEBUG") != nullptr);
     while (g_running) {
         // Reconnect to daemon with 1s backoff instead of touch-only-forever.
         if (!app.ipc.is_connected() &&

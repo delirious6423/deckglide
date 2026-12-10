@@ -214,6 +214,18 @@ void test_typed_history_and_smart_bar() {
     }
     check(words_in_left, "SmartBar split: all WORD pills stay inside left panel");
     check(actions_in_right, "SmartBar split: all ACTION pills stay inside right panel");
+
+    // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key.
+    {
+        PanelRect lp2{}, rp2{};
+        double gx2 = 0, gy2 = 0, gw2 = 0, gh2 = 0;
+        auto lrects = compute_layout(1280, 360, false, lp2, rp2, gx2, gy2, gw2, gh2);
+        const double ymid = lrects[0].y + lrects[0].h * 0.5;
+        check(hit_test(lrects, gx2 + gw2, ymid) == 11,
+              "HitTest: exact right grid edge hits last key in row");
+        check(hit_test(lrects, gx2 + gw2 + 5.0, ymid) == -1,
+              "HitTest: beyond right edge (outside tolerance) misses");
+    }
 }
 
 

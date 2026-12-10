@@ -99,10 +99,12 @@ public:
                                          exe_buf, sizeof(exe_buf) - 1);
             if (n > 0) {
                 std::string exe(exe_buf, static_cast<size_t>(n));
-                std::error_code ec;
-                auto canon = std::filesystem::canonical(spawned_path_, ec);
-                const std::string want = ec ? spawned_path_ : canon.string();
-                if (exe != want) { pid_ = -1; return false; }
+                const std::string deleted_suffix = " (deleted)";
+                if (exe.size() > deleted_suffix.size() &&
+                    exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
+                                deleted_suffix) == 0)
+                    exe.resize(exe.size() - deleted_suffix.size()); // binary replaced in place
+                if (exe != spawned_canon_) { pid_ = -1; return false; }
                 return true;
             }
         }
@@ -161,6 +163,11 @@ public:
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
 
         spawned_path_ = bin;
+        {
+            std::error_code ec;
+            auto canon = std::filesystem::canonical(bin, ec);
+            spawned_canon_ = ec ? bin : canon.string();
+        }
         pid_t child = -1;
         int rc = ::posix_spawn(&child, bin.c_str(), nullptr, &attr, argv_exec, environ);
         posix_spawnattr_destroy(&attr);
@@ -177,12 +184,19 @@ public:
     // Kill the tracked builtin OSK regardless of the current backend setting
     // (backend hot-reload strand cleanup; close(cfg) with a non-builtin cfg
     // would only run the close command and leave pid_ alive).
+    std::string osk_basename() const {
+        if (spawned_path_.empty()) return "deckglide-osk";
+        const size_t slash = spawned_path_.find_last_of('/');
+        std::string name = slash == std::string::npos ? spawned_path_ : spawned_path_.substr(slash + 1);
+        return name.empty() ? std::string("deckglide-osk") : name;
+    }
+
     void kill_tracked() {
         if (is_builtin_alive()) {
             ::kill(pid_, SIGTERM);
             pid_ = -1;
         } else {
-            spawn_command("pkill -x deckglide-osk 2>/dev/null || true");
+            spawn_command("pkill -x " + osk_basename() + " 2>/dev/null || true");
         }
     }
 
@@ -196,9 +210,11 @@ public:
         }
         pid_ = -1;
         if (cfg.uses_builtin_osk()) {
-            // Fallback-spawned (no tracked pid): use the configured close command (pkill).
+            // Fallback-spawned (no tracked pid): configured close command, else
+            // by-name kill of the spawned basename (renamed copies included).
             std::string cmd = cfg.effective_osk_close_command();
             if (!cmd.empty()) spawn_command(cmd);
+            else spawn_command("pkill -x " + osk_basename() + " 2>/dev/null || true");
             return;
         }
         std::string cmd = cfg.effective_osk_close_command();
@@ -208,6 +224,7 @@ public:
 private:
     pid_t pid_ = -1;
     std::string spawned_path_;
+    std::string spawned_canon_;
 };
 
 struct TriggerTracker {
@@ -421,14 +438,8 @@ int run_doctor() {
 
     // OSK binary vs backend
     if (cfg.osk_backend == "builtin") {
-        const char* home = std::getenv("HOME");
-        std::filesystem::path osk_bin = home ? std::filesystem::path(home) / ".local/bin/deckglide-osk" : "";
-        bool ok = !osk_bin.empty() && ::access(osk_bin.c_str(), X_OK) == 0;
-        if (!ok) { // sibling of running executable
-            std::error_code ec;
-            auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-            if (!ec) ok = ::access((exe.parent_path() / "deckglide-osk").c_str(), X_OK) == 0;
-        }
+        const std::string osk_bin = deckglide::builtin_osk_binary_path();
+        bool ok = ::access(osk_bin.c_str(), X_OK) == 0;
         if (ok) pass("builtin OSK binary", "deckglide-osk executable found");
         else fail("builtin OSK binary", "deckglide-osk not found; re-run install.sh (or set osk_backend = plasma/none)");
     } else if (cfg.osk_backend == "custom") {
@@ -611,9 +622,11 @@ int main(int argc, char** argv) {
         return outcome.completed();
     };
     auto mark_bright_resume_pending = [&]() {
-        bright_resume_pending = true;
-        bright_resume_tries = 0;
-        bright_pending_baseline = backlight.read_current();
+        if (!bright_resume_pending) {
+            bright_resume_tries = 0;
+            bright_pending_baseline = backlight.read_current();
+        }
+        bright_resume_pending = true; // preserve tries/baseline across repeated marks (suspend cycles)
     };
 
     bool gamepad_mode = false;
@@ -699,7 +712,8 @@ int main(int argc, char** argv) {
         suppress_l5_after_osk = st.l5;
         suppress_r5_after_osk = st.r5;
         suppress_held_mask = held_buttons_mask(l2_p, r2_p);
-        if (!osk_launcher.is_builtin_alive()) {
+        if (!osk_launcher.is_builtin_alive() &&
+            !(osk_maybe_open && cfg.uses_builtin_osk())) {
             // No spawn in flight: safe to abandon any opening window. With a
             // live spawn (pid_-tracked), keep buffering until it connects or
             // the opening timeout/cancel aborts it (resetting here orphaned it).
@@ -718,8 +732,22 @@ int main(int argc, char** argv) {
         reset_all_inputs();
         need_hid_frame_sync = true; // resync from first post-resume frame, not stale pre-suspend st
         if (!paused_for_steam && cfg.brightness_remember && startup_restore_done) {
-            last_bright_try = now;
-            if (!do_brightness_restore()) mark_bright_resume_pending();
+            // A user brightness change made while a resume restore was pending
+            // must win over the stale saved value (mirror periodic retry check).
+            bool user_changed = false;
+            if (bright_resume_pending && bright_pending_baseline) {
+                auto cur = backlight.read_current();
+                user_changed = cur && *cur != *bright_pending_baseline;
+            }
+            if (user_changed) {
+                backlight.poll_and_save();
+                bright_resume_pending = false;
+                bright_resume_tries = 0;
+                bright_pending_baseline.reset();
+            } else {
+                last_bright_try = now;
+                if (!do_brightness_restore()) mark_bright_resume_pending();
+            }
         }
     };
 
@@ -890,7 +918,10 @@ int main(int argc, char** argv) {
                     const int64_t boot_pre_sleep = boottime_ms();
                     std::this_thread::sleep_for(std::chrono::milliseconds(800));
                     now = Clock::now();
+                    bool suspend_restore_attempted = false;
                     if (boottime_ms() - boot_pre_sleep >= 3000) {
+                        suspend_restore_attempted =
+                            cfg.brightness_remember && startup_restore_done;
                         // Suspended inside the sleep: capture any pause-end
                         // brightness FIRST (user-won must not be clobbered by
                         // the handler's restore attempt), clear pending, then
@@ -908,7 +939,7 @@ int main(int argc, char** argv) {
                     last_steam_check = now;
                     // Final capture before restoring: a Gaming Mode change in the last
                     // poll gap (or a failed save) must still win over the restore.
-                    if (cfg.brightness_remember) {
+                    if (cfg.brightness_remember && !suspend_restore_attempted) {
                         if (backlight.poll_and_save()) bright_saved_during_pause = true;
                         // The pause-end capture is authoritative (user-won in Gaming
                         // Mode): any pending resume restore is now moot.
@@ -922,10 +953,10 @@ int main(int argc, char** argv) {
                     // Never overwrite a value saved during the pause (Gaming Mode change wins).
                     if (bright_saved_during_pause) {
                         startup_restore_done = true;
-                    } else if (!startup_restore_done) {
+                    } else if (!suspend_restore_attempted && !startup_restore_done) {
                         if (cfg.brightness_remember && do_brightness_restore())
                             startup_restore_done = true;
-                    } else if (cfg.brightness_remember) {
+                    } else if (!suspend_restore_attempted && cfg.brightness_remember) {
                         last_bright_try = now;
                         if (!do_brightness_restore()) mark_bright_resume_pending();
                     }
@@ -1036,7 +1067,8 @@ int main(int argc, char** argv) {
             const bool osk_client_expected = opening_buffer || osk_maybe_open ||
                                              osk_launcher.is_builtin_alive();
             const bool osk_backend_ok = cfg.osk_backend != "plasma" && cfg.osk_backend != "none";
-            if (osk_accept_ready && osk_backend_ok && !osk_client_expected && osk_server.poll_accept()) {
+            if (osk_accept_ready && osk_backend_ok && !osk_client_expected &&
+                !osk_server.is_connected() && osk_server.poll_accept()) {
                 std::cerr << "[deckglide] rejecting unexpected OSK client (no spawn expected)\n";
                 osk_server.close_client();
             }
@@ -1217,7 +1249,7 @@ int main(int argc, char** argv) {
                        (is_osk(cfg.bind.l3) && st.l3) || (is_osk(cfg.bind.r3) && st.r3) ||
                        (is_osk(cfg.bind.l4) && st.l4) || (is_osk(cfg.bind.r4) && st.r4) ||
                        (is_osk(cfg.bind.l5) && st.l5) || (is_osk(cfg.bind.r5) && st.r5) ||
-                       (is_osk(cfg.bind.menu) && st.menu) ||
+                       // Menu-OSK fires on release (menu block), not press: excluded here.
                        (is_osk(cfg.bind.options) && st.options) ||
                        (is_osk(cfg.bind.quick_access) && st.quick_access) ||
                        (is_osk(cfg.bind.lpad_press) && lpad.soft_pressed) ||

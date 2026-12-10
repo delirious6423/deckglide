@@ -458,9 +458,10 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
         if (!ascii_to_key(word[i], code, shifted) || code == 0) continue;
         const bool is_letter =
             (word[i] >= 'a' && word[i] <= 'z') || (word[i] >= 'A' && word[i] <= 'Z');
+        const bool is_digit = word[i] >= '0' && word[i] <= '9';
         bool upper = shifted || (all_caps && is_letter) ||
                      (capitalize_first && is_letter && !first_letter_done);
-        if (is_letter) first_letter_done = true;
+        if (is_letter || is_digit) first_letter_done = true;
         emit_fn(code, upper);
         ++emitted;
         last_emitted = word[i];

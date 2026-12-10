@@ -371,7 +371,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     cfg.config_version =
                         file_version >= 0 ? file_version : prev.config_version;
                     std::cerr << "[deckglide] WARNING: invalid config_version '" << val
-                              << "' — keeping previous value '" << prev.config_version << "'\n";
+                              << "' — keeping previous value '" << cfg.config_version << "'\n";
                 }
             }
             else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, (assigned_keys.find(" brightness_remember ") != std::string::npos ? cfg.brightness_remember : prev.brightness_remember));

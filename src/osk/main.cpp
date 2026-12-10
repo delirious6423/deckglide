@@ -574,6 +574,7 @@ struct OskApp {
         if (emit_haptic) send_haptic(haptic_pad, 500); // Crisp haptic tick on pill press
 
         if (item.kind == deckglide::osk::BarKind::WORD) {
+            flush_cmd_queue(0); // drop stale entries before counting from shadow
             cmd_drop_happened_ = false;
             const auto hist = shadow_history();
             bool cap = false;
@@ -1158,6 +1159,7 @@ struct OskApp {
     }
 
     void handle_explicit_space(Clock::time_point now) {
+        flush_cmd_queue(0);
         cmd_drop_happened_ = false;
         ext_capslock = deckglide::osk::read_system_capslock_led();
         const auto hist = shadow_history();
@@ -1350,6 +1352,7 @@ struct OskApp {
         const auto latch_ms = [&]() { return replaying ? replay_frame_ms_ : now_ms_of(now); };
         const uint32_t b = frm.buttons;
         uint32_t eff_rising = (b & ~prev_btns);
+        const bool was_split = effective_split(); // frame-entry snapshot: mid-frame toggles must not re-fire
         if (first_frame) {
             // Seed from latest levels so held-at-open buttons need release + fresh press,
             // but do NOT eat a rise+fall that occurred after connect in this drain:
@@ -1593,6 +1596,10 @@ struct OskApp {
                 const int16_t ry = (pad_glide_side == 0) ? frm.rpad_y : frm.lpad_y;
 
                 if (keep_going) {
+                    if (pad_glide_side == 0 && rising(deckglide::OSK_BTN_LPAD_PRESS))
+                        pending_lpad_press = true;
+                    if (pad_glide_side == 1 && rising(deckglide::OSK_BTN_RPAD_PRESS))
+                        pending_rpad_press = true;
                     double raw_dx = static_cast<double>(rx - pad_glide_prev_x) * (grid_w / (2.6 * kPadSpan));
                     double raw_dy = static_cast<double>(-(ry - pad_glide_prev_y)) * (grid_h / (2.6 * kPadSpan));
                     pad_glide_prev_x = rx;
@@ -1790,14 +1797,14 @@ struct OskApp {
             int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
             rpad_bar = bar_hit;
             rpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, rpad_key, grid_y);
-        }        const bool was_split = effective_split(); // snapshot after lifts: toggles below must not re-fire
-        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
+        }        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
             pending_lpad_press = true; // trig/touch glide owns the frame; defer to its end
         if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && glide_active && pad_glide_side < 0)
             pending_rpad_press = true;
-        if (effective_split()) {
+        if (was_split) {
             if ((rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) && lpad_active &&
                 !glide_active) {
+                eff_rising &= ~deckglide::OSK_BTN_LPAD_PRESS;
                 pending_lpad_press = false;
                 const int bi = hit_bar(lpad_cx, lpad_cy); // fresh: bar may have refreshed this frame
                 if (bi >= 0)      activate_bar_item(bi, 1, true);
@@ -1805,6 +1812,7 @@ struct OskApp {
             }
             if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active &&
                 !glide_active) {
+                eff_rising &= ~deckglide::OSK_BTN_RPAD_PRESS;
                 pending_rpad_press = false;
                 const int bi = hit_bar(rpad_cx, rpad_cy);
                 if (bi >= 0)      activate_bar_item(bi, 0, true);
@@ -2582,6 +2590,7 @@ int main(int argc, char** argv) {
             osk_last_boot_ms = boot_now; // baseline tracks continuously; only gaps jump
         }
         if (app.flush_cmd_queue() > 0) app.refresh_smart_bar();
+        if (app.cmd_queue.empty()) app.cmd_drop_happened_ = false;
         app.tick_touch_backspace();
         app.tick_idle_invalidation();
         if ((Clock::now() - last_cfg_check) >= std::chrono::seconds(1)) {
@@ -2594,6 +2603,7 @@ int main(int argc, char** argv) {
                 auto new_cfg = deckglide::load_config(cpath, &cfg);
                 if (app.apply_config(cfg, new_cfg)) {
                     app.cancel_all_gestures(); // old-layout coordinates are meaningless now
+                    app.first_frame = true;    // re-seed held-at-open masking for repeaters/nav
                     app.apply_surface_mode();
                     app.rebuild_layout();
                 }

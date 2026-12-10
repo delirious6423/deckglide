@@ -2,6 +2,7 @@
 #include "../src/brightness.hpp"
 #include "../src/double_tap.hpp"
 #include "../src/pad_tracker.hpp"
+#include "../src/osk/cmd_queue.hpp"
 #include "../src/osk/mod_state.hpp"
 #include "../src/osk/pad_filter.hpp"
 #include "../src/osk/repeat_curve.hpp"
@@ -1338,6 +1339,20 @@ void test_pr2_mod_latch_and_terminal_chords() {
     m.on_hw_release(5340);
     check(m.is_locked(), "PR2: L1 quick double-tap latches LOCKED (Caps Lock)");
 
+    // Auto-shift-suppressed taps: first tap is swallowed (mode stays OFF,
+    // caller records last_suppressed_tap_ms); a second tap within 350ms
+    // must still be able to reach LOCKED (double-tap Caps under auto-cap).
+    ModLatch s;
+    check(!s.suppressed_tap_recent(1000), "PR2: no suppressed tap recorded yet");
+    s.last_suppressed_tap_ms = 6100;
+    check(s.suppressed_tap_recent(6100) && s.suppressed_tap_recent(6450),
+          "PR2: suppressed tap recent within [0,350]ms window");
+    check(!s.suppressed_tap_recent(6451) && !s.suppressed_tap_recent(6000),
+          "PR2: suppressed tap expires after 350ms / before it happened");
+    s.reset();
+    check(s.suppressed_tap_recent(6200) && !s.is_active(),
+          "PR2: reset() preserves suppressed-tap timestamp, clears mode");
+
     TypedHistory h;
     h.record_key(KEY_L, false, false);
     h.record_key(KEY_S, false, false);
@@ -1504,6 +1519,14 @@ void test_pr6_gamescope_xcb_loader_and_steam_mode() {
         check(true, "PR6: XCB probe skipped (libxcb-shape absent on test host)");
     }
 
+    // One-sided panel geometry must be a no-op (not a crash) when inactive.
+    {
+        GamescopeX11Backend inactive;
+        check(!inactive.is_active() &&
+                  !inactive.set_panel_geometry(true, 640, 360, 268, true, false),
+              "PR6: set_panel_geometry no-ops on inactive X11 backend");
+    }
+
     // 2. Verify steam_mode & auto_pause_steam config compatibility
     const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_steam_mode_" + std::to_string(::getpid()) + ".ini";
     {
@@ -1542,6 +1565,129 @@ void test_pr6_gamescope_xcb_loader_and_steam_mode() {
     std::filesystem::remove(tmp_cfg, ec);
 }
 
+void test_cmd_retry_queue() {
+    using namespace deckglide::osk;
+    auto mk = [](uint16_t code, bool shifted = false) {
+        PendingCmd p;
+        p.cmd.type = deckglide::OskCmdType::KEY_TAP;
+        p.cmd.code = code;
+        p.history = PendingHistory::RecordKey;
+        p.shifted = shifted;
+        return p;
+    };
+
+    // 1. While the link is down nothing delivers and no history is recorded;
+    //    after reconnect the queue drains in order, history exactly once.
+    {
+        CmdRetryQueue q;
+        TypedHistory h;
+        bool link_up = false;
+        std::vector<uint16_t> sent;
+        auto send = [&](const deckglide::OskCommand& c) {
+            if (!link_up) return false;
+            sent.push_back(c.code);
+            return true;
+        };
+        auto apply = [&](const PendingCmd& p) {
+            if (p.history == PendingHistory::RecordKey)
+                h.record_key(p.cmd.code, p.shifted, p.non_shift);
+            else if (p.history == PendingHistory::PopWord)
+                h.pop_word();
+        };
+        q.push(mk(KEY_H, true));
+        q.push(mk(KEY_I));
+        check(flush_pending_cmds(q, send, apply) == 0 && h.empty() && sent.empty(),
+              "retry queue: no delivery or history while link is down");
+        link_up = true;
+        check(flush_pending_cmds(q, send, apply) == 2 &&
+                  sent == std::vector<uint16_t>{KEY_H, KEY_I} && h.view() == "Hi",
+              "retry queue: in-order delivery after reconnect, history applied once");
+        check(flush_pending_cmds(q, send, apply) == 0 && h.view() == "Hi",
+              "retry queue: second flush does not re-apply history");
+    }
+
+    // 2. Flush stops at the first failure; a newer key queued behind the
+    //    stuck head is delivered only after it (ordering preserved).
+    {
+        CmdRetryQueue q;
+        TypedHistory h;
+        int budget = 0; // successful sends remaining before the link drops
+        std::vector<uint16_t> sent;
+        auto send = [&](const deckglide::OskCommand& c) {
+            if (budget <= 0) return false;
+            --budget;
+            sent.push_back(c.code);
+            return true;
+        };
+        auto apply = [&](const PendingCmd& p) { h.record_key(p.cmd.code, p.shifted, p.non_shift); };
+        q.push(mk(KEY_A));
+        q.push(mk(KEY_B));
+        budget = 1;
+        check(flush_pending_cmds(q, send, apply) == 1 && q.size() == 1 && h.view() == "a",
+              "retry queue: flush stops at first failure, head stays queued");
+        q.push(mk(KEY_C)); // typed while link still down: waits behind KEY_B
+        check(flush_pending_cmds(q, send, apply) == 0 && h.view() == "a",
+              "retry queue: newer key not delivered ahead of stuck head");
+        budget = 8;
+        check(flush_pending_cmds(q, send, apply) == 2 &&
+                  sent == std::vector<uint16_t>{KEY_A, KEY_B, KEY_C} && h.view() == "abc",
+              "retry queue: backlog drains in original order after reconnect");
+    }
+
+    // 3. Typed-then-backspaced sequence stays consistent when delivered late.
+    {
+        CmdRetryQueue q;
+        TypedHistory h;
+        std::vector<uint16_t> sent;
+        auto send = [&](const deckglide::OskCommand& c) { sent.push_back(c.code); return true; };
+        auto apply = [&](const PendingCmd& p) { h.record_key(p.cmd.code, p.shifted, p.non_shift); };
+        q.push(mk(KEY_X));
+        q.push(mk(KEY_Y));
+        q.push(mk(KEY_BACKSPACE));
+        check(flush_pending_cmds(q, send, apply, 2) == 2 && q.size() == 1 && h.view() == "xy",
+              "retry queue: max_deliver caps one flush");
+        check(flush_pending_cmds(q, send, apply) == 1 && h.view() == "x",
+              "retry queue: late backspace pops the right character");
+    }
+
+    // 4. Deferred WORD_DELETE pops history only on delivery, in queue order.
+    {
+        CmdRetryQueue q;
+        TypedHistory h;
+        bool link_up = false;
+        auto send = [&](const deckglide::OskCommand&) { return link_up; };
+        auto apply = [&](const PendingCmd& p) {
+            if (p.history == PendingHistory::RecordKey)
+                h.record_key(p.cmd.code, p.shifted, p.non_shift);
+            else if (p.history == PendingHistory::PopWord)
+                h.pop_word();
+        };
+        for (uint16_t c : {KEY_H, KEY_I, KEY_SPACE, KEY_T, KEY_H, KEY_E, KEY_R, KEY_E})
+            q.push(mk(c));
+        PendingCmd wd;
+        wd.cmd.type = deckglide::OskCmdType::WORD_DELETE;
+        wd.history = PendingHistory::PopWord;
+        q.push(wd);
+        check(flush_pending_cmds(q, send, apply) == 0 && h.empty(),
+              "retry queue: WORD_DELETE deferred while link is down");
+        link_up = true;
+        check(flush_pending_cmds(q, send, apply) == 9 && h.view() == "hi ",
+              "retry queue: WORD_DELETE pops word at delivery time");
+    }
+
+    // 5. Overflow drops the oldest entries and counts them.
+    {
+        CmdRetryQueue q;
+        for (uint32_t i = 1; i <= CmdRetryQueue::kCapacity + 2; ++i) {
+            PendingCmd p;
+            p.cmd.code = static_cast<uint16_t>(i);
+            q.push(p);
+        }
+        check(q.size() == CmdRetryQueue::kCapacity && q.dropped() == 2 && q.front().cmd.code == 3,
+              "retry queue: overflow drops oldest, counts drops");
+    }
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -1567,6 +1713,7 @@ int main() {
     test_pr5_backspace_curve_and_grip_ipc();
     test_pr6_gamescope_xcb_loader_and_steam_mode();
     test_ipc_edge_drain();
+    test_cmd_retry_queue();
     test_uinput_batching();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";

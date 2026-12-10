@@ -337,6 +337,28 @@ private:
     int overflow_drains_ = 0;
 };
 
+// Full-frame equality for identical-frame suppression (all fields; struct is packed
+// naturally with no padding: u32 + 6*i16 + 2*u16).
+inline bool osk_frame_equal(const OskInputFrame& a, const OskInputFrame& b) {
+    return std::memcmp(&a, &b, sizeof(OskInputFrame)) == 0;
+}
+
+// Suppression predicate: buttons/forces exact; axes within a deadband of the last
+// sent frame. Strict memcmp is defeated by idle stick noise (~±35 raw on Deck),
+// while a 64-raw band is ≪1px of pad travel and heartbeat still sends exact state.
+inline bool osk_frame_suppressable(const OskInputFrame& last, const OskInputFrame& cur) {
+    if (last.buttons != cur.buttons || last.lpad_force != cur.lpad_force ||
+        last.rpad_force != cur.rpad_force)
+        return false;
+    auto within = [](int16_t a, int16_t b) {
+        int d = static_cast<int>(a) - static_cast<int>(b);
+        return d >= -64 && d <= 64;
+    };
+    return within(last.lpad_x, cur.lpad_x) && within(last.lpad_y, cur.lpad_y) &&
+           within(last.rpad_x, cur.rpad_x) && within(last.rpad_y, cur.rpad_y) &&
+           within(last.lstick_x, cur.lstick_x) && within(last.lstick_y, cur.lstick_y);
+}
+
 // First-frame consumption: bits still held in the latest (seed) levels are treated
 // as held-at-open and masked; a tap that rose+ fell inside the drain (level now up)
 // is preserved and fires exactly once.

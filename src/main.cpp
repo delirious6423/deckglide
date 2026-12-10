@@ -464,6 +464,9 @@ int main(int argc, char** argv) {
     deckglide::FrameRing opening_ring;
     bool opening_buffer = false;
     Clock::time_point opening_since{};
+    deckglide::OskInputFrame last_osk_sent{};
+    bool have_last_osk_sent = false;
+    Clock::time_point last_osk_send{};
     bool suppress_a_after_osk = false;
     bool suppress_b_after_osk = false;
     bool suppress_lpad_after_osk = false;
@@ -830,6 +833,7 @@ int main(int argc, char** argv) {
             steam_chord_used = false;
             chord_b_start = Clock::time_point{};
             seed_chord_prev();
+            have_last_osk_sent = false; // always send first frame after connect
             // Replay frames buffered during the spawn window, in order.
             {
                 deckglide::OskInputFrame rf{};
@@ -955,7 +959,21 @@ int main(int argc, char** argv) {
             rpad.prev_press = rpad_osk_press;
             lpad.prev_press = lpad_osk_press;
 
-            osk_server.send_frame(build_osk_frame(lpad_osk_press, rpad_osk_press));
+            // Identical-frame suppression: send only on change + heartbeat <=2/s +
+            // always first frame after connect. Lossless: sequential drain on the OSK
+            // side sees every distinct frame; identical repeats carry no edges.
+            {
+                auto frm = build_osk_frame(lpad_osk_press, rpad_osk_press);
+                const bool heartbeat_due =
+                    (now - last_osk_send) >= std::chrono::milliseconds(500);
+                if (!have_last_osk_sent || heartbeat_due ||
+                    !deckglide::osk_frame_suppressable(last_osk_sent, frm)) {
+                    osk_server.send_frame(frm);
+                    last_osk_sent = frm;
+                    have_last_osk_sent = true;
+                    last_osk_send = now;
+                }
+            }
             drain_osk_commands();
             continue;
         } else if (was_osk_connected) {

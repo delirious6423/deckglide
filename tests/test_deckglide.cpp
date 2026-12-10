@@ -1003,6 +1003,26 @@ void test_ipc_edge_drain() {
     uint32_t r2 = 0;
     check(client.recv_drain(out, r2) == 1, "IpcDrain: leftover frames delivered next drain");
 
+    // Identical-frame equality covers buttons+axes+forces.
+    {
+        OskInputFrame x{}; x.buttons = OSK_BTN_A; x.lpad_x = 5; x.rpad_force = 9;
+        OskInputFrame y = x;
+        check(osk_frame_equal(x, y), "FrameEq: identical frames equal");
+        y.rpad_force = 10;
+        check(!osk_frame_equal(x, y), "FrameEq: force difference detected");
+        y = x; y.lstick_y = -1;
+        check(!osk_frame_equal(x, y), "FrameEq: axis difference detected");
+        // Suppressable: small axis noise suppressable, button/force/large-axis not.
+        y = x; y.lstick_y = static_cast<int16_t>(x.lstick_y + 32);
+        check(osk_frame_suppressable(x, y), "FrameEq: small stick noise suppressable");
+        y = x; y.buttons ^= OSK_BTN_A;
+        check(!osk_frame_suppressable(x, y), "FrameEq: button change never suppressable");
+        y = x; y.rpad_force = static_cast<uint16_t>(x.rpad_force + 1);
+        check(!osk_frame_suppressable(x, y), "FrameEq: force change never suppressable");
+        y = x; y.lpad_x = static_cast<int16_t>(x.lpad_x + 65);
+        check(!osk_frame_suppressable(x, y), "FrameEq: large axis change not suppressable");
+    }
+
     // Opening ring: replay preserves order; overflow overwrites oldest + counts.
     {
         FrameRing ring;

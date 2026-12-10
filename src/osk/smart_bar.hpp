@@ -183,19 +183,24 @@ public:
 
     void clear() { len_ = 0; context_known_ = false; }
 
-    void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false) {
+    // ctrl: the Ctrl bit specifically (ASCII-equivalent chords H/M/J/I are
+    // Ctrl-only semantics; under Alt/Meta they type literal letters).
+    void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false, bool ctrl = false) {
         if (has_non_shift_mod) {
             // Chords like Ctrl+C, Ctrl+W, Alt+B alter cursor/app state without typing literal letters
-            if (code == KEY_BACKSPACE) {
+            if (ctrl && code == KEY_BACKSPACE) {
                 pop_word(); // Ctrl+Bksp deletes a word in the field
                 return;
             }
-            if (code == KEY_H) { pop(); return; }        // Ctrl+H = Backspace
-            if (code == KEY_M || code == KEY_J) {        // Ctrl+M/J = Enter
+            if (ctrl && code == KEY_H) { pop(); return; }        // Ctrl+H = Backspace
+            if (ctrl && (code == KEY_M || code == KEY_J)) {      // Ctrl+M/J = Enter
                 push_char('\n');
                 return;
             }
-            if (code == KEY_ENTER || code == KEY_TAB) { clear(); return; }
+            if (ctrl && (code == KEY_ENTER || code == KEY_TAB || code == KEY_I)) {
+                clear();
+                return;
+            }
             // Cursor-motion/edit chords invalidate the tail unless already cleared above.
             if (code == KEY_W || code == KEY_U || code == KEY_C ||
                 code == KEY_N || code == KEY_P ||
@@ -447,6 +452,7 @@ template <typename EmitFn>
 inline size_t emit_word_with_space(const std::string& word, bool capitalize_first, bool all_caps,
                                    const TypedHistory& history, EmitFn&& emit_fn) {
     size_t emitted = 0;
+    char last_emitted = '\0';
     for (size_t i = 0; i < word.size(); ++i) {
         uint16_t code = 0;
         bool shifted = false;
@@ -454,8 +460,13 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
         bool upper = all_caps || (capitalize_first && i == 0) || shifted;
         emit_fn(code, upper);
         ++emitted;
+        last_emitted = word[i];
     }
-    if (history.empty() || history.back() != ' ') {
+    // Decide from what was actually emitted, not the (possibly snapshot)
+    // history: a snapshot ending in ' ' must not swallow the separator.
+    const bool need_space = emitted > 0 ? (last_emitted != ' ')
+                                        : (history.empty() || history.back() != ' ');
+    if (need_space) {
         emit_fn(KEY_SPACE, false);
         ++emitted;
     }
@@ -569,7 +580,7 @@ inline TypedHistory history_with_pending(const TypedHistory& base, const CmdRetr
     for (size_t i = 0; i < q.size(); ++i) {
         const PendingCmd& p = q.at(i);
         if (p.history == PendingHistory::RecordKey)
-            h.record_key(p.cmd.code, p.shifted, p.non_shift);
+            h.record_key(p.cmd.code, p.shifted, p.non_shift, p.ctrl);
         else if (p.history == PendingHistory::PopWord)
             h.pop_word();
     }

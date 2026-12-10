@@ -19,7 +19,7 @@ namespace deckglide::osk {
 class GamescopeX11Backend {
 public:
     struct PointerEvent {
-        enum Type : uint8_t { MOTION, PRESS, RELEASE } type = MOTION;
+        enum Type : uint8_t { MOTION, PRESS, RELEASE, LEAVE } type = MOTION;
         double x = 0.0;
         double y = 0.0;
     };
@@ -90,8 +90,9 @@ public:
         // BACK_PIXEL(2) | BORDER_PIXEL(8) | OVERRIDE_REDIRECT(512) | EVENT_MASK(2048) | COLORMAP(8192)
         constexpr uint32_t kMask = 2u | 8u | 512u | 2048u | 8192u;
         constexpr uint32_t kEvMask =
-            4u /* BUTTON_PRESS */ | 8u /* BUTTON_RELEASE */ |
-            64u /* POINTER_MOTION */ | 256u /* BUTTON1_MOTION */ | 32768u /* EXPOSURE */;
+            4u /* BUTTON_PRESS */ | 8u /* BUTTON_RELEASE */ | 16u /* ENTER_WINDOW */ |
+            32u /* LEAVE_WINDOW */ | 64u /* POINTER_MOTION */ | 256u /* BUTTON1_MOTION */ |
+            32768u /* EXPOSURE */;
         const uint32_t vals[5] = {
             0u,      // back_pixel (transparent black)
             0u,      // border_pixel
@@ -179,16 +180,24 @@ public:
         return true;
     }
 
+    // Range-clamped double->int conversions for X11 rects (NaN/out-of-range safe).
+    static int16_t clamp_coord(double v) {
+        if (!std::isfinite(v)) return 0;
+        return static_cast<int16_t>(std::clamp(v, -32768.0, 32767.0));
+    }
+    static uint16_t clamp_size(double v) {
+        if (!std::isfinite(v)) return 0;
+        return static_cast<uint16_t>(std::clamp(v, 0.0, 65535.0));
+    }
+
     void update_input_region(bool split_mode, const PanelRect& left_p, const PanelRect& right_p) {
         if (!is_active() || !api_.shape_rectangles) return;
         if (split_mode) {
             xcb_rectangle_t rects[2]{};
-            rects[0] = {static_cast<int16_t>(left_p.x), static_cast<int16_t>(left_p.y),
-                        static_cast<uint16_t>(std::max(0.0, left_p.w)),
-                        static_cast<uint16_t>(std::max(0.0, left_p.h))};
-            rects[1] = {static_cast<int16_t>(right_p.x), static_cast<int16_t>(right_p.y),
-                        static_cast<uint16_t>(std::max(0.0, right_p.w)),
-                        static_cast<uint16_t>(std::max(0.0, right_p.h))};
+            rects[0] = {clamp_coord(left_p.x), clamp_coord(left_p.y),
+                        clamp_size(left_p.w), clamp_size(left_p.h)};
+            rects[1] = {clamp_coord(right_p.x), clamp_coord(right_p.y),
+                        clamp_size(right_p.w), clamp_size(right_p.h)};
             api_.shape_rectangles(conn_, 0 /* SET */, 2 /* SK_INPUT */, 0, win_, 0, 0, 2, rects);
         } else {
             xcb_rectangle_t full{0, 0, static_cast<uint16_t>(width_), static_cast<uint16_t>(height_)};
@@ -220,8 +229,8 @@ public:
                             src, static_cast<size_t>(sub_w) * 4u);
             }
             api_.put_image(conn_, 2 /* Z_PIXMAP */, win_, gc_,
-                           static_cast<uint16_t>(sub_w), static_cast<uint16_t>(rows),
-                           static_cast<int16_t>(x0), static_cast<int16_t>(row),
+                           clamp_size(sub_w), clamp_size(rows),
+                           clamp_coord(static_cast<double>(x0)), clamp_coord(static_cast<double>(row)),
                            0, depth_,
                            static_cast<uint32_t>(sub_w * rows * 4), strip.data());
         }
@@ -247,6 +256,11 @@ public:
                         static_cast<double>(bev->event_y)
                     });
                 }
+            } else if (rt == 8 /* XCB_LEAVE_NOTIFY */) {
+                auto* lev = reinterpret_cast<xcb_button_press_event_t*>(ev);
+                out_events.push_back({PointerEvent::LEAVE,
+                                      static_cast<double>(lev->event_x),
+                                      static_cast<double>(lev->event_y)});
             } else if (rt == 6 /* XCB_MOTION_NOTIFY */) {
                 auto* mev = reinterpret_cast<xcb_motion_notify_event_t*>(ev);
                 out_events.push_back({

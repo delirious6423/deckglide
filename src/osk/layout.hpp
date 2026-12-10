@@ -163,7 +163,7 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
 
             for (int c = 0; c < static_cast<int>(row.size()); ++c) {
                 const double kw = usable_w * (row[c].weight / total_w);
-                rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+                rects.push_back({r, c, std::min(cx, grid_x + grid_w), cy, kw, row_h, &row[c]});
                 cx += kw + gap;
             }
         }
@@ -194,11 +194,11 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
         // Left half
         double l_total = 0.0;
         for (int c = 0; c < split_c; ++c) l_total += row[c].weight;
-        double l_usable = lw - gap * std::max(0, split_c - 1);
+        double l_usable = std::max(0.0, lw - gap * std::max(0, split_c - 1));
         double cx = lx0;
         for (int c = 0; c < split_c; ++c) {
             double kw = l_usable * (row[c].weight / l_total);
-            rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+            rects.push_back({r, c, std::min(cx, lx0 + lw), cy, kw, row_h, &row[c]});
             cx += kw + gap;
         }
 
@@ -206,11 +206,11 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
         const int r_count = static_cast<int>(row.size()) - split_c;
         double r_total = 0.0;
         for (int c = split_c; c < static_cast<int>(row.size()); ++c) r_total += row[c].weight;
-        double r_usable = rw - gap * std::max(0, r_count - 1);
+        double r_usable = std::max(0.0, rw - gap * std::max(0, r_count - 1));
         cx = rx0;
         for (int c = split_c; c < static_cast<int>(row.size()); ++c) {
             double kw = r_usable * (row[c].weight / r_total);
-            rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+            rects.push_back({r, c, std::min(cx, rx0 + rw), cy, kw, row_h, &row[c]});
             cx += kw + gap;
         }
     }

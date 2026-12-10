@@ -256,6 +256,17 @@ void test_suggestion_accept_trailing_space_and_clear() {
 
     // Accept word -> word + exactly one space
     size_t n1 = emit_word_with_space("hello", false, false, h, emit);
+    {
+        // Production passes a snapshot copy the emit lambda never mutates:
+        // space-terminated snapshot must still append the separator when a
+        // word was emitted (last emitted char is a letter, not the space).
+        TypedHistory snap;
+        for (char c : std::string("hi ")) snap.push_char(c);
+        int calls = 0;
+        emit_word_with_space("hello", false, false, snap,
+                             [&](uint16_t, bool) { ++calls; });
+        check(calls == 6, "Suggestion accept: snapshot history still gets trailing space");
+    }
     check(emitted == "hello ", "Suggestion accept: emits word + single space");
     check(n1 == 6, "Suggestion accept: emitted count is word.size() + 1");
 
@@ -461,6 +472,14 @@ void test_auto_correct_and_keep() {
     check(eng_ie.contains("happily"), "AutoCorrect: -ily adverb of -y adjective recognised");
     check(eng_ie.auto_correct("dying").empty() && eng_ie.auto_correct("tying").empty(),
           "AutoCorrect: -ying forms are not 'corrected' to neighbours");
+    GlideEngine eng_comp;
+    eng_comp.load_words({"happy", "early", "baggy", "dry"});
+    check(eng_comp.contains("happier") && eng_comp.contains("happiest") &&
+              eng_comp.contains("earlier") && eng_comp.contains("baggier") &&
+              eng_comp.contains("driest"),
+          "AutoCorrect: -ier/-iest comparatives recognised");
+    check(eng_comp.auto_correct("happier").empty() && eng_comp.auto_correct("driest").empty(),
+          "AutoCorrect: comparatives are not 'corrected'");
 
     GlideEngine eng3;
     eng3.load_words({"steam"});
@@ -1314,6 +1333,12 @@ void test_config_hardening() {
         auto cs4 = deckglide::load_config(tmp_cfg, &prevs);
         check(cs4.mode_hold_ms == prevs.mode_hold_ms,
               "CfgHard: trailing-junk integer retains previous value");
+        deckglide::Config prevdj;
+        prevdj.rpad_sensitivity = 1.25;
+        write("[General]\nrpad_sensitivity = 2garbage\n");
+        auto csd = deckglide::load_config(tmp_cfg, &prevdj);
+        check(csd.rpad_sensitivity == 1.25,
+              "CfgHard: trailing-junk double retains previous value");
         // Invalid config_version retains previous instead of resetting to 0.
         deckglide::Config prevv;
         prevv.config_version = 2;
@@ -1426,6 +1451,26 @@ void test_pr1_mmap_dictionary_zero_anon() {
         std::error_code ec2;
         std::filesystem::remove(tmp_txt, ec2);
         std::filesystem::remove(tmp_bin2, ec2);
+        // Non-a-z arena byte (mask/last_char/bucket all still consistent) must reject.
+        { std::ofstream out(tmp_txt); out << "hello\n"; }
+        check(GlideEngine::compile_dictionary_file(tmp_txt.string(), tmp_bin2),
+              "PR1: single-word dictionary compiles for charset tamper test");
+        {
+            std::ifstream in(tmp_bin2, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            std::string arena(bytes.begin(), bytes.end());
+            const size_t at = arena.find("hello");
+            check(at != std::string::npos, "PR1: word found in compiled arena");
+            if (at != std::string::npos) {
+                bytes[at + 3] = '1'; // second 'l' -> '1': mask/last_char unchanged
+                { std::ofstream out(tmp_bin2, std::ios::binary); out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); }
+                GlideEngine tampered2;
+                check(!tampered2.mmap_dictionary_file(tmp_bin2),
+                      "PR1: bind_blob rejects non-a-z arena characters");
+            }
+        }
+        std::filesystem::remove(tmp_txt, ec2);
+        std::filesystem::remove(tmp_bin2, ec2);
     }
 
     PanelRect lp{}, rp{};
@@ -1514,18 +1559,24 @@ void test_pr2_mod_latch_and_terminal_chords() {
     check(h.empty(), "PR2: Alt+B (motion chord) clears stale TypedHistory");
     h.record_key(KEY_H, false, false);
     h.record_key(KEY_I, false, false);
-    h.record_key(KEY_BACKSPACE, false, true); // Ctrl+Bksp
+    h.record_key(KEY_BACKSPACE, false, true, true); // Ctrl+Bksp
     check(h.empty() && !h.context_known(), "PR2: Ctrl+Bksp pops word from TypedHistory");
     h.record_key(KEY_H, false, false);
     h.record_key(KEY_I, false, false);
-    h.record_key(KEY_H, false, true); // Ctrl+H = Backspace
+    h.record_key(KEY_H, false, true, true); // Ctrl+H = Backspace
     check(h.view() == "h", "PR2: Ctrl+H pops one char from TypedHistory");
-    h.record_key(KEY_M, false, true); // Ctrl+M = Enter
+    h.record_key(KEY_M, false, true, true); // Ctrl+M = Enter
     check(h.view() == "h\n", "PR2: Ctrl+M pushes newline into TypedHistory");
     check(auto_shift(h), "PR2: Ctrl+M newline tail auto-shifts like Enter");
-    h.record_key(KEY_H, false, true);
-    h.record_key(KEY_I, false, true);
-    check(h.view() == "h", "PR2: Ctrl+H pops newline; KEY_I chord leaves tail");
+    h.record_key(KEY_H, false, true, true);
+    h.record_key(KEY_I, false, true, true); // Ctrl+I = Tab
+    check(h.empty(), "PR2: Ctrl+I (Tab) clears TypedHistory");
+    h.record_key(KEY_H, false, false);
+    h.record_key(KEY_I, false, false);
+    h.record_key(KEY_J, false, true, true); // Ctrl+J = Enter
+    check(h.view() == "hi\n", "PR2: Ctrl+J pushes newline into TypedHistory");
+    h.record_key(KEY_N, false, true); // Ctrl+N: next-history motion chord (any mod)
+    check(h.empty(), "PR2: Ctrl+N clears TypedHistory");
     h.record_key(KEY_A, false, false);
     h.record_key(KEY_B, false, true);
     check(h.empty(), "PR2: Alt+B clears after Ctrl+H/M/J sequence");

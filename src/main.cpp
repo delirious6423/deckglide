@@ -1136,10 +1136,12 @@ int main(int argc, char** argv) {
             if (osk_accept_ready && osk_backend_ok && osk_client_expected &&
                 !osk_server.is_connected() && osk_server.poll_accept()) {
             const pid_t peer = osk_server.peer_pid();
-            const pid_t tracked = osk_launcher.tracked_pid();
+            const pid_t tracked_pre = osk_launcher.tracked_pid();
+            const bool tracked_alive =
+                tracked_pre > 0 && osk_launcher.is_builtin_alive(); // generation check (clears stale pid)
             bool peer_ok = true;
-            if (tracked > 0) {
-                peer_ok = (peer == tracked); // fail-closed: unknown peer never matches
+            if (tracked_pre > 0) {
+                peer_ok = tracked_alive && peer == tracked_pre; // fail-closed, generation-checked
             } else if (peer > 0 && !osk_launcher.spawned_canon().empty()) {
                 char exe_buf[4096];
                 const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
@@ -1156,7 +1158,7 @@ int main(int argc, char** argv) {
             }
             if (!peer_ok) {
                 std::cerr << "[deckglide] rejecting OSK client pid " << peer
-                          << " (tracked spawn pid " << tracked << ")\n";
+                          << " (tracked spawn pid " << tracked_pre << ")\n";
                 osk_server.close_client();
             } else {
             desktop_dev.release_all_keys();

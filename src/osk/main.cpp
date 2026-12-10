@@ -576,6 +576,13 @@ struct OskApp {
 
         if (item.kind == deckglide::osk::BarKind::WORD) {
             flush_cmd_queue(0); // drop stale entries before counting from shadow
+            if (cmd_drop_happened_) {
+                // Stale entries were dropped (counts zeroed): abort rather than
+                // inserting the word on top of the unreplaced glide text.
+                cmd_drop_happened_ = false;
+                refresh_smart_bar();
+                return;
+            }
             cmd_drop_happened_ = false;
             const auto hist = shadow_history();
             bool cap = false;
@@ -1815,11 +1822,18 @@ struct OskApp {
             int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
             rpad_bar = bar_hit;
             rpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, rpad_key, grid_y);
-        }        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
+        }        const bool mode_changed_frame = effective_split() != was_split;
+        if (mode_changed_frame) {
+            if ((rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) && lpad_active && lp)
+                pending_lpad_press = true;
+            if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active && rp)
+                pending_rpad_press = true;
+        }
+        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
             pending_lpad_press = true; // trig/touch glide owns the frame; defer to its end
         if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && glide_active && pad_glide_side < 0)
             pending_rpad_press = true;
-        if (was_split) {
+        if (was_split && !mode_changed_frame) {
             if ((rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) && lpad_active &&
                 !glide_active) {
                 eff_rising &= ~deckglide::OSK_BTN_LPAD_PRESS;
@@ -1837,7 +1851,8 @@ struct OskApp {
                 else if (rpad_key >= 0) trigger_key(rpad_key, 0);
             }
         }
-        if (!was_split && (rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) &&
+        if (!was_split && !mode_changed_frame &&
+            (rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) &&
             lpad_active && !glide_active) {
             pending_lpad_press = false;
             if (pad_glide_side >= 0) {
@@ -1855,7 +1870,8 @@ struct OskApp {
                 send_haptic(1, 0);
             }
         }
-        if (!was_split && (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
+        if (!was_split && !mode_changed_frame &&
+            (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
             rpad_active && !glide_active) {
             pending_rpad_press = false;
             if (pad_glide_side >= 0) {

@@ -574,6 +574,7 @@ int main(int argc, char** argv) {
     bool opening_buffer = false;
     bool opening_toggle_prev = false; // OSK-toggle button level last frame of the spawn window
     bool opening_menu_prev = false;   // Menu level last frame (Menu-OSK fires on release)
+    Clock::time_point custom_spawn_since{}; // custom-backend expected-window start (2s expiry)
     Clock::time_point opening_menu_since{}; // Menu press start in window (tap vs long-hold)
     Clock::time_point opening_since{};
     deckglide::OskInputFrame last_osk_sent{};
@@ -1361,10 +1362,19 @@ int main(int argc, char** argv) {
             opening_since = now;
             opening_ring.clear();
             opening_toggle_prev = true; // the spawning press itself is not a cancel
-            opening_menu_prev = false;
+            opening_menu_prev = st.menu; // pre-held Menu is not a fresh press (no artificial tap)
             opening_menu_since = Clock::time_point{};
         }
         if (!osk_maybe_open) opening_buffer = false;
+        if (cfg.osk_backend == "custom" && osk_maybe_open && !osk_server.is_connected()) {
+            if (custom_spawn_since == Clock::time_point{}) custom_spawn_since = now;
+            else if ((now - custom_spawn_since) >= std::chrono::seconds(2)) {
+                osk_maybe_open = false; // expected window expired; late connects rejected
+                custom_spawn_since = Clock::time_point{};
+            }
+        } else {
+            custom_spawn_since = Clock::time_point{};
+        }
         if (opening_buffer && !osk_server.is_connected()) {
             // Shared abort path (timeout or toggle-cancel): resync edges/chords
             // so buttons pressed during the window don't rising-fire on resume

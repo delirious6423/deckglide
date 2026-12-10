@@ -1882,6 +1882,9 @@ struct OskApp {
                 (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active && rp;
         }
         if (!g_running) { prev_btns = b; return; } // CLOSE from rollover/touch-loss end_glide above
+        if (!was_split && rising(deckglide::OSK_BTN_LPAD_PRESS) && rising(deckglide::OSK_BTN_RPAD_PRESS) &&
+            lpad_active && rpad_active)
+            pending_rpad_press = true; // L begins the glide below; R defers to rollover next frame
         if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
             pending_lpad_press = true; // trig/touch glide owns the frame; defer to its end
         if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && glide_active && pad_glide_side < 0)
@@ -1994,6 +1997,7 @@ struct OskApp {
         } else if (l2_down && lt_rising && lt && !glide_active && trig_l_armed) {
             // Thumb slipped off and re-touched while L2 still held: restart
             // the trigger glide instead of losing the whole gesture.
+            snap_pad(true);
             begin_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L);
             send_haptic(1, 0);
         } else if (l2_down && glide_active && glide_source == GlideSource::TRIG_L && lpad_active) {
@@ -2040,6 +2044,7 @@ struct OskApp {
                 refresh_smart_bar();
             }
         } else if (r2_down && rt_rising && rt && !glide_active && trig_r_armed) {
+            snap_pad(false);
             begin_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R);
             send_haptic(0, 0);
         } else if (r2_down && glide_active && glide_source == GlideSource::TRIG_R && rpad_active) {

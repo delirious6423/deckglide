@@ -123,6 +123,7 @@ Hold `Menu` 1.2s toggles Desktop/Gamepad mode. Steam chords: tap = Super, `+X` =
 ---
 
 ## License & Attribution
+* See [CHANGELOG.md](CHANGELOG.md) for release history.
 * Licensed under the **Apache License, Version 2.0**—see [LICENSE](LICENSE).
 * Includes the 10,000-word English frequency list (`data/words.txt`) derived from [first20hours/google-10000-english](https://github.com/first20hours/google-10000-english) (MIT License).
 * This project is an independent open-source project and is not affiliated with or endorsed by Valve Corporation. Steam, Steam Deck, and SteamOS are trademarks of Valve Corporation.

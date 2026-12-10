@@ -178,7 +178,7 @@ void test_typed_history_and_smart_bar() {
     non_empty.push_char('i');
     LastCommit commit{true, 3, ""};
     CorrectionUndo corr{true, "teh", 4};
-    auto items = compute_smart_bar(non_empty, {"hello", "help"}, commit, corr, "EN");
+    auto items = compute_smart_bar(non_empty, {"hello", "help"}, commit, corr);
     check(items.size() == 5, "SmartBar: 2 WORD + 3 ACTION items (LANGUAGE pill removed)");
     check(items[0].kind == BarKind::WORD && items[0].label == "hello", "SmartBar: word 0");
     check(items[1].kind == BarKind::WORD && items[1].label == "help", "SmartBar: word 1");

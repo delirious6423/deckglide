@@ -249,6 +249,7 @@ struct OskApp {
     // Gamepad edge & repeat state
     uint32_t prev_btns = 0;
     bool     first_frame = true;
+    bool     replaying = false; // true while processing a multi-frame drained batch (compressed time)
     int      nav_dir_x = 0, nav_dir_y = 0;
     bool     nav_wait_release = false;
     Clock::time_point nav_next_repeat{};
@@ -460,8 +461,7 @@ struct OskApp {
             }
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::WORD_DELETE) {
-            send_word_delete();
-            history.pop_word();
+            if (send_word_delete()) history.pop_word();
             double_space.reset();
             correction_undo = {};
             last_commit = {};
@@ -618,6 +618,33 @@ struct OskApp {
         needs_redraw = true;
     }
 
+    // Clear pad/glide/repeat state on disconnect/reconnect so stale press-glide
+    // state cannot emit a ghost tap from the first frame after reconnecting.
+    void reset_transient_input() {
+        pad_glide_side = -1;
+        pad_glide_locked = false;
+        pad_glide_vx = pad_glide_vy = 0.0;
+        pad_glide_cx = pad_glide_cy = 0.0;
+        pad_glide_prev_x = pad_glide_prev_y = 0;
+        glide_active = false;
+        glide_source = GlideSource::NONE;
+        glide_trail.clear();
+        glide_len = 0.0;
+        glide_last_key = -1;
+        lpad_active = rpad_active = false;
+        lpad_key = rpad_key = -1;
+        lpad_bar = rpad_bar = -1;
+        lpad_filter.reset();
+        rpad_filter.reset();
+        lpad_prev_force = rpad_prev_force = 0;
+        lpad_had_press = rpad_had_press = false;
+        bs_repeater = deckglide::osk::BackspaceRepeater{};
+        nav_dir_x = nav_dir_y = 0;
+        nav_wait_release = false;
+        ptr_dragging = false;
+        active_touch_id = -1;
+    }
+
     void send_key_flags(uint16_t code, uint8_t mod_flags) {
         if (code == 0) return;
         const bool shifted = (mod_flags & deckglide::OSK_MOD_SHIFT) != 0;
@@ -628,7 +655,9 @@ struct OskApp {
         cmd.type  = deckglide::OskCmdType::KEY_TAP;
         cmd.flags = mod_flags;
         cmd.code  = code;
-        ipc.send_cmd(cmd);
+        // Record history only if the daemon actually received the tap; otherwise
+        // TypedHistory would diverge from the field (phantom typed text).
+        if (ipc.send_cmd(cmd)) history.record_key(code, shifted);
     }
 
     void send_key(uint16_t code, bool shifted) {
@@ -652,10 +681,10 @@ struct OskApp {
         ipc.send_cmd(cmd);
     }
 
-    void send_word_delete() {
+    bool send_word_delete() {
         deckglide::OskCommand cmd{};
         cmd.type = deckglide::OskCmdType::WORD_DELETE;
-        ipc.send_cmd(cmd);
+        return ipc.send_cmd(cmd);
     }
 
     void handle_explicit_space(Clock::time_point now) {
@@ -665,7 +694,10 @@ struct OskApp {
         last_glide_chars = 0;
         suggestions_from_prefix = false;
         last_commit = {};
-        if (int bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history); bs > 0) {
+        int bs = 0;
+        if (replaying) double_space.reset(); // replayed taps are compressed in time; don't convert to ". "
+        else bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history);
+        if (bs > 0) {
             correction_undo = {};
             for (int i = 0; i < bs; ++i) {
                 send_key(KEY_BACKSPACE, false);
@@ -805,12 +837,14 @@ struct OskApp {
             // but do NOT eat a rise+fall that occurred after connect in this drain:
             // bits still held in b are masked, completed taps survive in eff_rising.
             prev_btns = b;
-            bs_repeater.seed_initial((b & deckglide::OSK_BTN_X) != 0, now_ms_of(now));
+            // Pending until an X-up frame is observed (wait_release=true initially):
+            // frame-0 alone must not define held-at-open for later replay frames.
+            bs_repeater.seed_initial(true, now_ms_of(now));
             nav_dir_x = ((b & deckglide::OSK_BTN_DPAD_RIGHT) || frm.lstick_x >  14000 ? 1 : 0) -
                         ((b & deckglide::OSK_BTN_DPAD_LEFT)  || frm.lstick_x < -14000 ? 1 : 0);
             nav_dir_y = ((b & deckglide::OSK_BTN_DPAD_DOWN)  || frm.lstick_y < -14000 ? 1 : 0) -
                         ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
-            nav_wait_release = (nav_dir_x != 0 || nav_dir_y != 0);
+            nav_wait_release = true; // pending until a neutral frame is observed (see above)
             nav_next_repeat = now + std::chrono::milliseconds(300);
             std::cerr << "[deckglide-osk] first frame buttons=0x" << std::hex << b
                       << " rising=0x" << eff_rising << std::dec << "\n";
@@ -1917,6 +1951,7 @@ int main(int argc, char** argv) {
             (Clock::now() - last_ipc_retry) >= std::chrono::seconds(1)) {
             last_ipc_retry = Clock::now();
             if (app.ipc.connect_daemon()) {
+                app.reset_transient_input();
                 std::cerr << "[deckglide-osk] reconnected to daemon\n";
                 app.first_frame = true;
                 ipc_unavailable_logged = false;
@@ -2021,14 +2056,17 @@ int main(int argc, char** argv) {
             deckglide::OskInputFrame frames[64]{};
             int rc = app.ipc.recv_drain_frames(frames, 64);
             if (rc > 0) {
+                app.replaying = rc > 1;
                 for (int i = 0; i < rc && g_running; ++i)
                     app.handle_ipc_frame(frames[i]);
+                app.replaying = false;
                 if (app.ipc.overflow_drains() != last_overflow_logged) {
                     last_overflow_logged = app.ipc.overflow_drains();
                     std::cerr << "[deckglide-osk] IPC drain capped (overflow drains="
                               << last_overflow_logged << ")\n";
                 }
             } else if (rc < 0) {
+                app.reset_transient_input();
                 // Daemon went away: stay alive (touch/mouse), reconnect loop above retries.
                 if (!ipc_unavailable_logged) {
                     ipc_unavailable_logged = true;

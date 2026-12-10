@@ -151,6 +151,9 @@ public:
     // Starts unknown (reopen mid-text in an existing field is indistinguishable
     // from a fresh empty field, so we must not assume sentence-start).
     bool context_known() const { return context_known_; }
+    // Marks an empty field as known sentence-start. No production caller yet:
+    // reopening mid-text is indistinguishable from a genuinely empty field, so
+    // production starts unknown; kept for a future real field-empty signal.
     void note_field_empty() { len_ = 0; context_known_ = true; }
 
     void push_char(char c) {
@@ -239,7 +242,6 @@ enum class BarAction : uint8_t {
     KEEP_ORIGINAL, // Restore word before auto-correct
     WORD_DELETE,   // Send Ctrl+Backspace (WORD_DELETE IPC)
     UNDO_COMMIT,   // Revert last glide/suggestion commit
-    LANGUAGE,      // Placeholder rank slot for future multi-language toggle
     MACRO_TAB,     // Idle terminal quick-pill: Tab
     MACRO_CTRL_C,  // Idle terminal quick-pill: Ctrl+C
     MACRO_CTRL_R,  // Idle terminal quick-pill: Ctrl+R (reverse history search)
@@ -269,15 +271,13 @@ struct CorrectionUndo {
 };
 
 // Pure function computing SmartBar items from current typing state.
-// Action ranking: correction-undo > delete-word > undo-commit > language.
+// Action ranking: correction-undo > delete-word > undo-commit.
 inline std::vector<BarItem> compute_smart_bar(
     const TypedHistory& history,
     const std::vector<std::string>& suggestions,
     const LastCommit& last_commit,
-    const CorrectionUndo& correction = {},
-    const std::string& lang_label = {}) {
+    const CorrectionUndo& correction = {}) {
 
-    (void)lang_label;
     std::vector<BarItem> items;
     items.reserve(6);
 
@@ -301,7 +301,6 @@ inline std::vector<BarItem> compute_smart_bar(
     if (last_commit.active && last_commit.committed_len > 0) {
         items.push_back({BarKind::ACTION, BarAction::UNDO_COMMIT, "undo", last_commit.previous_text});
     }
-    // (lang_label parameter retained for call compatibility; dead LANGUAGE pill removed.)
 
     return items;
 }

@@ -165,17 +165,15 @@ public:
         posix_spawnattr_setsigdefault(&attr, &def_sigs);
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
 
-        spawned_path_ = bin;
-        {
-            std::error_code ec;
-            auto canon = std::filesystem::canonical(bin, ec);
-            spawned_canon_ = ec ? bin : canon.string();
-        }
         pid_t child = -1;
         int rc = ::posix_spawn(&child, bin.c_str(), nullptr, &attr, argv_exec, environ);
         posix_spawnattr_destroy(&attr);
         if (rc == 0 && child > 0) {
             pid_ = child;
+            spawned_path_ = bin;
+            std::error_code ec;
+            auto canon = std::filesystem::canonical(bin, ec);
+            spawned_canon_ = ec ? bin : canon.string();
             osk_maybe_open = true;
         } else {
             // Fallback to configured shell command if binary path differs
@@ -211,6 +209,8 @@ public:
         } else {
             spawn_command("pkill -x -- " + osk_basename_quoted() + " 2>/dev/null || true");
         }
+        spawned_path_.clear();
+        spawned_canon_.clear();
     }
 
     void close(const deckglide::Config& cfg) {
@@ -222,6 +222,8 @@ public:
             return;
         }
         pid_ = -1;
+        spawned_path_.clear();
+        spawned_canon_.clear();
         if (cfg.uses_builtin_osk()) {
             // Fallback-spawned (no tracked pid): configured close command, else
             // by-name kill of the spawned basename (renamed copies included).
@@ -569,6 +571,7 @@ int main(int argc, char** argv) {
     deckglide::FrameRing opening_ring;
     bool opening_buffer = false;
     bool opening_toggle_prev = false; // OSK-toggle button level last frame of the spawn window
+    bool opening_menu_prev = false;   // Menu level last frame (Menu-OSK fires on release)
     Clock::time_point opening_since{};
     deckglide::OskInputFrame last_osk_sent{};
     bool have_last_osk_sent = false;
@@ -634,6 +637,16 @@ int main(int argc, char** argv) {
             // pending); anything else leaves saved value + pending intact.
             auto cur = backlight.read_current();
             if (!bright_pending_baseline && cur) {
+                if (deckglide::brightness_user_won(bright_initial_current, cur)) {
+                    // Panel changed since boot while baseline was unreadable:
+                    // this is a user change, not the firmware default. Adopt it.
+                    const bool saved = backlight.poll_and_save();
+                    if (saved) {
+                        bright_resume_pending = false;
+                        bright_resume_tries = 0;
+                    }
+                    return saved;
+                }
                 bright_pending_baseline = cur; // seed-and-defer
                 return false;
             }
@@ -781,6 +794,12 @@ int main(int argc, char** argv) {
             bool user_changed = false;
             if (bright_resume_pending && !bright_pending_baseline) {
                 if (auto cur = backlight.read_current()) {
+                    if (deckglide::brightness_user_won(bright_initial_current, cur)) {
+                        backlight.poll_and_save(); // adopt user change, don't seed over it
+                        bright_resume_pending = false;
+                        bright_resume_tries = 0;
+                        return;
+                    }
                     bright_pending_baseline = cur; // seed now, defer restore one cycle
                     last_bright_try = now;
                     return;
@@ -860,7 +879,16 @@ int main(int argc, char** argv) {
                         last_bright_try = now;
                         auto cur_now = backlight.read_current();
                         bool seeded_now = false;
-                        if (!bright_pending_baseline && cur_now) {
+                        if (!bright_pending_baseline && cur_now &&
+                            deckglide::brightness_user_won(bright_initial_current, cur_now)) {
+                            // User changed brightness while the device was unreadable:
+                            // adopt it now instead of seeding over it.
+                            backlight.poll_and_save();
+                            bright_resume_pending = false;
+                            bright_resume_tries = 0;
+                            bright_pending_baseline.reset();
+                            seeded_now = true; // skip restore this cycle (value adopted)
+                        } else if (!bright_pending_baseline && cur_now) {
                             // Baseline was unreadable when pending began; seed it
                             // now and defer one attempt instead of clobbering.
                             bright_pending_baseline = cur_now;
@@ -999,8 +1027,12 @@ int main(int argc, char** argv) {
                     if (cfg.brightness_remember && !suspend_restore_attempted) {
                         if (capture_brightness_if_user_won()) bright_saved_during_pause = true;
                         auto cur = backlight.read_current();
+                        const bool rescue_user_won =
+                            bright_resume_pending && bright_pending_baseline
+                                ? (cur && *cur != *bright_pending_baseline)
+                                : deckglide::brightness_user_won(bright_initial_current, cur);
                         if (bright_saved_at_pause && cur && *cur != bright_saved_at_pause->raw &&
-                            deckglide::brightness_user_won(bright_initial_current, cur))
+                            rescue_user_won)
                             bright_saved_during_pause = true;
                     }
                     // Never overwrite a value saved during the pause (Gaming Mode change wins).
@@ -1142,18 +1174,41 @@ int main(int argc, char** argv) {
             bool peer_ok = true;
             if (tracked_pre > 0) {
                 peer_ok = tracked_alive && peer == tracked_pre; // fail-closed, generation-checked
-            } else if (peer > 0 && !osk_launcher.spawned_canon().empty()) {
-                char exe_buf[4096];
-                const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
-                                              exe_buf, sizeof(exe_buf) - 1);
-                if (en > 0) {
-                    std::string exe(exe_buf, static_cast<size_t>(en));
-                    const std::string deleted_suffix = " (deleted)";
-                    if (exe.size() > deleted_suffix.size() &&
-                        exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
-                                    deleted_suffix) == 0)
-                        exe.resize(exe.size() - deleted_suffix.size());
-                    peer_ok = (exe == osk_launcher.spawned_canon());
+            } else if (osk_launcher.spawned_canon().empty()) {
+                // Untracked spawn (custom/fallback with no canon recorded):
+                // require the genuine deckglide-osk binary basename.
+                peer_ok = false;
+                if (peer > 0) {
+                    char exe_buf[4096];
+                    const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
+                                                  exe_buf, sizeof(exe_buf) - 1);
+                    if (en > 0) {
+                        std::string exe(exe_buf, static_cast<size_t>(en));
+                        const std::string deleted_suffix = " (deleted)";
+                        if (exe.size() > deleted_suffix.size() &&
+                            exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
+                                        deleted_suffix) == 0)
+                            exe.resize(exe.size() - deleted_suffix.size());
+                        const size_t slash = exe.find_last_of('/');
+                        const std::string base = slash == std::string::npos ? exe : exe.substr(slash + 1);
+                        peer_ok = (base == "deckglide-osk");
+                    }
+                }
+            } else {
+                peer_ok = false; // known canon: unknown/readlink-failed peers rejected
+                if (peer > 0) {
+                    char exe_buf[4096];
+                    const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
+                                                  exe_buf, sizeof(exe_buf) - 1);
+                    if (en > 0) {
+                        std::string exe(exe_buf, static_cast<size_t>(en));
+                        const std::string deleted_suffix = " (deleted)";
+                        if (exe.size() > deleted_suffix.size() &&
+                            exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
+                                        deleted_suffix) == 0)
+                            exe.resize(exe.size() - deleted_suffix.size());
+                        peer_ok = (exe == osk_launcher.spawned_canon());
+                    }
                 }
             }
             if (!peer_ok) {
@@ -1285,6 +1340,7 @@ int main(int argc, char** argv) {
             opening_since = now;
             opening_ring.clear();
             opening_toggle_prev = true; // the spawning press itself is not a cancel
+            opening_menu_prev = false;
         }
         if (!osk_maybe_open) opening_buffer = false;
         if (opening_buffer && !osk_server.is_connected()) {
@@ -1347,7 +1403,10 @@ int main(int argc, char** argv) {
                        (steam_osk_coexist && ((st.quick_access && st.x) || (st.steam && st.l5))) ||
                        (st.steam && st.x); // Steam+X toggles unconditionally (chord layer)
             };
-            const bool toggle_cancel = osk_toggle_held() && !opening_toggle_prev;
+            const bool menu_cancel = cfg.bind.menu.kind == deckglide::ActionBinding::Kind::OSK &&
+                                     opening_menu_prev && !st.menu;
+            opening_menu_prev = st.menu;
+            const bool toggle_cancel = (osk_toggle_held() && !opening_toggle_prev) || menu_cancel;
             opening_toggle_prev = osk_toggle_held();
             if (toggle_cancel) {
                 std::cerr << "[deckglide] OSK spawn cancelled by toggle button\n";

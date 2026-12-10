@@ -356,7 +356,6 @@ struct OskApp {
                    : one_hand == OneHandSide::Right ? OneHandSide::Left
                                                      : OneHandSide::Off;
         if (one_hand_active()) split_mode = false; // modes are exclusive; Off returns to Full
-        pending_lpad_press = pending_rpad_press = false;
         pad_glide_side = -1;
         pad_glide_locked = false;
         active_touch_id = -1;
@@ -1281,7 +1280,6 @@ struct OskApp {
                 }
                 pad_glide_side = -1;
                 pad_glide_locked = false;
-                pending_lpad_press = pending_rpad_press = false;
                 active_touch_id = -1;
                 ptr_dragging = false;
                 glide_active = false;
@@ -1364,6 +1362,7 @@ struct OskApp {
         const uint32_t b = frm.buttons;
         uint32_t eff_rising = (b & ~prev_btns);
         const bool was_split = effective_split(); // frame-entry snapshot: mid-frame toggles must not re-fire
+        const OneHandSide frame_one_hand = one_hand;
         if (first_frame) {
             // Seed from latest levels so held-at-open buttons need release + fresh press,
             // but do NOT eat a rise+fall that occurred after connect in this drain:
@@ -1563,8 +1562,15 @@ struct OskApp {
         // A -> Type D-pad focused key
         if (rising(deckglide::OSK_BTN_A)) {
             trigger_key(find_key_idx(focus_row, focus_col), 0);
-            if (effective_split() != was_split)
+            if (effective_split() != was_split || one_hand != frame_one_hand) {
+                if ((rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) &&
+                    (b & deckglide::OSK_BTN_LPAD_TOUCH) && (b & deckglide::OSK_BTN_LPAD_PRESS))
+                    pending_lpad_press = true;
+                if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
+                    (b & deckglide::OSK_BTN_RPAD_TOUCH) && (b & deckglide::OSK_BTN_RPAD_PRESS))
+                    pending_rpad_press = true;
                 eff_rising &= ~(deckglide::OSK_BTN_LPAD_PRESS | deckglide::OSK_BTN_RPAD_PRESS);
+            }
         }
 
         // Dual Trackpad Typing + Press-and-Glide across full keyboard
@@ -1654,6 +1660,18 @@ struct OskApp {
                 } else {
                     const uint8_t side = static_cast<uint8_t>(pad_glide_side);
                     end_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD, side, pad_glide_locked);
+                    // Deferred other-pad press (recorded on rising incl. this lift
+                    // frame) fires now that the glide has ended, before expiry.
+                    if (side == 0 && pending_lpad_press) {
+                        pending_lpad_press = false;
+                        pending_lpad_since_ms_ = -1;
+                        if (lpad_key >= 0) trigger_key(lpad_key, 1);
+                    }
+                    if (side == 1 && pending_rpad_press) {
+                        pending_rpad_press = false;
+                        pending_rpad_since_ms_ = -1;
+                        if (rpad_key >= 0) trigger_key(rpad_key, 0);
+                    }
                     // Record lift-off timestamp and current raw coords so the 110ms settle window works in Full Mode too
                     if (side == 0) {
                         rpad_press_time = now;
@@ -1822,7 +1840,8 @@ struct OskApp {
             int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
             rpad_bar = bar_hit;
             rpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, rpad_key, grid_y);
-        }        const bool mode_changed_frame = effective_split() != was_split;
+        }        const bool mode_changed_frame =
+            effective_split() != was_split || one_hand != frame_one_hand;
         if (mode_changed_frame) {
             if ((rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) && lpad_active && lp)
                 pending_lpad_press = true;
@@ -1842,7 +1861,14 @@ struct OskApp {
                 if (bi >= 0)      activate_bar_item(bi, 1, true);
                 else if (lpad_key >= 0) trigger_key(lpad_key, 1);
             }
-            if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active &&
+            if (effective_split() != was_split || one_hand != frame_one_hand) {
+                // L click toggled the mode this frame: defer a held R press
+                // to next frame under the new layout instead of firing it
+                // against rebuilt rects with pre-toggle coordinates.
+                if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active && rp)
+                    pending_rpad_press = true;
+                eff_rising &= ~deckglide::OSK_BTN_RPAD_PRESS;
+            } else if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active &&
                 !glide_active) {
                 eff_rising &= ~deckglide::OSK_BTN_RPAD_PRESS;
                 pending_rpad_press = false;
@@ -1929,6 +1955,11 @@ struct OskApp {
             update_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1);
         } else if (l2_fall && glide_active && glide_source == GlideSource::TRIG_L) {
             end_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1, glide_len >= 28.0);
+            if (pending_lpad_press) {
+                pending_lpad_press = false;
+                pending_lpad_since_ms_ = -1;
+                if (lpad_key >= 0) trigger_key(lpad_key, 1);
+            }
         }
 
         if (rising(deckglide::OSK_BTN_R2)) {
@@ -1957,6 +1988,11 @@ struct OskApp {
             update_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0);
         } else if (r2_fall && glide_active && glide_source == GlideSource::TRIG_R) {
             end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, glide_len >= 28.0);
+            if (pending_rpad_press) {
+                pending_rpad_press = false;
+                pending_rpad_since_ms_ = -1;
+                if (rpad_key >= 0) trigger_key(rpad_key, 0);
+            }
         }
 
         if (!lp) { pending_lpad_press = false; pending_lpad_since_ms_ = -1; }

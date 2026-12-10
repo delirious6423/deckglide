@@ -252,6 +252,7 @@ void test_suggestion_accept_trailing_space_and_clear() {
             char c = keycode_to_ascii(code, shifted);
             if (c) emitted.push_back(c);
         }
+        return true;
     };
 
     // Accept word -> word + exactly one space
@@ -264,7 +265,7 @@ void test_suggestion_accept_trailing_space_and_clear() {
         for (char c : std::string("hi ")) snap.push_char(c);
         int calls = 0;
         emit_word_with_space("hello", false, false, snap,
-                             [&](uint16_t, bool) { ++calls; });
+                             [&](uint16_t, bool) { ++calls; return true; });
         check(calls == 6, "Suggestion accept: snapshot history still gets trailing space");
     }
     check(emitted == "hello ", "Suggestion accept: emits word + single space");
@@ -276,6 +277,7 @@ void test_suggestion_accept_trailing_space_and_clear() {
         auto emit2 = [&](uint16_t code, bool shifted) {
             char c = keycode_to_ascii(code, shifted);
             if (c) out.push_back(c);
+            return true;
         };
         emit_word_with_space("1st", true, false, he, emit2);
         check(out == "1st ", "Emit: digit consumes capitalize eligibility");
@@ -401,6 +403,7 @@ void test_double_space_period() {
         h.record_key(code, shifted);
         if (code == KEY_BACKSPACE) { if (!out.empty()) out.pop_back(); }
         else { char c = keycode_to_ascii(code, shifted); if (c) out.push_back(c); }
+        return true;
     };
     auto tap_space = [&](int64_t ms) {
         if (int bs = ds.on_explicit_space(ms, 500, true, h); bs > 0) {

@@ -559,7 +559,7 @@ struct OskApp {
         const auto hist = shadow_history();
         size_t emitted = deckglide::osk::emit_word_with_space(
             word, capitalize_first, all_caps, hist,
-            [this](uint16_t code, bool shifted) { send_key(code, shifted); });
+            [this](uint16_t code, bool shifted) { return !send_key(code, shifted); });
         last_glide_chars = cmd_drop_happened_ ? 0 : emitted;
         return emitted;
     }
@@ -1214,7 +1214,7 @@ struct OskApp {
                         if (!aborted) {
                             const size_t emitted = deckglide::osk::emit_word_with_space(
                                 guess, cap_first, all_upper && raw_word.size() > 1, hist,
-                                [this](uint16_t code, bool shifted) { send_key(code, shifted); });
+                                [this](uint16_t code, bool shifted) { return !send_key(code, shifted); });
                             correction_undo = cmd_drop_happened_
                                                   ? deckglide::osk::CorrectionUndo{}
                                                   : deckglide::osk::CorrectionUndo{true, raw_word, emitted};
@@ -1702,25 +1702,21 @@ struct OskApp {
                         !g_running || effective_split() != split_before_lift || one_hand != oh_before_lift;
                     // Deferred other-pad press (recorded on rising incl. this lift
                     // frame) fires now that the glide has ended, before expiry.
-                    if (side == 0 && pending_lpad_press) {
+                    if (side == 0 && pending_lpad_press && !lift_mode_changed) {
                         pending_lpad_press = false;
                         pending_lpad_since_ms_ = -1;
-                        if (!lift_mode_changed) {
-                            snap_pad(true);
-                            if (const int bi = hit_bar(lpad_cx, lpad_cy); bi >= 0)
-                                activate_bar_item(bi, 1, true);
-                            else if (lpad_key >= 0) trigger_key(lpad_key, 1);
-                        }
+                        snap_pad(true);
+                        if (const int bi = hit_bar(lpad_cx, lpad_cy); bi >= 0)
+                            activate_bar_item(bi, 1, true);
+                        else if (lpad_key >= 0) trigger_key(lpad_key, 1);
                     }
-                    if (side == 1 && pending_rpad_press) {
+                    if (side == 1 && pending_rpad_press && !lift_mode_changed) {
                         pending_rpad_press = false;
                         pending_rpad_since_ms_ = -1;
-                        if (!lift_mode_changed) {
-                            snap_pad(false);
-                            if (const int bi = hit_bar(rpad_cx, rpad_cy); bi >= 0)
-                                activate_bar_item(bi, 0, true);
-                            else if (rpad_key >= 0) trigger_key(rpad_key, 0);
-                        }
+                        snap_pad(false);
+                        if (const int bi = hit_bar(rpad_cx, rpad_cy); bi >= 0)
+                            activate_bar_item(bi, 0, true);
+                        else if (rpad_key >= 0) trigger_key(rpad_key, 0);
                     }
                     // Record lift-off timestamp and current raw coords so the 110ms settle window works in Full Mode too
                     if (side == 0) {
@@ -2006,15 +2002,14 @@ struct OskApp {
             const bool split_before = effective_split();
             const OneHandSide oh_before = one_hand;
             end_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1, glide_len >= 28.0);
-            if (pending_lpad_press) {
+            if (pending_lpad_press && g_running && effective_split() == split_before &&
+                one_hand == oh_before) {
                 pending_lpad_press = false;
                 pending_lpad_since_ms_ = -1;
-                if (g_running && effective_split() == split_before && one_hand == oh_before) {
-                    snap_pad(true);
-                    if (const int bi = hit_bar(lpad_cx, lpad_cy); bi >= 0)
-                        activate_bar_item(bi, 1, true);
-                    else if (lpad_key >= 0) trigger_key(lpad_key, 1);
-                }
+                snap_pad(true);
+                if (const int bi = hit_bar(lpad_cx, lpad_cy); bi >= 0)
+                    activate_bar_item(bi, 1, true);
+                else if (lpad_key >= 0) trigger_key(lpad_key, 1);
             }
             if (!g_running) { prev_btns = b; return; }
         }
@@ -2053,15 +2048,14 @@ struct OskApp {
             const bool split_before = effective_split();
             const OneHandSide oh_before = one_hand;
             end_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0, glide_len >= 28.0);
-            if (pending_rpad_press) {
+            if (pending_rpad_press && g_running && effective_split() == split_before &&
+                one_hand == oh_before) {
                 pending_rpad_press = false;
                 pending_rpad_since_ms_ = -1;
-                if (g_running && effective_split() == split_before && one_hand == oh_before) {
-                    snap_pad(false);
-                    if (const int bi = hit_bar(rpad_cx, rpad_cy); bi >= 0)
-                        activate_bar_item(bi, 0, true);
-                    else if (rpad_key >= 0) trigger_key(rpad_key, 0);
-                }
+                snap_pad(false);
+                if (const int bi = hit_bar(rpad_cx, rpad_cy); bi >= 0)
+                    activate_bar_item(bi, 0, true);
+                else if (rpad_key >= 0) trigger_key(rpad_key, 0);
             }
             if (!g_running) { prev_btns = b; return; }
         }
@@ -2453,6 +2447,7 @@ struct OskApp {
 void touch_down(void* data, wl_touch*, uint32_t, uint32_t, wl_surface*, int32_t id,
                 wl_fixed_t x, wl_fixed_t y) {
     auto* app = static_cast<OskApp*>(data);
+    if (!g_running) return; // CLOSE requested earlier in this dispatch batch
     if (app->active_touch_id < 0 && !app->glide_active) {
         app->active_touch_id = id;
         app->begin_glide(wl_fixed_to_double(x), wl_fixed_to_double(y), OskApp::GlideSource::TOUCH);
@@ -2510,7 +2505,7 @@ void ptr_motion(void* data, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
 void ptr_button(void* data, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t state) {
     auto* app = static_cast<OskApp*>(data);
     if (button == BTN_LEFT) {
-        if (state == WL_POINTER_BUTTON_STATE_PRESSED && !app->glide_active) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED && !app->glide_active && g_running) {
             app->ptr_dragging = true;
             app->begin_glide(app->ptr_x, app->ptr_y, OskApp::GlideSource::POINTER);
         } else if (state == WL_POINTER_BUTTON_STATE_RELEASED && app->ptr_dragging) {
@@ -2805,6 +2800,7 @@ int main(int argc, char** argv) {
                     app.needs_redraw = true;
                 }
                 for (const auto& ev : x11_evs) {
+                    if (!g_running) break; // CLOSE from an earlier event this batch
                     using PE = deckglide::osk::GamescopeX11Backend::PointerEvent;
                     if (ev.type == PE::LEAVE) {
                         app.ptr_dragging = false;

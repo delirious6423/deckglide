@@ -212,6 +212,7 @@ public:
                 code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
                 code == KEY_DELETE)
                 clear();
+            clear(); // unhandled chord (Ctrl+X/O/V/L, digits...): unknown field effect
             return;
         }
         if (code == KEY_BACKSPACE) {
@@ -467,7 +468,7 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
         bool upper = shifted || (all_caps && is_letter) ||
                      (capitalize_first && is_letter && !first_letter_done);
         if (is_letter || is_digit) first_letter_done = true;
-        emit_fn(code, upper);
+        if (!emit_fn(code, upper)) break; // drop mid-word: abort composite
         ++emitted;
         last_emitted = word[i];
     }
@@ -475,8 +476,7 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
     // history: a snapshot ending in ' ' must not swallow the separator.
     const bool need_space = emitted > 0 ? (last_emitted != ' ')
                                         : (history.empty() || history.back() != ' ');
-    if (need_space) {
-        emit_fn(KEY_SPACE, false);
+    if (need_space && emit_fn(KEY_SPACE, false)) {
         ++emitted;
     }
     return emitted;

@@ -51,8 +51,8 @@ No `steamos-readonly disable`, `sudo`, or compiler required—SteamOS already gr
 
 Download the latest release from [GitHub Releases](https://github.com/delirious6423/deckglide/releases/latest) and run:
 ```bash
-tar -xzf deckglide-v0.6.3-linux-x86_64.tar.gz
-cd deckglide-v0.6.3-linux-x86_64
+tar -xzf deckglide-v0.6.4-linux-x86_64.tar.gz
+cd deckglide-v0.6.4-linux-x86_64
 ./install.sh          # Full install (daemon + built-in OSK)
 # or: ./install.sh --no-osk   (daemon only)
 ```

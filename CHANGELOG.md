@@ -2,6 +2,20 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [v0.6.4] - 2026-12-10
+
+### Fixed
+- Final swarm-verification residuals: touch/pointer CLOSE-then-type in
+  the same dispatch batch; deferred pad taps preserved (not discarded)
+  when a glide-end fire is mode-guarded; word emission aborts mid-word
+  on queue drop; unhandled Ctrl/Alt chords now invalidate typed
+  history instead of leaving a stale tail; full-mode deferred taps
+  re-project before firing; spawn-window Menu long-holds seeded from
+  the true press time.
+
+---
+
+
 ## [v0.6.3] - 2026-12-10
 
 ### Fixed

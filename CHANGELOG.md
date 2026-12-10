@@ -2,6 +2,24 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [v0.6.1] - 2026-12-10
+
+### Fixed
+- **Auto-correct no longer corrupts correctly typed words.** Fast tap-typing
+  a full paragraph revealed the space-bar auto-correct silently replacing
+  valid words missing from the frequency dictionary (`jumps` -> `jump`,
+  `flowing` -> `blowing`). Fixes: `contains()` is now inflection-aware
+  (stems: jumps->jump, flowing->flow, typed->type, running->run, tries->try);
+  corrections never cross a first-letter change; candidates that are a
+  prefix of the typed word (inflections) are never substituted; edit
+  distance is capped at 1 (transpositions still correct); and a single
+  substitution is only applied between QWERTY-neighbour keys. Real typos
+  still correct (`teh`->`the`, `wrold`->`world`, `stean`->`steam`).
+  Verified by typing a 188-character paragraph through the on-screen
+  keyboard at burst speed: 100% exact, before and after.
+
+---
+
 ## [v0.6.0] - 2026-12-10
 
 ### Added

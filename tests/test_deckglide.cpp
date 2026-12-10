@@ -428,6 +428,30 @@ void test_auto_correct_and_keep() {
     check(eng.auto_correct("helo") == "hello", "AutoCorrect: missing char 'helo' -> 'hello'");
     check(eng.auto_correct("wrold") == "world", "AutoCorrect: transposition 'wrold' -> 'world'");
     check(eng.auto_correct("zzzzzz").empty(), "AutoCorrect: distant nonsense is not altered");
+    check(eng.auto_correct("jellow").empty(),
+          "AutoCorrect: first-letter change is never applied (tap typing is deliberate)");
+    check(eng.auto_correct("hellos").empty(),
+          "AutoCorrect: plural inflection of a dictionary word is not stripped");
+
+    GlideEngine eng2;
+    eng2.load_words({"jump", "blowing", "flow"});
+    check(eng2.auto_correct("jumps").empty(),
+          "AutoCorrect: 'jumps' (inflection not in dict) is not 'corrected' to 'jump'");
+    check(eng2.auto_correct("flowing").empty(),
+          "AutoCorrect: 'flowing' is not 'corrected' to 'blowing'");
+    check(eng2.auto_correct("blowing").empty(), "AutoCorrect: valid word 'blowing' unaltered");
+    check(eng2.auto_correct("jumped").empty(),
+          "AutoCorrect: 'jumped' inflection is not stripped to 'jump'");
+    check(eng2.contains("jumps") && eng2.contains("flowing") && eng2.contains("jumped"),
+          "AutoCorrect: inflection-aware contains() recognises valid inflected forms");
+    check(!eng2.contains("jumpz"), "AutoCorrect: contains() rejects non-inflections");
+
+    GlideEngine eng3;
+    eng3.load_words({"steam"});
+    check(eng3.auto_correct("steax").empty(),
+          "AutoCorrect: non-adjacent substitution (steax->steam) is not applied");
+    check(eng3.auto_correct("stean") == "steam",
+          "AutoCorrect: adjacent-key substitution (stean->steam) is corrected");
 
     // Verify SmartBar surfaces 'keep teh' with highest action priority
     TypedHistory h;

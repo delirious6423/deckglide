@@ -240,7 +240,8 @@ public:
     bool is_mmapped() const { return mmap_ptr_ != nullptr && hdr_ != nullptr; }
     size_t word_count() const { return (hdr_ ? hdr_->word_count : 0) + user_words_.size(); }
 
-    bool contains(std::string_view lower_word) const {
+    // Exact dictionary membership (user words + mmap entries).
+    bool contains_exact(std::string_view lower_word) const {
         if (lower_word.size() < 2 || lower_word.size() > 24) return false;
         for (const auto& uw : user_words_) {
             if (uw.word == lower_word) return true;
@@ -261,6 +262,76 @@ public:
         return false;
     }
 
+    // Membership including common inflections of dictionary stems. The
+    // bundled dictionary is a frequency top-list and lacks most inflected
+    // forms (jumps, flowing, typed); without this, auto_correct would
+    // "fix" perfectly valid typed words to their nearest stem/neighbour.
+    bool contains(std::string_view w) const {
+        if (contains_exact(w)) return true;
+        if (w.size() < 3 || w.size() > 24) return false;
+        auto ends = [&](std::string_view suf) {
+            return w.size() > suf.size() && w.substr(w.size() - suf.size()) == suf;
+        };
+        auto try_stem = [&](const std::string& stem) {
+            return stem.size() >= 2 && contains_exact(stem);
+        };
+        auto undoubled = [&](std::string_view stem) {
+            if (stem.size() >= 2 && stem[stem.size() - 1] == stem[stem.size() - 2] &&
+                stem.back() != 'e')
+                return std::string(stem.substr(0, stem.size() - 1));
+            return std::string(stem);
+        };
+        if (ends("ies") && try_stem(std::string(w.substr(0, w.size() - 3)) + "y")) return true;
+        if (ends("ied") && try_stem(std::string(w.substr(0, w.size() - 3)) + "y")) return true;
+        if (ends("ing")) {
+            const std::string_view b = w.substr(0, w.size() - 3);
+            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
+                try_stem(std::string(b) + "e"))
+                return true;
+        }
+        if (ends("ed")) {
+            const std::string_view b = w.substr(0, w.size() - 2);
+            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
+                try_stem(std::string(b) + "e"))
+                return true;
+        }
+        if (ends("ly") && try_stem(std::string(w.substr(0, w.size() - 2)))) return true;
+        if (ends("est")) {
+            const std::string_view b = w.substr(0, w.size() - 3);
+            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
+                try_stem(std::string(b) + "e"))
+                return true;
+        }
+        if (ends("er")) {
+            const std::string_view b = w.substr(0, w.size() - 2);
+            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
+                try_stem(std::string(b) + "e"))
+                return true;
+        }
+        if (ends("es") && try_stem(std::string(w.substr(0, w.size() - 2)))) return true;
+        if (ends("s") && !ends("ss") && try_stem(std::string(w.substr(0, w.size() - 1))))
+            return true;
+        return false;
+    }
+
+    // QWERTY neighbour test for the fat-finger substitution model: a typed
+    // substitution is only a plausible typo of the candidate letter if the
+    // two keys are neighbours (same row adjacent, or row-off-by-one within
+    // one column). Blocks steam<-steak style corruption of valid words.
+    static bool qwerty_adjacent(char a, char b) {
+        if (a == b) return true;
+        static constexpr std::string_view kRows[] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+        int ra = -1, ca = -1, rb = -1, cb = -1;
+        for (int r = 0; r < 3; ++r) {
+            if (auto p = kRows[r].find(a); p != std::string_view::npos) { ra = r; ca = static_cast<int>(p); }
+            if (auto p = kRows[r].find(b); p != std::string_view::npos) { rb = r; cb = static_cast<int>(p); }
+        }
+        if (ra < 0 || rb < 0) return false;
+        const int dr = ra > rb ? ra - rb : rb - ra;
+        const int dc = ca > cb ? ca - cb : cb - ca;
+        return dr == 0 ? dc == 1 : (dr == 1 && dc <= 1);
+    }
+
     // Damerau-Levenshtein auto-correct with 26-bit character-mask pruning.
     // Returns empty string if lower_word is already valid or no close match exists.
     std::string auto_correct(const std::string& lower_word) const {
@@ -270,7 +341,11 @@ public:
         }
         if (contains(lower_word)) return {};
 
-        const int max_dist = (lower_word.size() <= 4) ? 1 : 2;
+        // Distance is capped at 1: at tap-typing accuracies a distance-2
+        // "correction" is as likely to corrupt a valid out-of-dictionary
+        // word (jumps -> james) as to fix a typo. Transpositions (teh->the)
+        // are distance 1 under Damerau-Levenshtein.
+        const int max_dist = 1;
         const int max_mask_diff = 2 * max_dist;
         const int n = static_cast<int>(lower_word.size());
         const uint32_t q_mask = compute_char_mask(lower_word);
@@ -280,6 +355,12 @@ public:
         int dp[26][26];
 
         auto eval_candidate = [&](std::string_view w, uint32_t c_mask, double rank_idx, double rank_bias) {
+            // Conservative guards: tap-typed input is deliberate, so never
+            // "correct" across a first-letter change (flowing -> blowing),
+            // and never strip a plausible inflection the small dictionary
+            // lacks (candidate is a prefix of the typed word: jump/jumps).
+            if (w.empty() || w[0] != lower_word[0]) return;
+            if (w.size() < lower_word.size() && lower_word.starts_with(w)) return;
             const int m = static_cast<int>(w.size());
             if (std::abs(m - n) > max_dist) return;
             if (__builtin_popcount(q_mask ^ c_mask) > max_mask_diff) return;
@@ -304,6 +385,16 @@ public:
 
             const int dist_val = dp[n][m];
             if (dist_val <= max_dist) {
+                if (dist_val == 1 && m == n) {
+                    // Single substitution: only plausible as a fat-finger
+                    // typo when the keys are neighbours. Two differing
+                    // positions (transposition) pass unconditionally.
+                    int diffs = 0, at = -1;
+                    for (int i = 0; i < n; ++i) {
+                        if (lower_word[i] != w[i]) { ++diffs; at = i; }
+                    }
+                    if (diffs == 1 && !qwerty_adjacent(lower_word[at], w[at])) return;
+                }
                 const double score = dist_val * 100.0 + std::log1p(rank_idx) * 4.0 + rank_bias;
                 if (score < best_score) {
                     best_score = score;

@@ -461,6 +461,9 @@ int main(int argc, char** argv) {
         std::cerr << "[deckglide] warning: failed to start OSK IPC socket\n";
     }
     bool was_osk_connected = false;
+    deckglide::FrameRing opening_ring;
+    bool opening_buffer = false;
+    Clock::time_point opening_since{};
     bool suppress_a_after_osk = false;
     bool suppress_b_after_osk = false;
     bool suppress_lpad_after_osk = false;
@@ -802,6 +805,19 @@ int main(int argc, char** argv) {
             steam_chord_used = false;
             chord_b_start = Clock::time_point{};
             seed_chord_prev();
+            // Replay frames buffered during the spawn window, in order.
+            {
+                deckglide::OskInputFrame rf{};
+                size_t replayed = 0;
+                while (opening_ring.pop_front(rf)) {
+                    osk_server.send_frame(rf);
+                    ++replayed;
+                }
+                if (replayed > 0)
+                    std::cout << "[deckglide] replayed " << replayed
+                              << " buffered OSK frames (overwritten=" << opening_ring.overwritten() << ")\n" << std::flush;
+                opening_buffer = false;
+            }
             was_osk_connected = true;
             std::cout << "[deckglide] OSK overlay connected\n" << std::flush;
         }
@@ -818,7 +834,7 @@ int main(int argc, char** argv) {
 
         // Idle fast-path: skip all math & key-loop work when the 250Hz HID frame is identical
         // and no inertia, stick motion, holds, or OSK session are active.
-        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected &&
+        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
             !steam_held && !menu_holding && !hold_both.active() &&
             !rpad.soft_pressed && !lpad.soft_pressed &&
             rpad.dx == 0.0 && rpad.dy == 0.0 && lpad.dx == 0.0 && lpad.dy == 0.0 && lpad.ang_vel == 0.0 &&
@@ -830,19 +846,7 @@ int main(int argc, char** argv) {
         const bool l2_pulled = ltrig.update(st.l2, st.l_trigg, cfg.trigger_click_threshold);
         const bool r2_pulled = rtrig.update(st.r2, st.r_trigg, cfg.trigger_click_threshold);
 
-        // ---------------- NATIVE DECKGLIDE OSK MODE ----------------
-        if (osk_server.is_connected()) {
-            const bool rpad_osk_press = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
-            const bool lpad_osk_press = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
-            if (cfg.haptics_enabled) {
-                if (!rpad_osk_press && rpad.prev_press)
-                    hid.pulse_haptic(0, static_cast<uint16_t>(cfg.haptics_click_us / 2));
-                if (!lpad_osk_press && lpad.prev_press)
-                    hid.pulse_haptic(1, static_cast<uint16_t>(cfg.haptics_click_us / 2));
-            }
-            rpad.prev_press = rpad_osk_press;
-            lpad.prev_press = lpad_osk_press;
-
+        auto build_osk_frame = [&](bool lpad_press, bool rpad_press) {
             deckglide::OskInputFrame frm{};
             if (st.a)           frm.buttons |= deckglide::OSK_BTN_A;
             if (st.b)           frm.buttons |= deckglide::OSK_BTN_B;
@@ -861,8 +865,8 @@ int main(int argc, char** argv) {
             if (st.steam)       frm.buttons |= deckglide::OSK_BTN_STEAM;
             if (st.lpad_touch)  frm.buttons |= deckglide::OSK_BTN_LPAD_TOUCH;
             if (st.rpad_touch)  frm.buttons |= deckglide::OSK_BTN_RPAD_TOUCH;
-            if (lpad_osk_press) frm.buttons |= deckglide::OSK_BTN_LPAD_PRESS;
-            if (rpad_osk_press) frm.buttons |= deckglide::OSK_BTN_RPAD_PRESS;
+            if (lpad_press) frm.buttons |= deckglide::OSK_BTN_LPAD_PRESS;
+            if (rpad_press) frm.buttons |= deckglide::OSK_BTN_RPAD_PRESS;
             if (st.l3)          frm.buttons |= deckglide::OSK_BTN_L3;
             if (st.r3)          frm.buttons |= deckglide::OSK_BTN_R3;
             if (st.l4 && cfg.bind.l4.kind == deckglide::ActionBinding::Kind::KEY)
@@ -885,7 +889,47 @@ int main(int argc, char** argv) {
             frm.lstick_y   = st.lstick_y;
             frm.lpad_force = st.lpad_force;
             frm.rpad_force = st.rpad_force;
-            osk_server.send_frame(frm);
+            return frm;
+        };
+
+        // Opening window: OSK spawned but not yet connected. Buffer frames (no desktop
+        // leak) and replay on connect; give up after 2s so a failed spawn cannot wedge.
+        if (osk_maybe_open && !opening_buffer && !osk_server.is_connected()) {
+            opening_buffer = true;
+            opening_since = now;
+            opening_ring.clear();
+        }
+        if (!osk_maybe_open) opening_buffer = false;
+        if (opening_buffer && !osk_server.is_connected()) {
+            if ((now - opening_since) >= std::chrono::seconds(2)) {
+                std::cerr << "[deckglide] OSK did not connect within 2s — assuming spawn failed, resuming\n";
+                opening_buffer = false;
+                osk_maybe_open = false;
+                opening_ring.clear();
+            } else {
+                const bool rp = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
+                const bool lp = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
+                rpad.prev_press = rp;
+                lpad.prev_press = lp;
+                opening_ring.push(build_osk_frame(lp, rp));
+                continue;
+            }
+        }
+
+        // ---------------- NATIVE DECKGLIDE OSK MODE ----------------
+        if (osk_server.is_connected()) {
+            const bool rpad_osk_press = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
+            const bool lpad_osk_press = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
+            if (cfg.haptics_enabled) {
+                if (!rpad_osk_press && rpad.prev_press)
+                    hid.pulse_haptic(0, static_cast<uint16_t>(cfg.haptics_click_us / 2));
+                if (!lpad_osk_press && lpad.prev_press)
+                    hid.pulse_haptic(1, static_cast<uint16_t>(cfg.haptics_click_us / 2));
+            }
+            rpad.prev_press = rpad_osk_press;
+            lpad.prev_press = lpad_osk_press;
+
+            osk_server.send_frame(build_osk_frame(lpad_osk_press, rpad_osk_press));
             drain_osk_commands();
             continue;
         } else if (was_osk_connected) {

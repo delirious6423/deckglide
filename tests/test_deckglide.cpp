@@ -966,6 +966,25 @@ void test_ipc_edge_drain() {
     uint32_t r2 = 0;
     check(client.recv_drain(out, r2) == 1, "IpcDrain: leftover frames delivered next drain");
 
+    // Opening ring: replay preserves order; overflow overwrites oldest + counts.
+    {
+        FrameRing ring;
+        OskInputFrame f{};
+        f.buttons = OSK_BTN_X; ring.push(f);
+        f.buttons = 0; ring.push(f);
+        f.buttons = OSK_BTN_A; ring.push(f);
+        check(ring.size() == 3, "Ring: holds opening frames");
+        check(ring.pop_front(f) && f.buttons == OSK_BTN_X, "Ring: replay order 1 (opening button down)");
+        check(ring.pop_front(f) && f.buttons == 0, "Ring: replay order 2 (release)");
+        check(ring.pop_front(f) && f.buttons == OSK_BTN_A, "Ring: replay order 3 (tap after connect window)");
+        check(!ring.pop_front(f), "Ring: empty after replay");
+        FrameRing small;
+        for (size_t i = 0; i < FrameRing::kCapacity + 5; ++i) { f.buttons = static_cast<uint32_t>(i); small.push(f); }
+        check(small.size() == FrameRing::kCapacity && small.overwritten() == 5,
+              "Ring: overflow overwrites oldest and counts");
+        check(small.pop_front(f) && f.buttons == 5, "Ring: oldest surviving frame is correct after overflow");
+    }
+
     client.disconnect();
     server.close_all();
     if (prev_xdg) ::setenv("XDG_RUNTIME_DIR", saved_xdg.c_str(), 1);

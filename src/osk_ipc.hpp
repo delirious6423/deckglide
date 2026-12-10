@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -58,6 +59,39 @@ enum OskModFlag : uint8_t {
     OSK_MOD_ALT   = 1u << 2,
     OSK_MOD_RALT  = 1u << 3,
     OSK_MOD_META  = 1u << 4,
+};
+// Bounded FIFO for frames sent while the OSK is spawning but not yet connected.
+// Overwrite-oldest with a counter; replay on connect preserves edge order.
+class FrameRing {
+public:
+    static constexpr size_t kCapacity = 250;
+    void push(const OskInputFrame& f) {
+        if (count_ == kCapacity) {
+            buf_[head_] = f;
+            head_ = (head_ + 1) % kCapacity;
+            tail_ = head_;
+            ++overwritten_;
+            return;
+        }
+        buf_[tail_] = f;
+        tail_ = (tail_ + 1) % kCapacity;
+        ++count_;
+    }
+    bool pop_front(OskInputFrame& out) {
+        if (count_ == 0) return false;
+        out = buf_[head_];
+        head_ = (head_ + 1) % kCapacity;
+        --count_;
+        return true;
+    }
+    bool empty() const { return count_ == 0; }
+    size_t size() const { return count_; }
+    uint64_t overwritten() const { return overwritten_; }
+    void clear() { head_ = tail_ = count_ = 0; }
+private:
+    std::array<OskInputFrame, kCapacity> buf_{};
+    size_t head_ = 0, tail_ = 0, count_ = 0;
+    uint64_t overwritten_ = 0;
 };
 
 enum class OskCmdType : uint8_t {

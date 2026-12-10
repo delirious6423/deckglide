@@ -1173,6 +1173,33 @@ void test_config_hardening() {
         std::filesystem::remove(warn_path);
     }
 
+    // One-hand mode config: valid values, invalid retains previous, dims clamp.
+    {
+        deckglide::Config prevh;
+        prevh.osk_one_hand = "right";
+        write("[General]\nosk_one_hand = left\nosk_one_hand_width = 9999\nosk_one_hand_height = 10\n");
+        auto ch = deckglide::load_config(tmp_cfg, &prevh);
+        check(ch.osk_one_hand == "left", "CfgHard: osk_one_hand=left parses");
+        check(ch.osk_one_hand_width == 1000, "CfgHard: one-hand width clamps to 1000");
+        check(ch.osk_one_hand_height == 360, "CfgHard: one-hand height clamps to 360");
+        write("[General]\nosk_one_hand = sideways\n");
+        auto ch2 = deckglide::load_config(tmp_cfg, &prevh);
+        check(ch2.osk_one_hand == "right", "CfgHard: invalid osk_one_hand retains previous");
+    }
+    // One-hand panel geometry: narrow layout keeps every key inside the panel.
+    {
+        deckglide::osk::PanelRect lp3{}, rp3{};
+        double gx3 = 0, gy3 = 0, gw3 = 0, gh3 = 0;
+        auto prects = deckglide::osk::compute_layout(640, 480, false, lp3, rp3, gx3, gy3, gw3, gh3);
+        bool inside = !prects.empty();
+        for (const auto& r : prects) {
+            if (r.x < gx3 || r.y < gy3 || r.x + r.w > gx3 + gw3 + 1.0 || r.y + r.h > gy3 + gh3 + 1.0) inside = false;
+        }
+        check(inside, "OneHand: all keys inside 640x480 panel grid");
+        const double ymid = prects[0].y + prects[0].h * 0.5;
+        check(deckglide::osk::hit_test(prects, gx3 + gw3, ymid) == 11, "OneHand: right edge of panel hits last key");
+    }
+
     // Config version / migration: absent version loads as-is (no auto-edit).
     write("[Bindings]\nl3 = KEY_LEFTSHIFT\n");
     auto cv0 = deckglide::load_config(tmp_cfg);

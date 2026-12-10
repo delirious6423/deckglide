@@ -98,6 +98,9 @@ struct Config {
     bool   osk_auto_dock      = true;   // Auto-dock top when cursor is in bottom viewport & non-exclusive
     bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
+    std::string osk_one_hand  = "off";  // off | left | right: compact one-sided panel (either pad maps whole panel)
+    int    osk_one_hand_width  = 640;   // One-sided panel width px (480..1000)
+    int    osk_one_hand_height = 480;   // One-sided panel height px (360..760)
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     double osk_pad_overlap    = 0.62;   // Dual-pad center overlap fraction (0.50..0.75)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
@@ -221,6 +224,9 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "osk_auto_dock = " << (def.osk_auto_dock ? "true" : "false") << "\n"
         << "osk_exclusive_zone = true\n"
         << "osk_split = false\n"
+        << "osk_one_hand = off   # off | left | right (compact one-sided panel)\n"
+        << "osk_one_hand_width = " << def.osk_one_hand_width << "\n"
+        << "osk_one_hand_height = " << def.osk_one_hand_height << "\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
         << "osk_pad_overlap = " << def.osk_pad_overlap << "\n"
         << "osk_auto_capitalize = " << (def.osk_auto_capitalize ? "true" : "false") << "\n"
@@ -374,6 +380,16 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "osk_auto_dock")       cfg.osk_auto_dock       = parse_bool(val, prev.osk_auto_dock);
             else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, prev.osk_exclusive_zone);
             else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, prev.osk_split);
+            else if (key == "osk_one_hand") {
+                if (val == "off" || val == "left" || val == "right") cfg.osk_one_hand = val;
+                else {
+                    std::cerr << "[deckglide] WARNING: invalid osk_one_hand '" << val
+                              << "' — keeping previous value '" << prev.osk_one_hand << "'\n";
+                    cfg.osk_one_hand = prev.osk_one_hand;
+                }
+            }
+            else if (key == "osk_one_hand_width")  cfg.osk_one_hand_width  = parse_int(val, 480, 1000, prev.osk_one_hand_width);
+            else if (key == "osk_one_hand_height") cfg.osk_one_hand_height = parse_int(val, 360, 760, prev.osk_one_hand_height);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, prev.osk_pad_dpi);
             else if (key == "osk_pad_overlap")     cfg.osk_pad_overlap     = parse_double(val, 0.50, 0.75, prev.osk_pad_overlap);
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, prev.osk_auto_capitalize);

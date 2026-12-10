@@ -18,6 +18,7 @@ enum class SpecialKey : uint8_t {
     SYMBOLS,
     MOVE,
     SPLIT,
+    ONEHAND,
     CLOSE,
 };
 
@@ -111,6 +112,7 @@ inline const std::vector<std::vector<KeyDef>>& keyboard_rows() {
         {
             {"Move", "Move", "Move", 0, 0, false, 1.25f, SpecialKey::MOVE, true, "View"},
             {"Split", "Split", "Split", 0, 0, false, 1.15f, SpecialKey::SPLIT, true},
+            {"1Hand", "1Hand", "1Hand", 0, 0, false, 1.15f, SpecialKey::ONEHAND, true},
             {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.0f, SpecialKey::NONE, true},
             {"Ctrl", "Ctrl", "Ctrl", 0, 0, false, 1.15f, SpecialKey::CTRL, true, "L5"},
             {"Alt", "Alt", "Super", 0, 0, false, 1.10f, SpecialKey::ALT, true},

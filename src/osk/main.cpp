@@ -1223,7 +1223,29 @@ struct OskApp {
         }
 
         // Trackpad clicks (including SmartBar pill clicks from either pad):
-        if (effective_split()) {
+        // Snap cursor to the thumb's current position on press-rising: the
+        // freeze/filter logic can leave the displayed cursor lagging behind a
+        // fast-moving thumb, which would register the tap at the previous key.
+        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lt) {
+            lpad_filter.update_raw(frm.lpad_x, frm.lpad_y);
+            double ncx = 0.0, ncy = 0.0;
+            lpad_filter.project(true, effective_split(), pad_dpi, pad_overlap, height,
+                                left_panel, right_panel, grid_x, grid_w, ncx, ncy);
+            lpad_cx = ncx; lpad_cy = ncy;
+            int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
+            lpad_bar = bar_hit;
+            lpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, lpad_key, grid_y);
+        }
+        if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rt) {
+            rpad_filter.update_raw(frm.rpad_x, frm.rpad_y);
+            double ncx = 0.0, ncy = 0.0;
+            rpad_filter.project(false, effective_split(), pad_dpi, pad_overlap, height,
+                                left_panel, right_panel, grid_x, grid_w, ncx, ncy);
+            rpad_cx = ncx; rpad_cy = ncy;
+            int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
+            rpad_bar = bar_hit;
+            rpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, rpad_key, grid_y);
+        }        if (effective_split()) {
             if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active) {
                 if (lpad_bar >= 0)      activate_bar_item(lpad_bar, 1, true);
                 else if (lpad_key >= 0) trigger_key(lpad_key, 1);

@@ -2754,7 +2754,6 @@ int main(int argc, char** argv) {
                 last_ipc_retry = Clock::now();
             }
         }
-    }
         if ((Clock::now() - last_cfg_check) >= std::chrono::seconds(1)) {
             last_cfg_check = Clock::now();
             const auto cpath = deckglide::default_config_path();
@@ -2772,7 +2771,7 @@ int main(int argc, char** argv) {
                 cfg = new_cfg;
             }
         }
-
+    }
 
     if (app.ipc.is_connected()) {
         // Bounded-retry delivery of queued keystrokes before CLOSE so they

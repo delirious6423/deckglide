@@ -298,6 +298,7 @@ struct OskApp {
         one_hand = one_hand == OneHandSide::Off ? OneHandSide::Right
                    : one_hand == OneHandSide::Right ? OneHandSide::Left
                                                      : OneHandSide::Off;
+        if (one_hand_active()) split_mode = false; // modes are exclusive; Off returns to Full
         pad_glide_side = -1;
         pad_glide_locked = false;
         active_touch_id = -1;
@@ -825,7 +826,14 @@ struct OskApp {
                 toggle_anchor();
                 return;
             case deckglide::osk::SpecialKey::SPLIT:
-                split_mode = !split_mode;
+                if (one_hand_active()) {
+                    // Split from one-hand: exit one-hand into split (full-width surface).
+                    one_hand = OneHandSide::Off;
+                    split_mode = true;
+                    apply_surface_mode();
+                } else {
+                    split_mode = !split_mode;
+                }
                 pad_glide_side = -1;
                 pad_glide_locked = false;
                 active_touch_id = -1;

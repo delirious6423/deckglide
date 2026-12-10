@@ -32,6 +32,17 @@ struct ModLatch {
     bool    chord_used = false;
     int64_t last_tap_ms = -10000;
     int64_t press_ms    = 0;
+    // Last tap swallowed to suppress auto-shift (mode stays OFF). Tracked
+    // separately from last_tap_ms so a second such tap within kDoubleTapMs
+    // can still mean LOCKED (double-tap Caps) even under auto-capitalise.
+    // Deliberately NOT cleared by reset() (mirrors last_tap_ms): the L1
+    // release path resets the latch after recording a suppressed tap.
+    int64_t last_suppressed_tap_ms = -10000;
+
+    bool suppressed_tap_recent(int64_t now_ms) const {
+        const int64_t d = now_ms - last_suppressed_tap_ms;
+        return d >= 0 && d <= kDoubleTapMs;
+    }
 
     bool is_active() const { return mode != ModMode::OFF; }
     bool is_locked() const { return mode == ModMode::LOCKED; }

@@ -337,14 +337,44 @@ struct OskApp {
         if (shift_mod.is_locked()) {
             shift_mod.reset();
             auto_shift_override = auto_capitalize && deckglide::osk::auto_shift(history);
-        } else if (!shift_mod.is_active() && auto_capitalize && !auto_shift_override &&
+        } else if (!shift_mod.is_active() && auto_capitalize &&
                    !has_chord_mods() && deckglide::osk::auto_shift(history)) {
-            // User explicitly tapped Shift OFF while auto-shift is active: suppress for one character
-            auto_shift_override = true;
+            if (auto_shift_override && shift_mod.suppressed_tap_recent(ms)) {
+                // Second quick tap while auto-shift is suppressed: Caps Lock.
+                // (Previously the first tap reset last_tap_ms, so a keycap
+                // double-tap could never reach LOCKED under auto-capitalise.)
+                shift_mod.mode = deckglide::osk::ModMode::LOCKED;
+                shift_mod.last_suppressed_tap_ms = ms;
+                auto_shift_override = false;
+            } else {
+                // Swallow this tap: suppress auto-shift for one character,
+                // but remember it so an immediate second tap can lock.
+                shift_mod.last_suppressed_tap_ms = ms;
+                auto_shift_override = true;
+            }
         } else {
             shift_mod.on_keycap_tap(ms, true);
             auto_shift_override = false;
         }
+    }
+
+    // Plain (non-chord) commits: Space, glide words, SmartBar suggestions.
+    // Consume every latch so a one-shot Ctrl/Alt/Meta cannot leak past the
+    // commit into the next letter (Ctrl+Space must not become Ctrl+letter).
+    void consume_all_latches() {
+        shift_mod.on_key_emitted();
+        ctrl_mod.on_key_emitted();
+        alt_mod.on_key_emitted();
+        meta_mod.on_key_emitted();
+    }
+
+    // Non-printable keys (arrows etc.): chord latches apply and consume
+    // (HELD marks chord_used so release is not misread as a tap), but the
+    // Shift latch is preserved (Shift+Arrow selection is decided behaviour).
+    void consume_chord_latches() {
+        ctrl_mod.on_key_emitted();
+        alt_mod.on_key_emitted();
+        meta_mod.on_key_emitted();
     }
 
     uint8_t consume_chord_mod_flags(bool shifted, bool is_letter) {
@@ -491,7 +521,7 @@ struct OskApp {
             const size_t emitted = type_word(item.payload, cap, all_caps);
             last_commit = {true, emitted, std::move(prev_text)};
             correction_undo = {};
-            shift_mod.on_key_emitted();
+            consume_all_latches();
             auto_shift_override = false;
             // Clear suggestion bar & stale replacement count so a second tap cannot eat text
             suggestions.clear();
@@ -633,7 +663,7 @@ struct OskApp {
                 const bool cap = effective_upper();
                 const size_t emitted = type_word(matches[0], cap, shift_mod.is_locked());
                 last_commit = {true, emitted, ""};
-                shift_mod.on_key_emitted();
+                consume_all_latches();
                 auto_shift_override = false;
                 if (emit_haptic) send_haptic(haptic_pad, 0);
             }
@@ -846,7 +876,7 @@ struct OskApp {
                 send_key(KEY_SPACE, false);
             }
         }
-        shift_mod.on_key_emitted();
+        consume_all_latches();
         auto_shift_override = false;
         refresh_smart_bar();
     }
@@ -941,6 +971,7 @@ struct OskApp {
                 if (ctrl_mod.is_active()) flags |= deckglide::OSK_MOD_CTRL;
                 if (alt_mod.is_active())  flags |= deckglide::OSK_MOD_ALT;
                 if (meta_mod.is_active()) flags |= deckglide::OSK_MOD_META;
+                consume_chord_latches();
             }
             send_key_flags(k->sym_code, flags);
             if (printable) auto_shift_override = false;
@@ -959,6 +990,7 @@ struct OskApp {
                 if (ctrl_mod.is_active()) flags |= deckglide::OSK_MOD_CTRL;
                 if (alt_mod.is_active())  flags |= deckglide::OSK_MOD_ALT;
                 if (meta_mod.is_active()) flags |= deckglide::OSK_MOD_META;
+                consume_chord_latches();
             }
             send_key_flags(k->code, flags);
             if (printable) auto_shift_override = false;
@@ -1015,17 +1047,32 @@ struct OskApp {
                 auto_shift_override = true;
             } else {
                 shift_mod.on_hw_press(latch_ms());
-                auto_shift_override = false;
+                // A prior suppression (auto_shift_override) stays latched
+                // through this press so the release path can tell a second
+                // quick tap (Caps) from a fresh one-shot; printable keys
+                // and chords clear it anyway.
             }
             ++plate_gen;
             send_haptic(1, 550);
             needs_redraw = true;
         } else if (!(b & deckglide::OSK_BTN_L1) && (prev_btns & deckglide::OSK_BTN_L1)) {
+            const int64_t rel_ms = latch_ms();
             const bool was_override_candidate = auto_shift_override && !shift_mod.chord_used;
-            shift_mod.on_hw_release(latch_ms(), true);
+            const bool suppressed_recent =
+                was_override_candidate && shift_mod.suppressed_tap_recent(rel_ms);
+            shift_mod.on_hw_release(rel_ms, true);
             if (was_override_candidate) {
                 shift_mod.reset();
-                auto_shift_override = true;
+                shift_mod.last_suppressed_tap_ms = rel_ms;
+                if (suppressed_recent) {
+                    // Second quick L1 tap under auto-shift: Caps Lock, same
+                    // as a keycap double-tap; reset() above cleared the
+                    // ONE_SHOT the release delegation produced.
+                    shift_mod.mode = deckglide::osk::ModMode::LOCKED;
+                    auto_shift_override = false;
+                } else {
+                    auto_shift_override = true;
+                }
             } else if (shift_mod.chord_used) {
                 auto_shift_override = false;
             }

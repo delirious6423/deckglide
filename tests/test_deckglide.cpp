@@ -1339,6 +1339,20 @@ void test_pr2_mod_latch_and_terminal_chords() {
     m.on_hw_release(5340);
     check(m.is_locked(), "PR2: L1 quick double-tap latches LOCKED (Caps Lock)");
 
+    // Auto-shift-suppressed taps: first tap is swallowed (mode stays OFF,
+    // caller records last_suppressed_tap_ms); a second tap within 350ms
+    // must still be able to reach LOCKED (double-tap Caps under auto-cap).
+    ModLatch s;
+    check(!s.suppressed_tap_recent(1000), "PR2: no suppressed tap recorded yet");
+    s.last_suppressed_tap_ms = 6100;
+    check(s.suppressed_tap_recent(6100) && s.suppressed_tap_recent(6450),
+          "PR2: suppressed tap recent within [0,350]ms window");
+    check(!s.suppressed_tap_recent(6451) && !s.suppressed_tap_recent(6000),
+          "PR2: suppressed tap expires after 350ms / before it happened");
+    s.reset();
+    check(s.suppressed_tap_recent(6200) && !s.is_active(),
+          "PR2: reset() preserves suppressed-tap timestamp, clears mode");
+
     TypedHistory h;
     h.record_key(KEY_L, false, false);
     h.record_key(KEY_S, false, false);

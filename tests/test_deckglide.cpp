@@ -703,6 +703,20 @@ void test_brightness_tracker() {
         if (prev) ::setenv("XDG_STATE_HOME", saved_env.c_str(), 1);
         else ::unsetenv("XDG_STATE_HOME");
     }
+    // User-won during startup grace / Steam pause: polling captures the change, so a
+    // later restore writes the new value instead of clobbering it with the old saved one.
+    {
+        write_file(dev / "max_brightness", "600000\n");
+        write_file(state, "300000 600000\n");       // value saved at previous shutdown
+        write_file(dev / "brightness", "300000\n"); // boots at saved value
+        deckglide::BacklightTracker tg(root / "sys", state);
+        write_file(dev / "brightness", "200000\n"); // user changes it during grace (or in Gaming Mode)
+        check(tg.poll_and_save(), "BrightnessGate: change during grace/pause is saved");
+        check(read_file(state) == "200000 600000", "BrightnessGate: saved value follows the change");
+        auto infog = tg.restore();
+        check(infog && infog->raw == 200000 && read_file(dev / "brightness") == "200000",
+              "BrightnessGate: restore after user-won change does not clobber user value");
+    }
     std::filesystem::remove_all(root, ec);
 }
 

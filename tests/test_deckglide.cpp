@@ -2,10 +2,15 @@
 #include "../src/brightness.hpp"
 #include "../src/double_tap.hpp"
 #include "../src/pad_tracker.hpp"
+#include "../src/osk/mod_state.hpp"
+#include "../src/osk/pad_filter.hpp"
+#include "../src/osk/repeat_curve.hpp"
 #include "../src/osk/smart_bar.hpp"
+#include "../src/osk/gamescope_x11.hpp"
 #include "../src/osk/glide.hpp"
 #include "../src/config.hpp"
 #include "../src/osk_ipc.hpp"
+#include "../src/uinput_device.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -978,6 +983,268 @@ void test_config_hardening() {
 
 } // namespace
 
+
+void test_pr1_mmap_dictionary_zero_anon() {
+    using namespace deckglide::osk;
+    const std::filesystem::path tmp_bin = "/tmp/deckglide_test_words_" + std::to_string(::getpid()) + ".bin";
+    check(GlideEngine::compile_dictionary_file("data/words.txt", tmp_bin),
+          "PR1: compile_dictionary_file builds words.bin from data/words.txt");
+
+    GlideEngine eng;
+    check(eng.mmap_dictionary_file(tmp_bin), "PR1: mmap_dictionary_file maps words.bin");
+    check(eng.is_mmapped(), "PR1: GlideEngine reports is_mmapped() == true");
+    check(eng.word_count() > 9000, "PR1: mapped dictionary contains >9000 valid words");
+    check(eng.contains("keyboard") && eng.contains("steam") && !eng.contains("kyeboard"),
+          "PR1: O(log N) binary search contains() works on mmapped arena");
+    check(eng.auto_correct("kyeboard") == "keyboard",
+          "PR1: bitmask-pruned auto_correct resolves 'kyeboard' -> 'keyboard'");
+    auto prefs = eng.prefix_complete("stea", 3);
+    check(!prefs.empty() && prefs[0] == "steam",
+          "PR1: sorted-arena prefix_complete preserves top frequency rank");
+
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    auto keys = compute_layout(1280, 360, false, lp, rp, gx, gy, gw, gh);
+    eng.update_key_centers(keys);
+
+    // Construct an exact synthetic swipe across h -> e -> l -> l -> o
+    auto key_pt = [&](char c) -> Pt {
+        for (const auto& kr : keys) {
+            if (kr.def && kr.def->lower && kr.def->lower[0] == c && kr.def->lower[1] == '\0')
+                return {kr.x + kr.w * 0.5, kr.y + kr.h * 0.5};
+        }
+        return {};
+    };
+    std::vector<Pt> hello_path = {key_pt('h'), key_pt('e'), key_pt('l'), key_pt('o')};
+    auto m = eng.match(hello_path, 3);
+    check(!m.empty() && m[0] == "hello", "PR1: bucket-pruned match() resolves 'hello' path");
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_bin, ec);
+}
+
+
+void test_pr2_mod_latch_and_terminal_chords() {
+    using namespace deckglide::osk;
+    ModLatch m;
+    check(!m.is_active(), "PR2: ModLatch starts OFF");
+
+    m.on_keycap_tap(1000);
+    check(m.mode == ModMode::ONE_SHOT && m.is_active(), "PR2: single keycap tap latches ONE_SHOT");
+    m.on_key_emitted();
+    check(!m.is_active(), "PR2: ONE_SHOT clears after one emitted key");
+
+    m.on_keycap_tap(2000);
+    m.on_keycap_tap(2200);
+    check(m.is_locked(), "PR2: double tap <= 350ms enters LOCKED");
+    m.on_key_emitted();
+    m.on_key_emitted();
+    check(m.is_locked(), "PR2: LOCKED persists across multiple emitted keys");
+    m.on_keycap_tap(3000);
+    check(!m.is_active(), "PR2: tapping LOCKED modifier clears to OFF");
+
+    m.on_hw_press(4000);
+    check(m.is_held(), "PR2: L1 press enters HELD");
+    m.on_key_emitted();
+    check(m.is_held(), "PR2: L1 HELD persists after key 1");
+    m.on_key_emitted();
+    m.on_key_emitted();
+    check(m.is_held(), "PR2: L1 HELD persists after keys 2 & 3");
+    m.on_hw_release(4500);
+    check(!m.is_active(), "PR2: L1 release after chord drops cleanly to OFF");
+
+    m.on_hw_press(5000);
+    m.on_hw_release(5120);
+    check(m.mode == ModMode::ONE_SHOT, "PR2: L1 quick tap with no chord latches ONE_SHOT");
+    m.on_hw_press(5250);
+    m.on_hw_release(5340);
+    check(m.is_locked(), "PR2: L1 quick double-tap latches LOCKED (Caps Lock)");
+
+    TypedHistory h;
+    h.record_key(KEY_L, false, false);
+    h.record_key(KEY_S, false, false);
+    check(h.view() == "ls", "PR2: normal keys recorded");
+    h.record_key(KEY_R, false, true);
+    check(h.view() == "ls", "PR2: Ctrl+R does not append 'r' to TypedHistory");
+    h.record_key(KEY_C, false, true);
+    check(h.empty(), "PR2: Ctrl+C clears stale TypedHistory");
+
+    auto idle_bar = compute_idle_macro_bar();
+    check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
+          "PR2: idle macro bar exposes 6 symmetric terminal quick-pills");
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    compute_layout(1280, 360, true, lp, rp, gx, gy, gw, gh);
+    auto split_idle = compute_bar_rects(idle_bar, 1280, true, lp.x, lp.w, rp.x, rp.w);
+    check(split_idle.size() == 6 &&
+          split_idle[0].x >= lp.x && (split_idle[2].x + split_idle[2].w) <= (lp.x + lp.w) &&
+          split_idle[3].x >= rp.x && (split_idle[5].x + split_idle[5].w) <= (rp.x + rp.w),
+          "PR2: Split Mode distributes idle terminal pills across left and right panels");
+}
+
+
+void test_pr3_pad_filter_voronoi_and_smartbar_reach() {
+    using namespace deckglide::osk;
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    auto keys = compute_layout(1280, 360, false, lp, rp, gx, gy, gw, gh);
+
+    // 1. Both left and right trackpads comfortably reach center columns T/G/B and Y/H/N at overlap = 0.62
+    auto find_letter = [&](char c) -> const KeyRect* {
+        for (const auto& kr : keys) {
+            if (kr.def && kr.def->lower && kr.def->lower[0] == c && kr.def->lower[1] == '\0') return &kr;
+        }
+        return nullptr;
+    };
+    const KeyRect* key_t = find_letter('t');
+    const KeyRect* key_y = find_letter('y');
+    const KeyRect* key_g = find_letter('g');
+    const KeyRect* key_h = find_letter('h');
+    check(key_t && key_y && key_g && key_h, "PR3: located center keys T, Y, G, H");
+
+    PadHoverFilter lfilt, rfilt;
+    double l_max_x = 0, l_cy = 0, r_min_x = 0, r_cy = 0;
+    lfilt.update_raw(32767, 0);
+    lfilt.project(true, false, 1.85, 0.62, 360, lp, rp, gx, gw, l_max_x, l_cy);
+    rfilt.update_raw(-32767, 0);
+    rfilt.project(false, false, 1.85, 0.62, 360, lp, rp, gx, gw, r_min_x, r_cy);
+
+    check(l_max_x > (key_y->x + key_y->w * 0.5) && l_max_x > (key_h->x + key_h->w * 0.5),
+          "PR3: left pad reaches past Y/H center column");
+    check(r_min_x < (key_t->x + key_t->w * 0.5) && r_min_x < (key_g->x + key_g->w * 0.5),
+          "PR3: right pad reaches past T/G center column");
+
+    // 2. Top of trackpad reaches SmartBar pills (y ~ 8..36px)
+    PadHoverFilter top_filt;
+    double top_cx = 0, top_cy = 0;
+    top_filt.update_raw(0, 32767);
+    top_filt.project(true, false, 1.85, 0.62, 360, lp, rp, gx, gw, top_cx, top_cy);
+    auto idle_rects = compute_bar_rects(compute_idle_macro_bar(), 1280);
+    check(top_cy >= 8.0 && top_cy <= 36.0, "PR3: top of trackpad projects directly into SmartBar strip");
+    check(resolve_key_hover(keys, top_cx, top_cy, -1, gy) == -1,
+          "PR3: resolve_key_hover yields (-1) when cursor is inside SmartBar strip");
+
+    // 3. Voronoi gap snapping + sticky hysteresis prevents chatter in 6px inter-key trench
+    const double gap_mid_x = key_g->x + key_g->w + 3.0; // Dead center of 6px gap between G and H!
+    const double gap_mid_y = key_g->y + key_g->h * 0.5;
+    check(hit_test(keys, gap_mid_x, gap_mid_y) == -1, "PR3: legacy hit_test returns -1 in 6px trench");
+    int snapped = resolve_key_hover(keys, gap_mid_x, gap_mid_y, -1, gy);
+    check(snapped >= 0, "PR3: Voronoi resolve_key_hover snaps 6px trench to nearest key (never -1)");
+
+    // Simulate 500 frames of Gaussian capacitive sensor noise right on the G/H border
+    std::mt19937 rng(1337);
+    std::normal_distribution<double> noise(0.0, 24.0);
+    PadHoverFilter jitter_filt;
+    int hover_key = -1;
+    int flips = 0;
+    for (int f = 0; f < 500; ++f) {
+        int16_t rx = static_cast<int16_t>(std::clamp(std::lround(11500.0 + noise(rng)), -32767L, 32767L));
+        int16_t ry = static_cast<int16_t>(std::clamp(std::lround(0.0 + noise(rng)), -32767L, 32767L));
+        jitter_filt.update_raw(rx, ry);
+        double cx = 0, cy = 0;
+        jitter_filt.project(true, false, 1.85, 0.62, 360, lp, rp, gx, gw, cx, cy);
+        int next_key = resolve_key_hover(keys, cx, cy, hover_key, gy);
+        if (f > 0 && next_key != hover_key) ++flips;
+        hover_key = next_key;
+    }
+    check(hover_key >= 0 && flips == 0,
+          "PR3: 500 frames of capacitive border noise produce ZERO key-border chatter flips");
+}
+
+
+void test_pr4_compact_268px_ghost_and_autodock() {
+    using namespace deckglide::osk;
+    deckglide::Config def_cfg;
+    check(def_cfg.osk_height == 268, "PR4: default osk_height is compact 268px (33.5% of 800p)");
+    check(def_cfg.osk_opacity_mode == 0 && def_cfg.osk_auto_dock, "PR4: default opacity_mode=0 and auto_dock=true");
+
+    // Verify 268px compact layout keeps >= 42px tall keycaps and zero overlap with SmartBar
+    PanelRect lp{}, rp{};
+    double gx = 0, gy = 0, gw = 0, gh = 0;
+    auto keys = compute_layout(1280, 268, false, lp, rp, gx, gy, gw, gh);
+    auto bar = compute_bar_rects(compute_idle_macro_bar(), 1280, false, 0, 0, 0, 0, 268);
+    check(!keys.empty() && keys[0].h >= 41.5, "PR4: 268px layout preserves >= 42px tall keycaps");
+    check(!bar.empty() && (bar[0].y + bar[0].h) < gy,
+          "PR4: compact SmartBar pills (5..29px) never overlap Row 0 keys (y >= 34px)");
+
+    // Verify UinputDesktop virtual cursor auto-dock threshold
+    deckglide::UinputDesktop udev;
+    udev.set_estimated_cursor_y(320.0);
+    check(!udev.should_auto_dock_top(false, 0), "PR4: cursor in top half docks OSK at bottom");
+    udev.set_estimated_cursor_y(640.0);
+    check(!udev.should_auto_dock_top(true, 0), "PR4: exclusive solid mode stays docked at bottom (KWin pushes window)");
+    check(udev.should_auto_dock_top(false, 0), "PR4: non-exclusive overlay with low cursor auto-docks at top");
+    check(udev.should_auto_dock_top(true, 2), "PR4: Ghost wireframe mode with low cursor auto-docks at top");
+}
+
+
+void test_pr5_backspace_curve_and_grip_ipc() {
+    using namespace deckglide::osk;
+
+    // 1. Verify OskBtnBit exposes L3..R5 & QUICK_ACCESS without bit collisions
+    const uint32_t grips = deckglide::OSK_BTN_L3 | deckglide::OSK_BTN_R3 |
+                           deckglide::OSK_BTN_L4 | deckglide::OSK_BTN_R4 |
+                           deckglide::OSK_BTN_L5 | deckglide::OSK_BTN_R5 |
+                           deckglide::OSK_BTN_QUICK_ACCESS;
+    check(__builtin_popcount(grips) == 7, "PR5: all 7 grip/stick/QAC IPC bits are distinct");
+
+    // 2. Verify seed_initial blocks immediate backspace when X was held to summon OSK
+    BackspaceRepeater rep;
+    rep.seed_initial(true, 1000);
+    check(rep.update(true, 1050).emit == RepeatEmit::NONE, "PR5: wait_release blocks held X at summon");
+    check(rep.update(true, 1500).emit == RepeatEmit::NONE, "PR5: wait_release holds until physical release");
+    check(rep.update(false, 1520).emit == RepeatEmit::NONE, "PR5: release clears wait_release");
+
+    // 3. Verify 3-stage repeat escalation: initial -> 72ms -> 36ms -> WORD_DELETE (95ms)
+    auto s0 = rep.update(true, 2000);
+    check(s0.emit == RepeatEmit::CHAR_DELETE && s0.haptic_us == 650, "PR5: initial press emits CHAR_DELETE (650us)");
+    check(rep.update(true, 2310).emit == RepeatEmit::NONE, "PR5: silent before 320ms initial delay");
+    auto s1 = rep.update(true, 2320);
+    check(s1.emit == RepeatEmit::CHAR_DELETE && s1.haptic_us == 220, "PR5: stage 1 emits CHAR_DELETE (220us)");
+
+    int64_t t = 2320;
+    int stage2_seen = 0;
+    int stage3_words = 0;
+    for (int i = 0; i < 25; ++i) {
+        t += 100; // Advance past next scheduled tick
+        auto st = rep.update(true, t);
+        if (st.emit == RepeatEmit::CHAR_DELETE && st.haptic_us == 130) ++stage2_seen;
+        if (st.emit == RepeatEmit::WORD_DELETE) ++stage3_words;
+    }
+    check(stage2_seen == 14, "PR5: stage 2 emits 14 fast 36ms CHAR_DELETE ticks (steps 9..22)");
+    check(stage3_words >= 3, "PR5: stage 3 escalates long holds (>22 steps) to WORD_DELETE");
+}
+
+
+void test_pr6_gamescope_xcb_loader_and_steam_mode() {
+    using namespace deckglide::osk;
+
+    // 1. Live dlopen probe of libxcb.so.1 & libxcb-shape.so.0 runtime symbols
+    check(GamescopeX11Backend::probe_xcb_runtime(),
+          "PR6: GamescopeX11Backend resolves libxcb.so.1 + libxcb-shape.so.0 via dlopen");
+
+    // 2. Verify steam_mode & auto_pause_steam config compatibility
+    const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_steam_mode_" + std::to_string(::getpid()) + ".ini";
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\nsteam_mode = osk_only\n";
+    }
+    auto c1 = deckglide::load_config(tmp_cfg);
+    check(c1.steam_mode == "osk_only" && !c1.auto_pause_steam,
+          "PR6: steam_mode=osk_only configures Gaming Mode OSK coexistence");
+
+    {
+        std::ofstream out(tmp_cfg);
+        out << "[General]\nauto_pause_steam = false\n";
+    }
+    auto c2 = deckglide::load_config(tmp_cfg);
+    check(c2.steam_mode == "ignore" && !c2.auto_pause_steam,
+          "PR6: legacy auto_pause_steam=false maps cleanly to steam_mode=ignore");
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_cfg, ec);
+}
+
 int main() {
     test_bug1_stationary_noise_no_haptics();
     test_bug1_int16_min_clamp();
@@ -996,6 +1263,12 @@ int main() {
     test_double_tap_detector();
     test_hold_both_detector();
     test_config_hardening();
+    test_pr1_mmap_dictionary_zero_anon();
+    test_pr2_mod_latch_and_terminal_chords();
+    test_pr3_pad_filter_voronoi_and_smartbar_reach();
+    test_pr4_compact_268px_ghost_and_autodock();
+    test_pr5_backspace_curve_and_grip_ipc();
+    test_pr6_gamescope_xcb_loader_and_steam_mode();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

@@ -11,10 +11,11 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 
 namespace deckglide {
 
-inline constexpr const char* kDeckGlideVersion = "0.5.0";
+inline constexpr const char* kDeckGlideVersion = "0.6.0";
 
 struct ButtonBindings {
     ActionBinding dpad_up      = parse_action("KEY_UP");
@@ -41,6 +42,18 @@ struct ButtonBindings {
     ActionBinding lpad_press   = parse_action("BTN_MIDDLE");
     ActionBinding rpad_press   = parse_action("BTN_LEFT");
 };
+
+inline std::string builtin_osk_binary_path() {
+    if (const char* env_bin = std::getenv("DECKGLIDE_OSK_BIN"); env_bin && *env_bin) {
+        if (::access(env_bin, X_OK) == 0) return env_bin;
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        std::string p = std::string(home) + "/.local/bin/deckglide-osk";
+        if (::access(p.c_str(), X_OK) == 0) return p;
+    }
+    if (::access("./build/deckglide-osk", X_OK) == 0) return "./build/deckglide-osk";
+    return "/usr/bin/deckglide-osk";
+}
 
 struct Config {
     // Right trackpad pointer tuning
@@ -77,12 +90,16 @@ struct Config {
     bool   desktop_double_tap = true;
     int    desktop_double_tap_ms = 300;
     bool   auto_pause_steam   = true;
+    std::string steam_mode    = "yield"; // yield | osk_only | ignore
     int    mode_hold_ms       = 1200;   // Hold Menu to toggle Desktop <-> Gamepad mode
     std::string osk_backend   = "builtin"; // builtin | plasma | custom | none
-    int    osk_height         = 360;    // Built-in OSK height in pixels
+    int    osk_height         = 268;    // Compact 800p OSK height in pixels (220..600)
+    int    osk_opacity_mode   = 0;      // 0 = solid, 1 = translucent, 2 = wireframe ghost
+    bool   osk_auto_dock      = true;   // Auto-dock top when cursor is in bottom viewport & non-exclusive
     bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
+    double osk_pad_overlap    = 0.62;   // Dual-pad center overlap fraction (0.50..0.75)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
     bool   double_space_period = true;  // Double-tap Space within window inserts ". "
     int    double_space_ms     = 500;   // Double-tap Space window in ms (100..1000)
@@ -93,6 +110,8 @@ struct Config {
         "pkill -x deckglide-osk 2>/dev/null || true";
 
     ButtonBindings bind;
+
+    bool uses_builtin_osk() const { return osk_backend == "builtin"; }
 
     std::string effective_osk_command() const {
         if (osk_backend == "none") return {};
@@ -105,7 +124,7 @@ struct Config {
                    "qdbus6 org.kde.KWin /VirtualKeyboard org.kde.kwin.VirtualKeyboard.forceActivate; fi";
         }
         if (osk_backend == "custom") return osk_command;
-        // "builtin" (default)
+        // "builtin" (fallback shell string; daemon uses direct posix_spawn)
         return "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
     }
 
@@ -190,12 +209,16 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "desktop_double_tap = true\n"
         << "desktop_double_tap_ms = " << def.desktop_double_tap_ms << "\n"
         << "auto_pause_steam = true\n"
+        << "steam_mode = " << def.steam_mode << "   # yield (Desktop default) | osk_only (Gaming Mode OSK) | ignore\n"
         << "mode_hold_ms = " << def.mode_hold_ms << "\n"
         << "osk_backend = " << def.osk_backend << "   # builtin | plasma | custom | none\n"
         << "osk_height = " << def.osk_height << "\n"
+        << "osk_opacity_mode = " << def.osk_opacity_mode << "   # 0 = solid, 1 = translucent, 2 = ghost\n"
+        << "osk_auto_dock = " << (def.osk_auto_dock ? "true" : "false") << "\n"
         << "osk_exclusive_zone = true\n"
         << "osk_split = false\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
+        << "osk_pad_overlap = " << def.osk_pad_overlap << "\n"
         << "osk_auto_capitalize = " << (def.osk_auto_capitalize ? "true" : "false") << "\n"
         << "double_space_period = " << (def.double_space_period ? "true" : "false") << "\n"
         << "double_space_ms = " << def.double_space_ms << "\n"
@@ -314,7 +337,16 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, cfg.brightness_remember);
             else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, cfg.desktop_double_tap);
             else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = std::clamp(std::stoi(val), 150, 600);
-            else if (key == "auto_pause_steam")    cfg.auto_pause_steam    = parse_bool(val, cfg.auto_pause_steam);
+            else if (key == "auto_pause_steam") {
+                cfg.auto_pause_steam = parse_bool(val, cfg.auto_pause_steam);
+                if (!cfg.auto_pause_steam && cfg.steam_mode == "yield") cfg.steam_mode = "ignore";
+            }
+            else if (key == "steam_mode") {
+                if (val == "yield" || val == "osk_only" || val == "ignore") {
+                    cfg.steam_mode = val;
+                    cfg.auto_pause_steam = (val == "yield");
+                }
+            }
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = std::clamp(std::stoi(val), 300, 5000);
             else if (key == "osk_backend") {
                 if (val == "builtin" || val == "plasma" || val == "custom" || val == "none")
@@ -326,9 +358,12 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                 }
             }
             else if (key == "osk_height")          cfg.osk_height          = std::clamp(std::stoi(val), 220, 600);
+            else if (key == "osk_opacity_mode")    cfg.osk_opacity_mode    = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "osk_auto_dock")       cfg.osk_auto_dock       = parse_bool(val, cfg.osk_auto_dock);
             else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
             else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, cfg.osk_split);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);
+            else if (key == "osk_pad_overlap")     cfg.osk_pad_overlap     = parse_double(val, 0.50, 0.75, cfg.osk_pad_overlap);
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, cfg.osk_auto_capitalize);
             else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, cfg.double_space_period);
             else if (key == "double_space_ms")     cfg.double_space_ms     = std::clamp(std::stoi(val), 100, 1000);

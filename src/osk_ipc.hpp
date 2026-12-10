@@ -32,8 +32,15 @@ enum OskBtnBit : uint32_t {
     OSK_BTN_STEAM      = 1u << 14,
     OSK_BTN_LPAD_TOUCH = 1u << 15,
     OSK_BTN_RPAD_TOUCH = 1u << 16,
-    OSK_BTN_LPAD_PRESS = 1u << 17,
-    OSK_BTN_RPAD_PRESS = 1u << 18,
+    OSK_BTN_LPAD_PRESS   = 1u << 17,
+    OSK_BTN_RPAD_PRESS   = 1u << 18,
+    OSK_BTN_L3           = 1u << 19,
+    OSK_BTN_R3           = 1u << 20,
+    OSK_BTN_L4           = 1u << 21,
+    OSK_BTN_R4           = 1u << 22,
+    OSK_BTN_L5           = 1u << 23,
+    OSK_BTN_R5           = 1u << 24,
+    OSK_BTN_QUICK_ACCESS = 1u << 25,
 };
 
 struct OskInputFrame {
@@ -44,16 +51,25 @@ struct OskInputFrame {
     uint16_t lpad_force = 0, rpad_force = 0;
 };
 
+enum OskModFlag : uint8_t {
+    OSK_MOD_NONE  = 0u,
+    OSK_MOD_SHIFT = 1u << 0,
+    OSK_MOD_CTRL  = 1u << 1,
+    OSK_MOD_ALT   = 1u << 2,
+    OSK_MOD_RALT  = 1u << 3,
+    OSK_MOD_META  = 1u << 4,
+};
+
 enum class OskCmdType : uint8_t {
-    KEY_TAP = 1,
-    HAPTIC  = 2,
+    KEY_TAP     = 1,
+    HAPTIC      = 2,
     CLOSE       = 3,
     WORD_DELETE = 4,
 };
 
 struct OskCommand {
     OskCmdType type  = OskCmdType::CLOSE;
-    uint8_t    flags = 0; // bit 0 = shift
+    uint8_t    flags = 0; // Bitmask of OskModFlag
     uint16_t   code  = 0; // Linux KEY_* code, or haptic pad (0=Right, 1=Left)
     uint16_t   value = 0; // Haptic duration_us
 };

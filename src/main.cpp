@@ -89,6 +89,7 @@ void spawn_command(const std::string& cmd) {
 class OskLauncher {
 public:
     pid_t tracked_pid() const { return pid_; }
+    const std::string& spawned_canon() const { return spawned_canon_; }
 
     bool is_builtin_alive() {
         if (pid_ <= 0) return false;
@@ -186,6 +187,16 @@ public:
     // Kill the tracked builtin OSK regardless of the current backend setting
     // (backend hot-reload strand cleanup; close(cfg) with a non-builtin cfg
     // would only run the close command and leave pid_ alive).
+    std::string osk_basename_quoted() const {
+        std::string name = osk_basename();
+        std::string out = "'";
+        for (char ch : name) {
+            if (ch == '\'') out += "'\\''";
+            else out += ch;
+        }
+        return out + "'";
+    }
+
     std::string osk_basename() const {
         if (spawned_path_.empty()) return "deckglide-osk";
         const size_t slash = spawned_path_.find_last_of('/');
@@ -198,7 +209,7 @@ public:
             ::kill(pid_, SIGTERM);
             pid_ = -1;
         } else {
-            spawn_command("pkill -x " + osk_basename() + " 2>/dev/null || true");
+            spawn_command("pkill -x -- " + osk_basename_quoted() + " 2>/dev/null || true");
         }
     }
 
@@ -216,7 +227,7 @@ public:
             // by-name kill of the spawned basename (renamed copies included).
             std::string cmd = cfg.effective_osk_close_command();
             if (!cmd.empty()) spawn_command(cmd);
-            spawn_command("pkill -x " + osk_basename() + " 2>/dev/null || true");
+            spawn_command("pkill -x -- " + osk_basename_quoted() + " 2>/dev/null || true");
             return;
         }
         std::string cmd = cfg.effective_osk_close_command();
@@ -617,6 +628,26 @@ int main(int argc, char** argv) {
     // window must never overwrite the remembered brightness.
     auto capture_brightness_if_user_won = [&]() {
         if (!cfg.brightness_remember) return false;
+        if (bright_resume_pending) {
+            // A failed resume restore is awaiting retry: only a genuine user
+            // change since the pending baseline may be captured (and clears
+            // pending); anything else leaves saved value + pending intact.
+            auto cur = backlight.read_current();
+            if (!bright_pending_baseline && cur) {
+                bright_pending_baseline = cur; // seed-and-defer
+                return false;
+            }
+            if (bright_pending_baseline && cur && *cur != *bright_pending_baseline) {
+                const bool saved = backlight.poll_and_save();
+                if (saved) {
+                    bright_resume_pending = false;
+                    bright_resume_tries = 0;
+                    bright_pending_baseline.reset();
+                }
+                return saved;
+            }
+            return false;
+        }
         if (startup_restore_done || !backlight.load_saved()) return backlight.poll_and_save();
         return deckglide::brightness_user_won(bright_initial_current,
                                               backlight.read_current()) &&
@@ -748,6 +779,13 @@ int main(int argc, char** argv) {
             // A user brightness change made while a resume restore was pending
             // must win over the stale saved value (mirror periodic retry check).
             bool user_changed = false;
+            if (bright_resume_pending && !bright_pending_baseline) {
+                if (auto cur = backlight.read_current()) {
+                    bright_pending_baseline = cur; // seed now, defer restore one cycle
+                    last_bright_try = now;
+                    return;
+                }
+            }
             if (bright_resume_pending && bright_pending_baseline) {
                 auto cur = backlight.read_current();
                 user_changed = cur && *cur != *bright_pending_baseline;
@@ -950,9 +988,6 @@ int main(int argc, char** argv) {
                         // run full resume handling.
                         if (cfg.brightness_remember) {
                             if (capture_brightness_if_user_won()) bright_saved_during_pause = true;
-                            bright_resume_pending = false;
-                            bright_resume_tries = 0;
-                            bright_pending_baseline.reset();
                         }
                         handle_system_resume(now);
                     }
@@ -963,11 +998,6 @@ int main(int argc, char** argv) {
                     // poll gap (or a failed save) must still win over the restore.
                     if (cfg.brightness_remember && !suspend_restore_attempted) {
                         if (capture_brightness_if_user_won()) bright_saved_during_pause = true;
-                        // The pause-end capture is authoritative (user-won in Gaming
-                        // Mode): any pending resume restore is now moot.
-                        bright_resume_pending = false;
-                        bright_resume_tries = 0;
-                        bright_pending_baseline.reset();
                         auto cur = backlight.read_current();
                         if (bright_saved_at_pause && cur && *cur != bright_saved_at_pause->raw &&
                             deckglide::brightness_user_won(bright_initial_current, cur))
@@ -1107,7 +1137,24 @@ int main(int argc, char** argv) {
                 !osk_server.is_connected() && osk_server.poll_accept()) {
             const pid_t peer = osk_server.peer_pid();
             const pid_t tracked = osk_launcher.tracked_pid();
-            if (tracked > 0 && peer > 0 && peer != tracked) {
+            bool peer_ok = true;
+            if (tracked > 0) {
+                peer_ok = (peer == tracked); // fail-closed: unknown peer never matches
+            } else if (peer > 0 && !osk_launcher.spawned_canon().empty()) {
+                char exe_buf[4096];
+                const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
+                                              exe_buf, sizeof(exe_buf) - 1);
+                if (en > 0) {
+                    std::string exe(exe_buf, static_cast<size_t>(en));
+                    const std::string deleted_suffix = " (deleted)";
+                    if (exe.size() > deleted_suffix.size() &&
+                        exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
+                                    deleted_suffix) == 0)
+                        exe.resize(exe.size() - deleted_suffix.size());
+                    peer_ok = (exe == osk_launcher.spawned_canon());
+                }
+            }
+            if (!peer_ok) {
                 std::cerr << "[deckglide] rejecting OSK client pid " << peer
                           << " (tracked spawn pid " << tracked << ")\n";
                 osk_server.close_client();

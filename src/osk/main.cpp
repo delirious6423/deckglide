@@ -756,6 +756,7 @@ struct OskApp {
                 rebuild_layout();
                 return;
             case deckglide::osk::SpecialKey::CLOSE:
+                std::cerr << "[deckglide-osk] closing: Close key\n";
                 g_running = false;
                 return;
             case deckglide::osk::SpecialKey::NONE:
@@ -811,6 +812,8 @@ struct OskApp {
                         ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
             nav_wait_release = (nav_dir_x != 0 || nav_dir_y != 0);
             nav_next_repeat = now + std::chrono::milliseconds(300);
+            std::cerr << "[deckglide-osk] first frame buttons=0x" << std::hex << b
+                      << " rising=0x" << eff_rising << std::dec << "\n";
             first_frame = false;
             eff_rising = deckglide::first_frame_effective_rising(eff_rising, b);
         }
@@ -819,6 +822,8 @@ struct OskApp {
         // Close on B or Steam + X
         if (rising(deckglide::OSK_BTN_B) ||
             ((b & deckglide::OSK_BTN_STEAM) && rising(deckglide::OSK_BTN_X))) {
+            std::cerr << "[deckglide-osk] closing: B/Steam+X buttons=0x" << std::hex << b
+                      << " rising=0x" << eff_rising << std::dec << "\n";
             g_running = false;
             prev_btns = b;
             return;
@@ -1792,6 +1797,7 @@ void layer_configure(void* data, zwlr_layer_surface_v1* ls, uint32_t serial, uin
     app->rebuild_layout();
 }
 void layer_closed(void*, zwlr_layer_surface_v1*) {
+    std::cerr << "[deckglide-osk] closing: layer surface closed by compositor\n";
     g_running = false;
 }
 
@@ -1994,6 +2000,7 @@ int main(int argc, char** argv) {
             }
         } else {
             if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
+                std::cerr << "[deckglide-osk] closing: Wayland display HUP/ERR\n";
                 wl_display_cancel_read(app.display);
                 g_running = false;
                 break;

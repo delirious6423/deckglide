@@ -923,7 +923,7 @@ int main(int argc, char** argv) {
 
         // Opening window: OSK spawned but not yet connected. Buffer frames (no desktop
         // leak) and replay on connect; give up after 2s so a failed spawn cannot wedge.
-        if (osk_maybe_open && !opening_buffer && !osk_server.is_connected() &&
+        if (osk_maybe_open && !opening_buffer && !osk_server.is_connected() && !was_osk_connected &&
             (cfg.osk_backend == "builtin" || cfg.osk_backend == "custom")) {
             opening_buffer = true;
             opening_since = now;

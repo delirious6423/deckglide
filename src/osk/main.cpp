@@ -173,7 +173,7 @@ struct OskApp {
     bool split_mode = false;
     enum class OneHandSide { Off, Left, Right };
     OneHandSide one_hand = OneHandSide::Off;
-    int one_hand_w = 640, one_hand_h = 480;
+    int one_hand_w = 640, one_hand_h = 360;
     int full_height = 360; // configured full-width bar height (restored when one-hand off)
     bool one_hand_active() const { return one_hand != OneHandSide::Off; }
     double pad_dpi = 1.85;

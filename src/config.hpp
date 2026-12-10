@@ -100,7 +100,7 @@ struct Config {
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
     std::string osk_one_hand  = "off";  // off | left | right: compact one-sided panel (either pad maps whole panel)
     int    osk_one_hand_width  = 640;   // One-sided panel width px (480..1000)
-    int    osk_one_hand_height = 480;   // One-sided panel height px (360..760)
+    int    osk_one_hand_height = 360;   // One-sided panel height px (300..760); ~0.55x width like phone keyboards
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     double osk_pad_overlap    = 0.62;   // Dual-pad center overlap fraction (0.50..0.75)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
@@ -389,7 +389,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                 }
             }
             else if (key == "osk_one_hand_width")  cfg.osk_one_hand_width  = parse_int(val, 480, 1000, prev.osk_one_hand_width);
-            else if (key == "osk_one_hand_height") cfg.osk_one_hand_height = parse_int(val, 360, 760, prev.osk_one_hand_height);
+            else if (key == "osk_one_hand_height") cfg.osk_one_hand_height = parse_int(val, 300, 760, prev.osk_one_hand_height);
             else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, prev.osk_pad_dpi);
             else if (key == "osk_pad_overlap")     cfg.osk_pad_overlap     = parse_double(val, 0.50, 0.75, prev.osk_pad_overlap);
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, prev.osk_auto_capitalize);

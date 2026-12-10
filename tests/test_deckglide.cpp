@@ -985,6 +985,16 @@ void test_ipc_edge_drain() {
     check((rising & OSK_BTN_B) != 0, "IpcDrain: rapid rollover tap accumulated (B)");
     check((rising & OSK_BTN_LPAD_PRESS) != 0, "IpcDrain: pad press+release in one drain accumulated");
 
+    // Sequential frames API: order preserved, repeated taps each present.
+    {
+        OskInputFrame seq[8]{};
+        send(OSK_BTN_A); send(0); send(OSK_BTN_A); send(0);
+        int n = client.recv_drain_frames(seq, 8);
+        check(n == 4 && seq[0].buttons == OSK_BTN_A && seq[1].buttons == 0 &&
+              seq[2].buttons == OSK_BTN_A && seq[3].buttons == 0,
+              "IpcDrain: sequential frames preserve repeated taps in order");
+    }
+
     // Cap: 80 frames alternating; drain caps at 64, overflow counted, rest follows.
     for (int i = 0; i < 80; ++i) send((i % 2) ? 0u : static_cast<uint32_t>(OSK_BTN_A));
     uint32_t r1 = 0;

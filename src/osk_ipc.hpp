@@ -294,6 +294,34 @@ public:
         return got;
     }
 
+    // Drain up to max_frames queued frames in order for sequential processing.
+    // Returns count (>=0), or -1 if disconnected. Overflow counted like recv_drain.
+    int recv_drain_frames(OskInputFrame* out, int max_frames) {
+        if (fd_ < 0 || max_frames <= 0) return fd_ < 0 ? -1 : 0;
+        int nframes = 0;
+        while (nframes < max_frames) {
+            OskInputFrame tmp{};
+            ssize_t n = ::recv(fd_, &tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (n == static_cast<ssize_t>(sizeof(tmp))) {
+                last_buttons_ = tmp.buttons;
+                out[nframes++] = tmp;
+            } else if (n == 0) {
+                disconnect();
+                return -1;
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                disconnect();
+                return -1;
+            }
+        }
+        if (nframes >= max_frames) {
+            pollfd pfd{fd_, POLLIN, 0};
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) ++overflow_drains_;
+        }
+        return nframes;
+    }
+
     // Back-compat wrapper (levels only; prefer recv_drain so taps are not lost).
     int recv_latest(OskInputFrame& out) {
         uint32_t rising = 0;

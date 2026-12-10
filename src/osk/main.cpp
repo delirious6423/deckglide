@@ -2010,11 +2010,12 @@ int main(int argc, char** argv) {
         }
 
         if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            deckglide::OskInputFrame frm{};
-            uint32_t rising_edges = 0;
-            int rc = app.ipc.recv_drain(frm, rising_edges);
+            // Process queued frames sequentially so repeated taps in one drain all register.
+            deckglide::OskInputFrame frames[64]{};
+            int rc = app.ipc.recv_drain_frames(frames, 64);
             if (rc > 0) {
-                app.handle_ipc_frame(frm, rising_edges);
+                for (int i = 0; i < rc && g_running; ++i)
+                    app.handle_ipc_frame(frames[i]);
                 if (app.ipc.overflow_drains() != last_overflow_logged) {
                     last_overflow_logged = app.ipc.overflow_drains();
                     std::cerr << "[deckglide-osk] IPC drain capped (overflow drains="

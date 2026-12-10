@@ -82,7 +82,6 @@ struct Config {
     int    haptics_move_us     = 180;
     int    haptics_scroll_us   = 260;
     double haptics_move_step   = 24.0;
-    double haptics_scroll_step = 18.0;
 
     // Steam auto-yield & OSK settings
     int    config_version = 2;
@@ -209,7 +208,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "haptics_move_us = " << def.haptics_move_us << "\n"
         << "haptics_scroll_us = " << def.haptics_scroll_us << "\n"
         << "haptics_move_step = " << def.haptics_move_step << "\n"
-        << "haptics_scroll_step = " << def.haptics_scroll_step << "\n\n"
+        << "\n"
         << "[General]\n"
         << "config_version = 2\n"
         << "brightness_remember = true\n"
@@ -277,6 +276,9 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
     std::ifstream in(path);
     std::string line;
     int file_version = -1; // -1 = absent
+    bool seen_auto_pause = false, seen_steam_mode = false;
+    bool file_auto_pause = false;
+    std::string file_steam_mode;
     while (std::getline(in, line)) {
         // Key-aware comment stripping: '#' starts a comment unless this line's key is
         // osk_command/osk_close_command or its value starts with cmd: (case-insensitive).
@@ -351,22 +353,20 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "haptics_move_us")     cfg.haptics_move_us     = parse_int(val, 0, 10000, prev.haptics_move_us);
             else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = parse_int(val, 0, 10000, prev.haptics_scroll_us);
             else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, prev.haptics_move_step);
-            else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, prev.haptics_scroll_step);
             else if (key == "config_version")      { file_version = std::clamp(std::stoi(val), 0, 99); cfg.config_version = file_version; }
             else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, prev.brightness_remember);
             else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, prev.desktop_double_tap);
             else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = parse_int(val, 150, 600, prev.desktop_double_tap_ms);
             else if (key == "auto_pause_steam") {
-                cfg.auto_pause_steam = parse_bool(val, prev.auto_pause_steam);
-                if (!cfg.auto_pause_steam && cfg.steam_mode == "yield") cfg.steam_mode = "ignore";
+                seen_auto_pause = true;
+                file_auto_pause = parse_bool(val, prev.auto_pause_steam);
             }
             else if (key == "steam_mode") {
-                if (val == "yield" || val == "osk_only" || val == "ignore") {
-                    cfg.steam_mode = val;
-                    cfg.auto_pause_steam = (val == "yield");
-                }
+                seen_steam_mode = true;
+                file_steam_mode = val;
             }
-            else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = parse_int(val, 300, 5000, prev.mode_hold_ms);            else if (key == "osk_backend") {
+            else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = parse_int(val, 300, 5000, prev.mode_hold_ms);
+            else if (key == "osk_backend") {
                 if (val == "builtin" || val == "plasma" || val == "custom" || val == "none")
                     cfg.osk_backend = val;
                 else {
@@ -423,6 +423,22 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
         } catch (...) {
             std::cerr << "[deckglide] ignoring invalid config value for " << key << "\n";
         }
+    }
+    // steam_mode/auto_pause_steam coupling: steam_mode (when present) is authoritative
+    // regardless of file order; invalid steam_mode retains previous with a warning.
+    if (seen_steam_mode) {
+        if (file_steam_mode == "yield" || file_steam_mode == "osk_only" || file_steam_mode == "ignore") {
+            cfg.steam_mode = file_steam_mode;
+            cfg.auto_pause_steam = (file_steam_mode == "yield");
+        } else {
+            std::cerr << "[deckglide] WARNING: invalid steam_mode '" << file_steam_mode
+                      << "' — keeping previous value '" << prev.steam_mode << "'\n";
+            cfg.steam_mode = prev.steam_mode;
+            cfg.auto_pause_steam = prev.auto_pause_steam;
+        }
+    } else if (seen_auto_pause) {
+        cfg.auto_pause_steam = file_auto_pause;
+        if (!file_auto_pause && cfg.steam_mode == "yield") cfg.steam_mode = "ignore";
     }
     // Migration (never auto-edit user config): old/absent version loads values as-is,
     // with ONE warning listing back-button keys still at pre-stock defaults.

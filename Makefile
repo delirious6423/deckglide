@@ -71,7 +71,8 @@ dist: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 	cp data/words.txt $$STAGE/words.txt; \
 	cp -r data/kwin/deckglide-virtual-desktops $$STAGE/kwin/; \
 	cp scripts/install.sh scripts/uninstall.sh $$STAGE/; \
-	for f in deckglide deckglide-osk words.bin deckglide.service words.txt install.sh uninstall.sh \
+	cp LICENSE NOTICE $$STAGE/; \
+	for f in deckglide deckglide-osk words.bin deckglide.service words.txt install.sh uninstall.sh LICENSE NOTICE \
 	         kwin/deckglide-virtual-desktops/contents/code/main.js \
 	         kwin/deckglide-virtual-desktops/metadata.json; do \
 		test -f $$STAGE/$$f || { echo "dist: missing $$STAGE/$$f" >&2; exit 1; }; \

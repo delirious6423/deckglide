@@ -2,7 +2,7 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
-## [0.6.0] - Unreleased
+## [v0.6.0] - 2026-12-10
 
 ### Added
 - **Virtual desktops via double-tap** (`desktop_double_tap`, on by default): clean
@@ -35,7 +35,7 @@ All notable changes to **DeckGlide** are documented in this file.
   listing any of the six keys still at pre-stock values plus a paste-in snippet.
   New configs write `config_version = 2`.
 - **Single version source** (`kDeckGlideVersion` in `src/config.hpp`), bumped to
-  0.5.0; Makefile derives the dist version from it.
+  0.6.0; Makefile derives the dist version from it.
 - **README corrections**: memory figure scoped to the daemon (OSK is on-demand),
   "zero dependencies" scoped to the daemon (OSK needs wayland-client + cairo;
   runtime shells out to `qdbus6`/`pkill`/`grep`), Gamepad Mode documented as
@@ -75,7 +75,7 @@ All notable changes to **DeckGlide** are documented in this file.
   cursor snaps to the thumb on press so fast sequential taps don't register the
   previous key. On-device harness: startup trials 0/20 → 20/20, burst taps
   1/10 → 10/10 (pre-fix vs post-fix).
-- **SmartBar touch targets**: pills are now 40px tall (non-compact heights) with
+- **SmartBar touch targets**: pills are now 40px tall at non-compact heights (the default 268px compact viewport keeps 24px pills) with
   hit tolerance into the gap above the number row, so finger taps stop falling
   through to the number row.
 - **Daemon/OSK review fixes**: OSK-close chord seeding, brightness repeat-gate
@@ -85,10 +85,19 @@ All notable changes to **DeckGlide** are documented in this file.
   retain-previous on hot-reload.
 
 ### Known limitations
-- Brightness restore after cold boot uses KDE ScreenBrightness when available
-  (falling back to sysfs / steamos-priv-write) so the taskbar widget stays in sync.
-- OSK input reliability, one-sided OSK mode, and rapid-typing fixes
-  land in the follow-up PR as part of this same 0.6.0 release (see PR description).
+- OSK commands are unacknowledged at the protocol level (no ACK/sequence
+  redesign): a dropped `KEY_TAP` loses that keystroke, though typed history is
+  now recorded only on accepted sends so SmartBar state stays consistent.
+- Plasma-backend OSK toggle tracking is heuristic; builtin is the tested default.
+- A tap whose press lands in the very first frame(s) after OSK open counts as
+  held-at-open (inherent ambiguity; the daemon streams continuously thereafter).
+- One-sided panel sizing applies to the Wayland backend; the Gamescope/X11
+  presenter keeps its full-width strip.
+- The dead `haptics_scroll_step` config key was removed (it was a no-op);
+  existing configs containing it are unaffected (the key is ignored).
+- L1 double-tap-to-Caps-Lock does not engage while auto-capitalise is actively
+  suppressing shift at a sentence start (upstream ModLatch interaction);
+  tap-hold Shift or disabling `osk_auto_capitalize` works around it.
 
 ---
 

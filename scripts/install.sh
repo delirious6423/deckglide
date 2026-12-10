@@ -64,7 +64,8 @@ if [ "$INSTALL_OSK" -eq 1 ]; then
 else
     # Mirror --no-vd-script: remove stale OSK binary/wordlist on reinstall.
     rm -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
-    rm -f "$HOME/.local/share/deckglide/words.txt"
+    rm -f "$HOME/.local/share/deckglide/words.txt" "$HOME/.local/share/deckglide/words.bin"
+    rm -f "$HOME/.cache/deckglide/words.bin"
 fi
 
 VD_SRC=""
@@ -103,6 +104,7 @@ if [ "$INSTALL_VD" -eq 1 ]; then
 else
     kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true
     rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
+    rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
     qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
 fi
 

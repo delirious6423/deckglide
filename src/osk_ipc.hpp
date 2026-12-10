@@ -198,6 +198,7 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
+        last_buttons_ = 0;
     }
 
     int fd() const { return fd_; }
@@ -224,16 +225,24 @@ public:
         return false;
     }
 
-    // Drains to latest input frame. Returns 1 if new frame received, 0 if none, -1 if disconnected.
-    int recv_latest(OskInputFrame& out) {
+    // Edge-accumulating drain: returns latest LEVELS in `out` plus the OR of rising
+    // edges across ALL queued frames consumed (so a tap contained in intermediate
+    // frames registers exactly once). Caps frames per drain; leftovers stay queued.
+    // Returns 1 if a frame was received, 0 if none, -1 if disconnected.
+    int recv_drain(OskInputFrame& out, uint32_t& rising_edges, int max_frames = 64) {
+        rising_edges = 0;
         if (fd_ < 0) return -1;
         int got = 0;
+        int nframes = 0;
         OskInputFrame tmp{};
-        for (;;) {
+        while (nframes < max_frames) {
             ssize_t n = ::recv(fd_, &tmp, sizeof(tmp), MSG_DONTWAIT);
             if (n == static_cast<ssize_t>(sizeof(tmp))) {
+                rising_edges |= (tmp.buttons & ~last_buttons_);
+                last_buttons_ = tmp.buttons;
                 out = tmp;
                 got = 1;
+                ++nframes;
             } else if (n == 0) {
                 disconnect();
                 return -1;
@@ -244,11 +253,33 @@ public:
                 return -1;
             }
         }
+        if (nframes >= max_frames) {
+            pollfd pfd{fd_, POLLIN, 0};
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) ++overflow_drains_;
+        }
         return got;
     }
 
+    // Back-compat wrapper (levels only; prefer recv_drain so taps are not lost).
+    int recv_latest(OskInputFrame& out) {
+        uint32_t rising = 0;
+        return recv_drain(out, rising);
+    }
+
+    int overflow_drains() const { return overflow_drains_; }
+    void reset_edge_state() { last_buttons_ = 0; }
+
 private:
     int fd_ = -1;
+    uint32_t last_buttons_ = 0;
+    int overflow_drains_ = 0;
 };
+
+// First-frame consumption: bits still held in the latest (seed) levels are treated
+// as held-at-open and masked; a tap that rose+ fell inside the drain (level now up)
+// is preserved and fires exactly once.
+inline uint32_t first_frame_effective_rising(uint32_t accumulated, uint32_t latest_levels) {
+    return accumulated & ~latest_levels;
+}
 
 } // namespace deckglide

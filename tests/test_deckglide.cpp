@@ -915,6 +915,64 @@ void test_hold_both_detector() {
     }
 }
 
+void test_ipc_edge_drain() {
+    using namespace deckglide;
+    // Pure first-frame masking: held-at-open masked, completed tap preserved.
+    check(first_frame_effective_rising(OSK_BTN_A, 0) == OSK_BTN_A,
+          "IpcDrain: first-frame completed tap (level up) preserved");
+    check(first_frame_effective_rising(OSK_BTN_X, OSK_BTN_X) == 0,
+          "IpcDrain: first-frame held-at-open button masked");
+    check((first_frame_effective_rising(OSK_BTN_A | OSK_BTN_X, OSK_BTN_X) == OSK_BTN_A),
+          "IpcDrain: first-frame tap fires while held opening button masked");
+
+    const char* prev_xdg = std::getenv("XDG_RUNTIME_DIR");
+    const std::string saved_xdg = prev_xdg ? prev_xdg : "";
+    const std::filesystem::path ipc_dir =
+        "/tmp/deckglide_test_drain_" + std::to_string(::getpid());
+    std::error_code ec;
+    std::filesystem::create_directories(ipc_dir, ec);
+    ::setenv("XDG_RUNTIME_DIR", ipc_dir.c_str(), 1);
+    OskServer server;
+    OskClient client;
+    check(server.start() && client.connect_daemon() && server.poll_accept(),
+          "IpcDrain: socket setup");
+    auto send = [&](uint32_t btns) {
+        OskInputFrame f{};
+        f.buttons = btns;
+        server.send_frame(f);
+    };
+    // Tap fully inside intermediate queued frames: A down/up, B down/up, A down/up.
+    send(0);
+    send(OSK_BTN_A);
+    send(0);
+    send(OSK_BTN_B);
+    send(0);
+    send(OSK_BTN_A);
+    send(OSK_BTN_LPAD_PRESS | OSK_BTN_LPAD_TOUCH);
+    send(0);
+    OskInputFrame out{};
+    uint32_t rising = 0;
+    int rc = client.recv_drain(out, rising);
+    check(rc == 1 && out.buttons == 0, "IpcDrain: latest levels returned");
+    check((rising & OSK_BTN_A) != 0, "IpcDrain: tap in intermediate frames accumulated (A)");
+    check((rising & OSK_BTN_B) != 0, "IpcDrain: rapid rollover tap accumulated (B)");
+    check((rising & OSK_BTN_LPAD_PRESS) != 0, "IpcDrain: pad press+release in one drain accumulated");
+
+    // Cap: 80 frames alternating; drain caps at 64, overflow counted, rest follows.
+    for (int i = 0; i < 80; ++i) send((i % 2) ? 0u : static_cast<uint32_t>(OSK_BTN_A));
+    uint32_t r1 = 0;
+    check(client.recv_drain(out, r1) == 1 && (r1 & OSK_BTN_A), "IpcDrain: capped drain still accumulates");
+    check(client.overflow_drains() >= 1, "IpcDrain: overflow counted when cap hit with frames pending");
+    uint32_t r2 = 0;
+    check(client.recv_drain(out, r2) == 1, "IpcDrain: leftover frames delivered next drain");
+
+    client.disconnect();
+    server.close_all();
+    if (prev_xdg) ::setenv("XDG_RUNTIME_DIR", saved_xdg.c_str(), 1);
+    else ::unsetenv("XDG_RUNTIME_DIR");
+    std::filesystem::remove_all(ipc_dir, ec);
+}
+
 void test_config_hardening() {
     const std::filesystem::path tmp_cfg =
         "/tmp/deckglide_test_cfghard_" + std::to_string(::getpid()) + ".ini";
@@ -1269,6 +1327,7 @@ int main() {
     test_pr4_compact_268px_ghost_and_autodock();
     test_pr5_backspace_curve_and_grip_ipc();
     test_pr6_gamescope_xcb_loader_and_steam_mode();
+    test_ipc_edge_drain();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

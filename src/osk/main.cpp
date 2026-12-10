@@ -788,12 +788,14 @@ struct OskApp {
         refresh_smart_bar();
     }
 
-    void handle_ipc_frame(const deckglide::OskInputFrame& frm) {
+    void handle_ipc_frame(const deckglide::OskInputFrame& frm, uint32_t accumulated_rising = 0) {
         const auto now = Clock::now();
         const uint32_t b = frm.buttons;
+        uint32_t eff_rising = accumulated_rising | (b & ~prev_btns);
         if (first_frame) {
-            // Sync initial held buttons AND seed level-based repeat states (Backspace on X,
-            // D-pad/stick navigation) so buttons already held at open only act after release + fresh press.
+            // Seed from latest levels so held-at-open buttons need release + fresh press,
+            // but do NOT eat a rise+fall that occurred after connect in this drain:
+            // bits still held in b are masked, completed taps survive in eff_rising.
             prev_btns = b;
             bs_repeater.seed_initial((b & deckglide::OSK_BTN_X) != 0, now_ms_of(now));
             nav_dir_x = ((b & deckglide::OSK_BTN_DPAD_RIGHT) || frm.lstick_x >  14000 ? 1 : 0) -
@@ -803,9 +805,9 @@ struct OskApp {
             nav_wait_release = (nav_dir_x != 0 || nav_dir_y != 0);
             nav_next_repeat = now + std::chrono::milliseconds(300);
             first_frame = false;
-            return;
+            eff_rising = deckglide::first_frame_effective_rising(eff_rising, b);
         }
-        auto rising = [&](uint32_t bit) { return (b & bit) && !(prev_btns & bit); };
+        auto rising = [&](uint32_t bit) { return (eff_rising & bit) != 0; };
 
         // Close on B or Steam + X
         if (rising(deckglide::OSK_BTN_B) ||
@@ -1893,6 +1895,7 @@ int main(int argc, char** argv) {
 
     const int disp_fd = app.use_x11 ? app.x11_backend.fd() : wl_display_get_fd(app.display);
     std::vector<deckglide::osk::GamescopeX11Backend::PointerEvent> x11_evs;
+    int last_overflow_logged = 0;
     while (g_running) {
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
@@ -1986,9 +1989,15 @@ int main(int argc, char** argv) {
 
         if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             deckglide::OskInputFrame frm{};
-            int rc = app.ipc.recv_latest(frm);
+            uint32_t rising_edges = 0;
+            int rc = app.ipc.recv_drain(frm, rising_edges);
             if (rc > 0) {
-                app.handle_ipc_frame(frm);
+                app.handle_ipc_frame(frm, rising_edges);
+                if (app.ipc.overflow_drains() != last_overflow_logged) {
+                    last_overflow_logged = app.ipc.overflow_drains();
+                    std::cerr << "[deckglide-osk] IPC drain capped (overflow drains="
+                              << last_overflow_logged << ")\n";
+                }
             } else if (rc < 0) {
                 g_running = false;
             }

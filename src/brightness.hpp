@@ -9,6 +9,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -146,6 +147,10 @@ private:
     }
 
     bool write_brightness(long long value) {
+        // Prefer KDE ScreenBrightness so PowerDevil's cached property (taskbar
+        // widget) stays in sync; direct sysfs writes bypass it and leave the
+        // widget showing a stale percentage.
+        if (try_screen_brightness(value)) return true;
         {
             std::ofstream out(device_path() / "brightness");
             if (out) {
@@ -159,6 +164,31 @@ private:
         // to that same polkit helper (allow-any, no prompt) which also chgrp/chmods.
         if (try_priv_write(value)) return true;
         log_hw_fail();
+        return false;
+    }
+
+    bool try_screen_brightness(long long value) {
+        if (base_path_ != "/sys/class/backlight" || device_name_.empty()) return false;
+        auto mx = read_max();
+        if (!mx || *mx <= 0) return false;
+        const long long pct = (value * 10000 + *mx / 2) / *mx;
+        const std::string cmd =
+            "timeout 3 busctl --user call org.kde.ScreenBrightness "
+            "/org/kde/ScreenBrightness/display0 org.kde.ScreenBrightness.Display "
+            "SetBrightness iu " +
+            std::to_string(pct) + " 0 2>/dev/null";
+        FILE* pipe = ::popen(cmd.c_str(), "r");
+        if (!pipe) return false;
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), pipe)) {
+        }
+        (void)::pclose(pipe);
+        const long long tol = std::max<long long>(1, *mx / 200);
+        for (int i = 0; i < 10; ++i) {
+            auto now = read_long(device_path() / "brightness");
+            if (now && std::llabs(*now - value) <= tol) return true;
+            ::usleep(50 * 1000);
+        }
         return false;
     }
 

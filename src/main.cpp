@@ -216,20 +216,19 @@ public:
     void close(const deckglide::Config& cfg) {
         // A tracked builtin pid is ours to kill regardless of backend: a
         // hot-reload to none/plasma/custom must not strand it.
-        if (is_builtin_alive()) {
-            ::kill(pid_, SIGTERM);
-            pid_ = -1;
-            return;
-        }
+        const std::string quoted_name = osk_basename_quoted(); // snapshot before clears
+        const bool was_alive = is_builtin_alive();
+        if (was_alive) ::kill(pid_, SIGTERM);
         pid_ = -1;
         spawned_path_.clear();
         spawned_canon_.clear();
+        if (was_alive) return;
         if (cfg.uses_builtin_osk()) {
-            // Fallback-spawned (no tracked pid): configured close command, else
+            // Fallback-spawned (no tracked pid): configured close command plus
             // by-name kill of the spawned basename (renamed copies included).
             std::string cmd = cfg.effective_osk_close_command();
             if (!cmd.empty()) spawn_command(cmd);
-            spawn_command("pkill -x -- " + osk_basename_quoted() + " 2>/dev/null || true");
+            spawn_command("pkill -x -- " + quoted_name + " 2>/dev/null || true");
             return;
         }
         std::string cmd = cfg.effective_osk_close_command();
@@ -602,6 +601,7 @@ int main(int argc, char** argv) {
     Clock::time_point last_bright_try{};
     Clock::time_point bright_grace_since = loop_start; // (re)starts on brightness_remember enable
     bool bright_resume_pending = false; // resume restore failed; poll-save must not overwrite saved value
+    bool bright_seeded_this_tick_ = false; // helper seeded the pending baseline this tick (defer restore)
     int bright_resume_tries = 0;        // exponential backoff for the resume retry
     std::optional<long long> bright_pending_baseline; // panel value when pending began (user-change detect)
     bool need_hid_frame_sync = true;    // resync edges/chords from first frame after HID (re)open
@@ -641,23 +641,21 @@ int main(int argc, char** argv) {
                     // Panel changed since boot while baseline was unreadable:
                     // this is a user change, not the firmware default. Adopt it.
                     const bool saved = backlight.poll_and_save();
-                    if (saved) {
-                        bright_resume_pending = false;
-                        bright_resume_tries = 0;
-                    }
-                    return saved;
+                    bright_resume_pending = false; // panel protection first; poll retries persistence
+                    bright_resume_tries = 0;
+                    bright_pending_baseline.reset();
+                    return saved || (backlight.load_saved() && backlight.load_saved()->raw == *cur);
                 }
                 bright_pending_baseline = cur; // seed-and-defer
+                bright_seeded_this_tick_ = true;
                 return false;
             }
             if (bright_pending_baseline && cur && *cur != *bright_pending_baseline) {
                 const bool saved = backlight.poll_and_save();
-                if (saved) {
-                    bright_resume_pending = false;
-                    bright_resume_tries = 0;
-                    bright_pending_baseline.reset();
-                }
-                return saved;
+                bright_resume_pending = false;
+                bright_resume_tries = 0;
+                bright_pending_baseline.reset();
+                return saved || (backlight.load_saved() && backlight.load_saved()->raw == *cur);
             }
             return false;
         }
@@ -788,6 +786,10 @@ int main(int argc, char** argv) {
         }
         reset_all_inputs();
         need_hid_frame_sync = true; // resync from first post-resume frame, not stale pre-suspend st
+        if (bright_seeded_this_tick_) {
+            bright_seeded_this_tick_ = false;
+            return; // helper seeded the baseline this tick: defer restore one cycle
+        }
         if (!paused_for_steam && cfg.brightness_remember && startup_restore_done) {
             // A user brightness change made while a resume restore was pending
             // must win over the stale saved value (mirror periodic retry check).
@@ -1036,7 +1038,9 @@ int main(int argc, char** argv) {
                             bright_saved_during_pause = true;
                     }
                     // Never overwrite a value saved during the pause (Gaming Mode change wins).
-                    if (bright_saved_during_pause) {
+                    if (bright_seeded_this_tick_) {
+                        bright_seeded_this_tick_ = false; // defer: pending retry re-checks next cycle
+                    } else if (bright_saved_during_pause) {
                         startup_restore_done = true;
                     } else if (!suspend_restore_attempted && !startup_restore_done) {
                         if (cfg.brightness_remember && do_brightness_restore())
@@ -1174,9 +1178,10 @@ int main(int argc, char** argv) {
             bool peer_ok = true;
             if (tracked_pre > 0) {
                 peer_ok = tracked_alive && peer == tracked_pre; // fail-closed, generation-checked
-            } else if (osk_launcher.spawned_canon().empty()) {
-                // Untracked spawn (custom/fallback with no canon recorded):
-                // require the genuine deckglide-osk binary basename.
+            } else if (osk_launcher.spawned_canon().empty() && cfg.osk_backend == "builtin") {
+                // Untracked builtin spawn: require the genuine binary basename.
+                // (Custom-backend peers are accepted in the expected window;
+                // their command is user-configured by definition.)
                 peer_ok = false;
                 if (peer > 0) {
                     char exe_buf[4096];

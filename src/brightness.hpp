@@ -174,7 +174,15 @@ private:
                                 std::to_string(value) + " 2>/dev/null";
         FILE* pipe = ::popen(cmd.c_str(), "r");
         if (!pipe) return false;
-        return ::pclose(pipe) == 0;
+        // Drain stdout until EOF: closing the read end early gives the helper
+        // SIGPIPE on its first printf (set -e/pipefail kills it before committing).
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), pipe)) {
+        }
+        (void)::pclose(pipe);
+        // Verify by reading back (pclose status is unreliable under SA_NOCLDWAIT).
+        auto now = read_long(device_path() / "brightness");
+        return now && *now == value;
     }
 
     bool write_state(long long raw, long long mx) {

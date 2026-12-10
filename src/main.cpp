@@ -332,14 +332,27 @@ int run_doctor() {
         }
         if (!any) fail("hidraw device", "no /dev/hidraw* found; connect the Steam Deck controller / check the kernel hid driver");
         else if (!accessible) fail("hidraw permissions", "no readable+writable /dev/hidraw*; SteamOS normally grants deck access — check udev rules/permissions");
-        else pass("hidraw device", "readable+writable /dev/hidraw* present");
+        else {
+            // Verify a Steam Deck controller (VID 28de PID 1205) is among hid devices.
+            bool deck_found = false;
+            std::error_code ec2;
+            for (const auto& e : std::filesystem::directory_iterator("/sys/bus/hid/devices", ec2)) {
+                const std::string n = e.path().filename().string();
+                if (n.find(":28DE:1205") != std::string::npos || n.find(":28de:1205") != std::string::npos)
+                    deck_found = true;
+            }
+            if (deck_found) pass("hidraw device", "Steam Deck controller (28de:1205) present and accessible");
+            else fail("hidraw device identity", "no Steam Deck controller (28de:1205) in /sys/bus/hid/devices; daemon needs that specific device");
+        }
     }
     // uinput
     if (::access("/dev/uinput", W_OK) == 0) pass("uinput", "/dev/uinput writable");
     else fail("uinput", "/dev/uinput not writable; ensure the uinput kernel module is loaded and permissions allow deck");
 
     const auto cfg_path = deckglide::default_config_path();
-    deckglide::Config cfg = deckglide::load_config(cfg_path);
+    // Read-only: don't let load_config create a default file as a side effect.
+    deckglide::Config cfg = (!cfg_path.empty() && std::filesystem::exists(cfg_path))
+        ? deckglide::load_config(cfg_path) : deckglide::Config{};
     std::cout << "[INFO] config: " << (cfg_path.empty() ? "(none)" : cfg_path.string())
               << " (config_version=" << cfg.config_version
               << ", osk_backend=" << cfg.osk_backend << ")\n";
@@ -373,18 +386,22 @@ int run_doctor() {
             ".local/share/kwin/scripts/deckglide-virtual-desktops/contents/code/main.js";
         if (std::filesystem::exists(script)) pass("KWin script installed", script.string());
         else fail("KWin script installed", "script missing; re-run install.sh or set desktop_double_tap = false");
+        const bool have_kread = !capture_command("command -v kreadconfig6").empty();
+        const bool have_qdbus = !capture_command("command -v qdbus6").empty();
         const std::string enabled =
             capture_command("kreadconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled");
-        if (enabled.find("true") != std::string::npos) pass("KWin script enabled", "kwinrc Plugins flag is true");
+        if (!have_kread) warn("KWin script enabled", "kreadconfig6 not found — cannot verify");
+        else if (enabled.find("true") != std::string::npos) pass("KWin script enabled", "kwinrc Plugins flag is true");
         else fail("KWin script enabled", "enable via install.sh (kwriteconfig6 + KWin reconfigure) or run: deckglide --doctor after reinstall");
         const std::string names = capture_command(
             "qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames");
-        bool names_ok = true;
+        bool names_ok = have_qdbus;
         for (const char* n : {"DeckGlide: Next Desktop", "DeckGlide: Previous Desktop",
                               "DeckGlide: Remove Current Desktop"}) {
             if (names.find(n) == std::string::npos) names_ok = false;
         }
-        if (names_ok) pass("KWin shortcuts registered", "all three DeckGlide shortcuts present");
+        if (!have_qdbus) warn("KWin shortcuts registered", "qdbus6 not found — cannot verify");
+        else if (names_ok) pass("KWin shortcuts registered", "all three DeckGlide shortcuts present");
         else fail("KWin shortcuts registered", "shortcuts missing from kglobalaccel; re-run install.sh and KWin reconfigure (verify with qdbus6 shortcutNames)");
     } else {
         pass("KWin script", "not required (desktop_double_tap = false)");
@@ -461,6 +478,12 @@ int main(int argc, char** argv) {
         std::cerr << "[deckglide] warning: failed to start OSK IPC socket\n";
     }
     bool was_osk_connected = false;
+    deckglide::FrameRing opening_ring;
+    bool opening_buffer = false;
+    Clock::time_point opening_since{};
+    deckglide::OskInputFrame last_osk_sent{};
+    bool have_last_osk_sent = false;
+    Clock::time_point last_osk_send{};
     bool suppress_a_after_osk = false;
     bool suppress_b_after_osk = false;
     bool suppress_lpad_after_osk = false;
@@ -479,11 +502,11 @@ int main(int argc, char** argv) {
     deckglide::HoldBothDetector hold_both;
     constexpr int64_t kDesktopDeleteHoldMs = 800;
     const auto loop_start = Clock::now();
-    auto last_bright_poll = loop_start;
     bool startup_restore_done = false;
     bool bright_saved_during_pause = false;
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_start;
     std::optional<long long> bright_initial_current = backlight.read_current(); // startup baseline for user-won detection
+    std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_pause;
     auto last_bright_poll_tick = loop_start;
     auto fire_desktop_switch = [](bool next) {
         const char* name = next ? "DeckGlide: Next Desktop" : "DeckGlide: Previous Desktop";
@@ -525,6 +548,7 @@ int main(int argc, char** argv) {
     bool chord_b_holding = false, chord_b_fired = false, chord_b_prev = false;
     Clock::time_point chord_b_start{};
     Clock::time_point chord_bright_last{};
+    bool chord_bright_fired = false; // true only after a genuine in-chord rising edge fired
 
     bool menu_holding = false, menu_toggled = false;
     Clock::time_point menu_start{};
@@ -543,6 +567,7 @@ int main(int argc, char** argv) {
         chord_bright_dn_prev = st.dpad_down || lsy_c < 0.0;
         chord_b_prev = st.b;
         chord_b_holding = chord_b_fired = false;
+        chord_bright_fired = false;
     };
     auto reset_all_inputs = [&]() {
         const bool l2_p = ltrig.pulled, r2_p = rtrig.pulled;
@@ -567,7 +592,9 @@ int main(int argc, char** argv) {
         suppress_b_after_osk = st.b;
         suppress_lpad_after_osk = lpad_p || st.lpad_press;
         suppress_rpad_after_osk = rpad_p || st.rpad_press;
-        if (!osk_server.is_connected()) osk_maybe_open = false;
+        if (!osk_server.is_connected() && cfg.osk_backend != "plasma") osk_maybe_open = false;
+        opening_buffer = false;
+        opening_ring.clear();
     };
 
     while (g_running) {
@@ -613,7 +640,6 @@ int main(int argc, char** argv) {
                     } else if (backlight.poll_and_save() && paused_for_steam) {
                         bright_saved_during_pause = true;
                     }
-                    last_bright_poll = now;
                 }
                 if (!startup_restore_done && !paused_for_steam &&
                     (now - loop_start) >= std::chrono::seconds(3)) {
@@ -660,6 +686,7 @@ int main(int argc, char** argv) {
                     std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
                     if (cfg.brightness_remember) backlight.poll_and_save();
                     bright_saved_during_pause = false;
+                    bright_saved_at_pause = backlight.load_saved();
                     if (osk_server.is_connected() || osk_maybe_open) {
                         osk_server.close_client();
                         osk_launcher.close(cfg);
@@ -682,6 +709,14 @@ int main(int argc, char** argv) {
                     last_boot_ms = boottime_ms();
                     last_periodic = now;
                     last_steam_check = now;
+                    // Final capture before restoring: a Gaming Mode change in the last
+                    // poll gap (or a failed save) must still win over the restore.
+                    if (cfg.brightness_remember) {
+                        if (backlight.poll_and_save()) bright_saved_during_pause = true;
+                        auto cur = backlight.read_current();
+                        if (bright_saved_at_pause && cur && *cur != bright_saved_at_pause->raw)
+                            bright_saved_during_pause = true;
+                    }
                     // Never overwrite a value saved during the pause (Gaming Mode change wins).
                     if (bright_saved_during_pause) {
                         startup_restore_done = true;
@@ -741,7 +776,7 @@ int main(int argc, char** argv) {
 
         auto drain_osk_commands = [&]() {
             deckglide::OskCommand cmd{};
-            while (osk_server.recv_cmd(cmd)) {
+            for (int i = 0; i < 64 && osk_server.recv_cmd(cmd); ++i) { // capped per loop
                 if (cmd.type == deckglide::OskCmdType::KEY_TAP) {
                     const bool meta    = (cmd.flags & deckglide::OSK_MOD_META)  != 0;
                     const bool ctrl    = (cmd.flags & deckglide::OSK_MOD_CTRL)  != 0;
@@ -783,6 +818,31 @@ int main(int argc, char** argv) {
             }
         };
 
+        if (osk_server.is_connected()) drain_osk_commands(); // even if HID unavailable below
+
+        // Ensure HID is open (required); uinput retries are throttled and must NOT
+        // block hid.poll_state below, so Menu-hold escape stays reachable.
+        // Downstream uinput calls no-op while a device is closed.
+        if (!hid.is_open()) {
+            if (!hid.open_device()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+            last_lizard_keep = Clock::now();
+            std::cout << "[deckglide] acquired Steam Deck controller\n" << std::flush;
+        }
+        if ((!desktop_dev.is_open() || (gamepad_mode && !gamepad_dev.is_open())) &&
+            (now - last_dev_retry) >= std::chrono::milliseconds(500)) {
+            last_dev_retry = now;
+            if (!desktop_dev.is_open()) desktop_dev.open_device();
+            if (gamepad_mode && !gamepad_dev.is_open()) gamepad_dev.open_device();
+        }
+
+        if ((now - last_lizard_keep) >= std::chrono::seconds(2)) {
+            hid.keep_lizard_disabled();
+            last_lizard_keep = now;
+        }
+
         bool payload_changed = true;
         bool osk_accept_ready = false;
         bool osk_client_ready = false;
@@ -802,6 +862,20 @@ int main(int argc, char** argv) {
             steam_chord_used = false;
             chord_b_start = Clock::time_point{};
             seed_chord_prev();
+            have_last_osk_sent = false; // always send first frame after connect
+            // Replay frames buffered during the spawn window, in order.
+            {
+                deckglide::OskInputFrame rf{};
+                size_t replayed = 0;
+                while (opening_ring.pop_front(rf)) {
+                    osk_server.send_frame(rf);
+                    ++replayed;
+                }
+                if (replayed > 0)
+                    std::cout << "[deckglide] replayed " << replayed
+                              << " buffered OSK frames (overwritten=" << opening_ring.overwritten() << ")\n" << std::flush;
+                opening_buffer = false;
+            }
             was_osk_connected = true;
             std::cout << "[deckglide] OSK overlay connected\n" << std::flush;
         }
@@ -818,7 +892,7 @@ int main(int argc, char** argv) {
 
         // Idle fast-path: skip all math & key-loop work when the 250Hz HID frame is identical
         // and no inertia, stick motion, holds, or OSK session are active.
-        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected &&
+        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
             !steam_held && !menu_holding && !hold_both.active() &&
             !rpad.soft_pressed && !lpad.soft_pressed &&
             rpad.dx == 0.0 && rpad.dy == 0.0 && lpad.dx == 0.0 && lpad.dy == 0.0 && lpad.ang_vel == 0.0 &&
@@ -830,19 +904,7 @@ int main(int argc, char** argv) {
         const bool l2_pulled = ltrig.update(st.l2, st.l_trigg, cfg.trigger_click_threshold);
         const bool r2_pulled = rtrig.update(st.r2, st.r_trigg, cfg.trigger_click_threshold);
 
-        // ---------------- NATIVE DECKGLIDE OSK MODE ----------------
-        if (osk_server.is_connected()) {
-            const bool rpad_osk_press = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
-            const bool lpad_osk_press = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
-            if (cfg.haptics_enabled) {
-                if (!rpad_osk_press && rpad.prev_press)
-                    hid.pulse_haptic(0, static_cast<uint16_t>(cfg.haptics_click_us / 2));
-                if (!lpad_osk_press && lpad.prev_press)
-                    hid.pulse_haptic(1, static_cast<uint16_t>(cfg.haptics_click_us / 2));
-            }
-            rpad.prev_press = rpad_osk_press;
-            lpad.prev_press = lpad_osk_press;
-
+        auto build_osk_frame = [&](bool lpad_press, bool rpad_press) {
             deckglide::OskInputFrame frm{};
             if (st.a)           frm.buttons |= deckglide::OSK_BTN_A;
             if (st.b)           frm.buttons |= deckglide::OSK_BTN_B;
@@ -861,8 +923,8 @@ int main(int argc, char** argv) {
             if (st.steam)       frm.buttons |= deckglide::OSK_BTN_STEAM;
             if (st.lpad_touch)  frm.buttons |= deckglide::OSK_BTN_LPAD_TOUCH;
             if (st.rpad_touch)  frm.buttons |= deckglide::OSK_BTN_RPAD_TOUCH;
-            if (lpad_osk_press) frm.buttons |= deckglide::OSK_BTN_LPAD_PRESS;
-            if (rpad_osk_press) frm.buttons |= deckglide::OSK_BTN_RPAD_PRESS;
+            if (lpad_press) frm.buttons |= deckglide::OSK_BTN_LPAD_PRESS;
+            if (rpad_press) frm.buttons |= deckglide::OSK_BTN_RPAD_PRESS;
             if (st.l3)          frm.buttons |= deckglide::OSK_BTN_L3;
             if (st.r3)          frm.buttons |= deckglide::OSK_BTN_R3;
             if (st.l4 && cfg.bind.l4.kind == deckglide::ActionBinding::Kind::KEY)
@@ -885,7 +947,63 @@ int main(int argc, char** argv) {
             frm.lstick_y   = st.lstick_y;
             frm.lpad_force = st.lpad_force;
             frm.rpad_force = st.rpad_force;
-            osk_server.send_frame(frm);
+            return frm;
+        };
+
+        // Opening window: OSK spawned but not yet connected. Buffer frames (no desktop
+        // leak) and replay on connect; give up after 2s so a failed spawn cannot wedge.
+        if (osk_maybe_open && !opening_buffer && !osk_server.is_connected() && !was_osk_connected &&
+            cfg.osk_backend == "builtin") {
+            opening_buffer = true;
+            opening_since = now;
+            opening_ring.clear();
+        }
+        if (!osk_maybe_open) opening_buffer = false;
+        if (opening_buffer && !osk_server.is_connected()) {
+            if ((now - opening_since) >= std::chrono::seconds(2)) {
+                std::cerr << "[deckglide] OSK did not connect within 2s — assuming spawn failed, resuming\n";
+                opening_buffer = false;
+                osk_maybe_open = false;
+                opening_ring.clear();
+            } else {
+                const bool rp = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
+                const bool lp = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
+                rpad.prev_press = rp;
+                lpad.prev_press = lp;
+                opening_ring.push(build_osk_frame(lp, rp));
+                continue;
+            }
+        }
+
+        // ---------------- NATIVE DECKGLIDE OSK MODE ----------------
+        if (osk_server.is_connected()) {
+            const bool rpad_osk_press = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
+            const bool lpad_osk_press = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
+            if (cfg.haptics_enabled) {
+                if (!rpad_osk_press && rpad.prev_press)
+                    hid.pulse_haptic(0, static_cast<uint16_t>(cfg.haptics_click_us / 2));
+                if (!lpad_osk_press && lpad.prev_press)
+                    hid.pulse_haptic(1, static_cast<uint16_t>(cfg.haptics_click_us / 2));
+            }
+            rpad.prev_press = rpad_osk_press;
+            lpad.prev_press = lpad_osk_press;
+
+            // Identical-frame suppression: send only on change + heartbeat <=2/s +
+            // always first frame after connect. Lossless: sequential drain on the OSK
+            // side sees every distinct frame; identical repeats carry no edges.
+            {
+                auto frm = build_osk_frame(lpad_osk_press, rpad_osk_press);
+                const bool heartbeat_due =
+                    (now - last_osk_send) >= std::chrono::milliseconds(500);
+                if (!have_last_osk_sent || heartbeat_due ||
+                    !deckglide::osk_frame_suppressable(last_osk_sent, frm)) {
+                    if (osk_server.send_frame(frm)) {
+                        last_osk_sent = frm;
+                        have_last_osk_sent = true;
+                        last_osk_send = now;
+                    }
+                }
+            }
             drain_osk_commands();
             continue;
         } else if (was_osk_connected) {
@@ -902,9 +1020,11 @@ int main(int argc, char** argv) {
             if (st.steam) {
                 steam_held = true;
                 steam_chord_used = true;
-                chord_x_prev = st.x; // Prevent Steam+X close from immediately re-spawning OSK
+                // Prevent held Steam+X/R1/D-pad/B at close from firing chord actions:
+                // chord prevs were frozen at connect while the OSK session ran.
+                seed_chord_prev();
             }
-            edges.sync_from(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
+            edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
             dt_l1.reset();
             dt_r1.reset();
             hold_both.reset();
@@ -959,10 +1079,13 @@ int main(int argc, char** argv) {
                 edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lp_was, rp_was);
                 seed_chord_prev();
                 steam_held = false;
+                dt_l1.reset();
+                dt_r1.reset();
+                hold_both.reset();
                 suppress_a_after_osk = st.a;
                 suppress_b_after_osk = st.b;
-                suppress_lpad_after_osk = st.lpad_press;
-                suppress_rpad_after_osk = st.rpad_press;
+                suppress_lpad_after_osk = lp_was || st.lpad_press;
+                suppress_rpad_after_osk = rp_was || st.rpad_press;
                 menu_holding = true;
                 menu_toggled = true;
                 if (gamepad_mode) {
@@ -1009,6 +1132,10 @@ int main(int argc, char** argv) {
                 hold_both.reset();
                 rpad.dx = rpad.dy = 0.0;
                 rpad.prev_touch = false;
+                lpad.dx = lpad.dy = 0.0;
+                lpad.prev_touch = false;
+                lpad.has_angle = false;
+                lpad.ang_vel = 0.0;
                 // Seed chord prevs from held state: holding X/R1/D-pad/B then tapping
                 // Steam must not fire OSK/screenshot/brightness/Alt+F4.
                 seed_chord_prev();
@@ -1059,10 +1186,12 @@ int main(int argc, char** argv) {
             double lsy_c = apply_deadzone(st.lstick_y, 0.4);
             bool bup = st.dpad_up || lsy_c > 0.0;
             bool bdn = st.dpad_down || lsy_c < 0.0;
+            const bool bright_rising = (bup && !chord_bright_up_prev) || (bdn && !chord_bright_dn_prev);
             if ((bup || bdn) &&
-                ((!chord_bright_up_prev && !chord_bright_dn_prev) ||
-                 (now - chord_bright_last) >= std::chrono::milliseconds(150))) {
+                (bright_rising ||
+                 (chord_bright_fired && (now - chord_bright_last) >= std::chrono::milliseconds(150)))) {
                 steam_chord_used = true;
+                chord_bright_fired = true;
                 chord_bright_last = now;
                 desktop_dev.tap_key(bup ? KEY_BRIGHTNESSUP : KEY_BRIGHTNESSDOWN);
             }
@@ -1106,12 +1235,16 @@ int main(int argc, char** argv) {
                 desktop_dev.tap_key(KEY_LEFTMETA);
             }
             // Sync edges and reset pad scale tracking on chord exit
-            edges.sync_from(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
+            edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
             dt_l1.reset();
             dt_r1.reset();
             hold_both.reset();
             rpad.prev_touch = false;
             rpad.dx = rpad.dy = 0.0;
+            lpad.prev_touch = false;
+            lpad.dx = lpad.dy = 0.0;
+            lpad.has_angle = false;
+            lpad.ang_vel = 0.0;
             steam_held = false;
             seed_chord_prev();
         }
@@ -1121,8 +1254,8 @@ int main(int argc, char** argv) {
             auto clamp_stick = [](int32_t v) { return std::clamp(v, -32767, 32767); };
             auto clamp_trigg = [](int32_t v) { return std::clamp(v, 0, 32767); };
 
-            gamepad_dev.set_btn(BTN_SOUTH,  st.a);
-            gamepad_dev.set_btn(BTN_EAST,   st.b);
+            gamepad_dev.set_btn(BTN_SOUTH,  st.a && !suppress_a_after_osk);
+            gamepad_dev.set_btn(BTN_EAST,   st.b && !suppress_b_after_osk);
             gamepad_dev.set_btn(BTN_WEST,   st.x);
             gamepad_dev.set_btn(BTN_NORTH,  st.y);
             gamepad_dev.set_btn(BTN_TL,     st.l1);

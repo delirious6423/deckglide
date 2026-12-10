@@ -171,6 +171,11 @@ struct OskApp {
     bool exclusive_zone = true;
     uint64_t plate_gen = 1;
     bool split_mode = false;
+    enum class OneHandSide { Off, Left, Right };
+    OneHandSide one_hand = OneHandSide::Off;
+    int one_hand_w = 640, one_hand_h = 360;
+    int full_height = 360; // configured full-width bar height (restored when one-hand off)
+    bool one_hand_active() const { return one_hand != OneHandSide::Off; }
     double pad_dpi = 1.85;
     double pad_overlap = 0.62;
     double lpad_click_force = 0.06;
@@ -249,6 +254,8 @@ struct OskApp {
     // Gamepad edge & repeat state
     uint32_t prev_btns = 0;
     bool     first_frame = true;
+    bool     replaying = false; // true while processing a multi-frame drained batch (compressed time)
+    bool     debug = false; // DECKGLIDE_OSK_DEBUG=1: pad tap path diagnostics
     int      nav_dir_x = 0, nav_dir_y = 0;
     bool     nav_wait_release = false;
     Clock::time_point nav_next_repeat{};
@@ -256,7 +263,64 @@ struct OskApp {
 
     deckglide::OskClient ipc;
 
-    bool effective_split() const { return split_mode && width >= 500; }
+    bool effective_split() const { return !one_hand_active() && split_mode && width >= 500; }
+
+    // Pad X mapping: one-hand mode maps either pad across the whole panel;
+    // split maps to its panel; full mode maps left-pad-left-60% / right-pad-right-64%.
+    double pad_x_for(bool left, double nx) const {
+        if (one_hand_active()) return grid_x + nx * grid_w;
+        if (effective_split()) {
+            const auto& p = left ? left_panel : right_panel;
+            return p.x + 10.0 + nx * (p.w - 20.0);
+        }
+        return left ? (grid_x + nx * (grid_w * 0.60))
+                    : (grid_x + grid_w * 0.36 + nx * (grid_w * 0.64));
+    }
+
+    void apply_surface_mode(bool commit_now = true) {
+        ++plate_gen;
+        if (use_x11) {
+            x11_backend.set_anchor(top_anchored);
+            needs_redraw = true;
+            return;
+        }
+        if (!layer_surf) return;
+        uint32_t anchor = top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+                                       : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+        const int zone_h = one_hand_active() ? one_hand_h : full_height;
+        const int zone = (exclusive_zone && opacity_mode == 0) ? zone_h : 0;
+        if (one_hand_active()) {
+            zwlr_layer_surface_v1_set_size(layer_surf, static_cast<uint32_t>(one_hand_w),
+                                           static_cast<uint32_t>(one_hand_h));
+            anchor |= (one_hand == OneHandSide::Left
+                           ? ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                           : ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        } else {
+            zwlr_layer_surface_v1_set_size(layer_surf, 0, static_cast<uint32_t>(full_height));
+            anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        }
+        zwlr_layer_surface_v1_set_anchor(layer_surf, anchor);
+        zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, zone);
+        if (commit_now) wl_surface_commit(surface);
+        needs_redraw = true;
+    }
+
+    void cycle_one_hand() {
+        one_hand = one_hand == OneHandSide::Off ? OneHandSide::Right
+                   : one_hand == OneHandSide::Right ? OneHandSide::Left
+                                                     : OneHandSide::Off;
+        pad_glide_side = -1;
+        pad_glide_locked = false;
+        active_touch_id = -1;
+        ptr_dragging = false;
+        glide_active = false;
+        glide_source = GlideSource::NONE;
+        glide_len = 0.0;
+        glide_last_key = -1;
+        glide_trail.clear();
+        apply_surface_mode();
+        rebuild_layout();
+    }
 
     bool has_chord_mods() const {
         return ctrl_mod.is_active() || alt_mod.is_active() || meta_mod.is_active();
@@ -460,8 +524,7 @@ struct OskApp {
             }
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::WORD_DELETE) {
-            send_word_delete();
-            history.pop_word();
+            if (send_word_delete()) history.pop_word();
             double_space.reset();
             correction_undo = {};
             last_commit = {};
@@ -505,6 +568,7 @@ struct OskApp {
     }
 
     void begin_glide(double x, double y, GlideSource src) {
+        if (debug) std::cerr << "[oskdbg] begin_glide src=" << (int)src << " x=" << x << " y=" << y << "\n";
         if (glide_active && glide_source != src) return;
         glide_trail.clear();
         glide_trail.push_back({x, y});
@@ -544,6 +608,8 @@ struct OskApp {
     }
 
     void end_glide(double x, double y, GlideSource src, uint8_t haptic_pad = 0, bool emit_haptic = true) {
+        if (debug) std::cerr << "[oskdbg] end_glide src=" << (int)src << " x=" << x << " y=" << y
+                             << " len=" << glide_len << " active=" << glide_active << "\n";
         if (!glide_active || glide_source != src) return;
         update_glide(x, y, src, haptic_pad);
         glide_active = false;
@@ -604,18 +670,34 @@ struct OskApp {
 
     void toggle_anchor() {
         top_anchored = !top_anchored;
-        ++plate_gen;
-        if (use_x11) { x11_backend.set_anchor(top_anchored); }
-        else if (layer_surf) {
-            uint32_t anchor = (top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
-                                            : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
-                              ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-                              ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-            zwlr_layer_surface_v1_set_anchor(layer_surf, anchor);
-            zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, effective_exclusive_zone());
-            wl_surface_commit(surface);
-        }
-        needs_redraw = true;
+        apply_surface_mode();
+    }
+
+    // Clear pad/glide/repeat state on disconnect/reconnect so stale press-glide
+    // state cannot emit a ghost tap from the first frame after reconnecting.
+    void reset_transient_input() {
+        pad_glide_side = -1;
+        pad_glide_locked = false;
+        pad_glide_vx = pad_glide_vy = 0.0;
+        pad_glide_cx = pad_glide_cy = 0.0;
+        pad_glide_prev_x = pad_glide_prev_y = 0;
+        glide_active = false;
+        glide_source = GlideSource::NONE;
+        glide_trail.clear();
+        glide_len = 0.0;
+        glide_last_key = -1;
+        lpad_active = rpad_active = false;
+        lpad_key = rpad_key = -1;
+        lpad_bar = rpad_bar = -1;
+        lpad_filter.reset();
+        rpad_filter.reset();
+        lpad_prev_force = rpad_prev_force = 0;
+        lpad_had_press = rpad_had_press = false;
+        bs_repeater = deckglide::osk::BackspaceRepeater{};
+        nav_dir_x = nav_dir_y = 0;
+        nav_wait_release = false;
+        ptr_dragging = false;
+        active_touch_id = -1;
     }
 
     void send_key_flags(uint16_t code, uint8_t mod_flags) {
@@ -628,7 +710,9 @@ struct OskApp {
         cmd.type  = deckglide::OskCmdType::KEY_TAP;
         cmd.flags = mod_flags;
         cmd.code  = code;
-        ipc.send_cmd(cmd);
+        // Record history only if the daemon actually received the tap; otherwise
+        // TypedHistory would diverge from the field (phantom typed text).
+        if (ipc.send_cmd(cmd)) history.record_key(code, shifted);
     }
 
     void send_key(uint16_t code, bool shifted) {
@@ -652,10 +736,10 @@ struct OskApp {
         ipc.send_cmd(cmd);
     }
 
-    void send_word_delete() {
+    bool send_word_delete() {
         deckglide::OskCommand cmd{};
         cmd.type = deckglide::OskCmdType::WORD_DELETE;
-        ipc.send_cmd(cmd);
+        return ipc.send_cmd(cmd);
     }
 
     void handle_explicit_space(Clock::time_point now) {
@@ -665,7 +749,10 @@ struct OskApp {
         last_glide_chars = 0;
         suggestions_from_prefix = false;
         last_commit = {};
-        if (int bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history); bs > 0) {
+        int bs = 0;
+        if (replaying) double_space.reset(); // replayed taps are compressed in time; don't convert to ". "
+        else bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history);
+        if (bs > 0) {
             correction_undo = {};
             for (int i = 0; i < bs; ++i) {
                 send_key(KEY_BACKSPACE, false);
@@ -708,6 +795,7 @@ struct OskApp {
     }
 
     void trigger_key(int idx, uint8_t haptic_pad = 0, bool emit_haptic = true) {
+        if (debug) std::cerr << "[oskdbg] trigger_key idx=" << idx << "\n";
         if (idx < 0 || idx >= static_cast<int>(keys.size())) return;
         const auto* k = keys[idx].def;
         flash_key = idx;
@@ -755,7 +843,11 @@ struct OskApp {
                 glide_trail.clear();
                 rebuild_layout();
                 return;
+            case deckglide::osk::SpecialKey::ONEHAND:
+                cycle_one_hand();
+                return;
             case deckglide::osk::SpecialKey::CLOSE:
+                std::cerr << "[deckglide-osk] closing: Close key\n";
                 g_running = false;
                 return;
             case deckglide::osk::SpecialKey::NONE:
@@ -775,41 +867,56 @@ struct OskApp {
         suggestions_from_prefix = false;
         const bool had_chord = has_chord_mods();
         if (symbols) {
-            const uint8_t flags = consume_chord_mod_flags(k->sym_shift || shift_mod.is_active(), false);
+            // Shift transform only for printable sym keys (never Bksp/Enter/Home/F-keys).
+            const bool printable = deckglide::osk::is_printable_key(k->sym_code);
+            const uint8_t flags = consume_chord_mod_flags(
+                printable && (k->sym_shift || shift_mod.is_active()), false);
             send_key_flags(k->sym_code, flags);
+            if (printable) auto_shift_override = false;
         } else {
+            // Shift transform only for printable keys; Tab/arrows/Backspace/Enter/Delete
+            // are never Shift-variants (latch consumption itself is ModLatch semantics).
             const bool is_let = is_ascii_letter_key(k);
-            const bool upper = is_let ? effective_upper() : shift_mod.is_active();
+            const bool printable = deckglide::osk::is_printable_key(k->code);
+            const bool upper = printable ? (is_let ? effective_upper() : shift_mod.is_active()) : false;
             const uint8_t flags = consume_chord_mod_flags(upper, is_let);
             send_key_flags(k->code, flags);
-            auto_shift_override = false;
+            if (printable) auto_shift_override = false;
         }
         if (!had_chord) update_prefix_suggestions();
         refresh_smart_bar();
     }
 
-    void handle_ipc_frame(const deckglide::OskInputFrame& frm) {
+    void handle_ipc_frame(const deckglide::OskInputFrame& frm, uint32_t accumulated_rising = 0) {
         const auto now = Clock::now();
         const uint32_t b = frm.buttons;
+        uint32_t eff_rising = accumulated_rising | (b & ~prev_btns);
         if (first_frame) {
-            // Sync initial held buttons AND seed level-based repeat states (Backspace on X,
-            // D-pad/stick navigation) so buttons already held at open only act after release + fresh press.
+            // Seed from latest levels so held-at-open buttons need release + fresh press,
+            // but do NOT eat a rise+fall that occurred after connect in this drain:
+            // bits still held in b are masked, completed taps survive in eff_rising.
             prev_btns = b;
-            bs_repeater.seed_initial((b & deckglide::OSK_BTN_X) != 0, now_ms_of(now));
+            // Pending until an X-up frame is observed (wait_release=true initially):
+            // frame-0 alone must not define held-at-open for later replay frames.
+            bs_repeater.seed_initial(true, now_ms_of(now));
             nav_dir_x = ((b & deckglide::OSK_BTN_DPAD_RIGHT) || frm.lstick_x >  14000 ? 1 : 0) -
                         ((b & deckglide::OSK_BTN_DPAD_LEFT)  || frm.lstick_x < -14000 ? 1 : 0);
             nav_dir_y = ((b & deckglide::OSK_BTN_DPAD_DOWN)  || frm.lstick_y < -14000 ? 1 : 0) -
                         ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
-            nav_wait_release = (nav_dir_x != 0 || nav_dir_y != 0);
+            nav_wait_release = true; // pending until a neutral frame is observed (see above)
             nav_next_repeat = now + std::chrono::milliseconds(300);
+            std::cerr << "[deckglide-osk] first frame buttons=0x" << std::hex << b
+                      << " rising=0x" << eff_rising << std::dec << "\n";
             first_frame = false;
-            return;
+            eff_rising = deckglide::first_frame_effective_rising(eff_rising, b);
         }
-        auto rising = [&](uint32_t bit) { return (b & bit) && !(prev_btns & bit); };
+        auto rising = [&](uint32_t bit) { return (eff_rising & bit) != 0; };
 
         // Close on B or Steam + X
         if (rising(deckglide::OSK_BTN_B) ||
             ((b & deckglide::OSK_BTN_STEAM) && rising(deckglide::OSK_BTN_X))) {
+            std::cerr << "[deckglide-osk] closing: B/Steam+X buttons=0x" << std::hex << b
+                      << " rising=0x" << eff_rising << std::dec << "\n";
             g_running = false;
             prev_btns = b;
             return;
@@ -1098,7 +1205,7 @@ struct OskApp {
                 lpad_filter.update_raw(frm.lpad_x, frm.lpad_y);
                 double new_cx = 0.0, new_cy = 0.0;
                 lpad_filter.project(true, effective_split(), pad_dpi, pad_overlap, height,
-                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy);
+                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy, one_hand_active());
                 int bar_hit = (new_cy < grid_y) ? hit_bar(new_cx, new_cy) : -1;
                 int key_hit = (bar_hit >= 0)
                     ? -1
@@ -1139,7 +1246,7 @@ struct OskApp {
                 rpad_filter.update_raw(frm.rpad_x, frm.rpad_y);
                 double new_cx = 0.0, new_cy = 0.0;
                 rpad_filter.project(false, effective_split(), pad_dpi, pad_overlap, height,
-                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy);
+                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy, one_hand_active());
                 int bar_hit = (new_cy < grid_y) ? hit_bar(new_cx, new_cy) : -1;
                 int key_hit = (bar_hit >= 0)
                     ? -1
@@ -1170,7 +1277,29 @@ struct OskApp {
         }
 
         // Trackpad clicks (including SmartBar pill clicks from either pad):
-        if (effective_split()) {
+        // Snap cursor to the thumb's current position on press-rising: the
+        // freeze/filter logic can leave the displayed cursor lagging behind a
+        // fast-moving thumb, which would register the tap at the previous key.
+        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lt) {
+            lpad_filter.update_raw(frm.lpad_x, frm.lpad_y);
+            double ncx = 0.0, ncy = 0.0;
+            lpad_filter.project(true, effective_split(), pad_dpi, pad_overlap, height,
+                                left_panel, right_panel, grid_x, grid_w, ncx, ncy, one_hand_active());
+            lpad_cx = ncx; lpad_cy = ncy;
+            int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
+            lpad_bar = bar_hit;
+            lpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, lpad_key, grid_y);
+        }
+        if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rt) {
+            rpad_filter.update_raw(frm.rpad_x, frm.rpad_y);
+            double ncx = 0.0, ncy = 0.0;
+            rpad_filter.project(false, effective_split(), pad_dpi, pad_overlap, height,
+                                left_panel, right_panel, grid_x, grid_w, ncx, ncy, one_hand_active());
+            rpad_cx = ncx; rpad_cy = ncy;
+            int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
+            rpad_bar = bar_hit;
+            rpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, rpad_key, grid_y);
+        }        if (effective_split()) {
             if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active) {
                 if (lpad_bar >= 0)      activate_bar_item(lpad_bar, 1, true);
                 else if (lpad_key >= 0) trigger_key(lpad_key, 1);
@@ -1397,7 +1526,8 @@ struct OskApp {
                 (kd->special == deckglide::osk::SpecialKey::ALT && (symbols ? meta_mod.is_active() : alt_mod.is_active())) ||
                 (kd->special == deckglide::osk::SpecialKey::SUPER && meta_mod.is_active()) ||
                 (kd->special == deckglide::osk::SpecialKey::SYMBOLS && symbols) ||
-                (kd->special == deckglide::osk::SpecialKey::SPLIT && split_mode);
+                (kd->special == deckglide::osk::SpecialKey::SPLIT && split_mode) ||
+                (kd->special == deckglide::osk::SpecialKey::ONEHAND && one_hand_active());
 
             // Key fill
             draw_rounded_rect(cr, kr.x, kr.y, kr.w, kr.h, 8.0);
@@ -1512,7 +1642,7 @@ struct OskApp {
         // Draw top SmartBar (WORD suggestions in blue, contextual ACTION pills with amber outline)
         if (!bar_items.empty() && bar_items.size() == bar_rects.size()) {
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 14.5);
+            cairo_set_font_size(cr, 16.0);
             for (size_t i = 0; i < bar_items.size(); ++i) {
                 const auto& item = bar_items[i];
                 const auto& r = bar_rects[i];
@@ -1783,6 +1913,7 @@ void layer_configure(void* data, zwlr_layer_surface_v1* ls, uint32_t serial, uin
     app->rebuild_layout();
 }
 void layer_closed(void*, zwlr_layer_surface_v1*) {
+    std::cerr << "[deckglide-osk] closing: layer surface closed by compositor\n";
     g_running = false;
 }
 
@@ -1828,6 +1959,12 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--top") == 0) app.top_anchored = true;
     }
     app.split_mode       = cfg.osk_split;
+    app.full_height      = cfg.osk_height;
+    app.one_hand_w       = cfg.osk_one_hand_width;
+    app.one_hand_h       = cfg.osk_one_hand_height;
+    app.one_hand = cfg.osk_one_hand == "left" ? OskApp::OneHandSide::Left
+                   : cfg.osk_one_hand == "right" ? OskApp::OneHandSide::Right
+                                                  : OskApp::OneHandSide::Off;
     app.pad_dpi          = cfg.osk_pad_dpi;
     app.pad_overlap      = cfg.osk_pad_overlap;
     app.lpad_click_force = cfg.lpad_click_force;
@@ -1854,12 +1991,7 @@ int main(int argc, char** argv) {
         app.layer_surf = zwlr_layer_shell_v1_get_layer_surface(
             app.layer_shell, app.surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "deckglide-osk");
 
-        zwlr_layer_surface_v1_set_size(app.layer_surf, 0, static_cast<uint32_t>(app.height));
-        zwlr_layer_surface_v1_set_anchor(app.layer_surf,
-            (app.top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.effective_exclusive_zone());
+        app.apply_surface_mode(false);
         zwlr_layer_surface_v1_set_keyboard_interactivity(app.layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
         zwlr_layer_surface_v1_add_listener(app.layer_surf, &kLayerListener, &app);
         wl_surface_commit(app.surface);
@@ -1893,7 +2025,25 @@ int main(int argc, char** argv) {
 
     const int disp_fd = app.use_x11 ? app.x11_backend.fd() : wl_display_get_fd(app.display);
     std::vector<deckglide::osk::GamescopeX11Backend::PointerEvent> x11_evs;
+    int last_overflow_logged = 0;
+    auto last_ipc_retry = Clock::now();
+    bool ipc_unavailable_logged = !app.ipc.is_connected();
+    app.debug = (std::getenv("DECKGLIDE_OSK_DEBUG") != nullptr);
     while (g_running) {
+        // Reconnect to daemon with 1s backoff instead of touch-only-forever.
+        if (!app.ipc.is_connected() &&
+            (Clock::now() - last_ipc_retry) >= std::chrono::seconds(1)) {
+            last_ipc_retry = Clock::now();
+            if (app.ipc.connect_daemon()) {
+                app.reset_transient_input();
+                std::cerr << "[deckglide-osk] reconnected to daemon\n";
+                app.first_frame = true;
+                ipc_unavailable_logged = false;
+            } else if (!ipc_unavailable_logged) {
+                ipc_unavailable_logged = true;
+                std::cerr << "[deckglide-osk] daemon unavailable (touch/mouse only, retrying)\n";
+            }
+        }
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
             app.needs_redraw = true;
@@ -1969,6 +2119,7 @@ int main(int argc, char** argv) {
             }
         } else {
             if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {
+                std::cerr << "[deckglide-osk] closing: Wayland display HUP/ERR\n";
                 wl_display_cancel_read(app.display);
                 g_running = false;
                 break;
@@ -1985,12 +2136,27 @@ int main(int argc, char** argv) {
         }
 
         if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            deckglide::OskInputFrame frm{};
-            int rc = app.ipc.recv_latest(frm);
+            // Process queued frames sequentially so repeated taps in one drain all register.
+            deckglide::OskInputFrame frames[64]{};
+            int rc = app.ipc.recv_drain_frames(frames, 64);
             if (rc > 0) {
-                app.handle_ipc_frame(frm);
+                app.replaying = rc > 1;
+                for (int i = 0; i < rc && g_running; ++i)
+                    app.handle_ipc_frame(frames[i]);
+                app.replaying = false;
+                if (app.ipc.overflow_drains() != last_overflow_logged) {
+                    last_overflow_logged = app.ipc.overflow_drains();
+                    std::cerr << "[deckglide-osk] IPC drain capped (overflow drains="
+                              << last_overflow_logged << ")\n";
+                }
             } else if (rc < 0) {
-                g_running = false;
+                app.reset_transient_input();
+                // Daemon went away: stay alive (touch/mouse), reconnect loop above retries.
+                if (!ipc_unavailable_logged) {
+                    ipc_unavailable_logged = true;
+                    std::cerr << "[deckglide-osk] daemon unavailable (touch/mouse only, retrying)\n";
+                }
+                last_ipc_retry = Clock::now();
             }
         }
     }

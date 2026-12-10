@@ -92,6 +92,8 @@ public:
     ~GlideEngine() { unmap_dict(); }
     GlideEngine(const GlideEngine&) = delete;
     GlideEngine& operator=(const GlideEngine&) = delete;
+    GlideEngine(GlideEngine&&) = delete;
+    GlideEngine& operator=(GlideEngine&&) = delete;
 
     // Compiles a frequency-ordered word list into a DGWD binary image in memory.
     static bool compile_words_blob(const std::vector<std::string>& raw_list, std::vector<uint8_t>& out_blob) {

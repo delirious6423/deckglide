@@ -18,6 +18,7 @@ enum class SpecialKey : uint8_t {
     SYMBOLS,
     MOVE,
     SPLIT,
+    ONEHAND,
     CLOSE,
 };
 
@@ -111,6 +112,7 @@ inline const std::vector<std::vector<KeyDef>>& keyboard_rows() {
         {
             {"Move", "Move", "Move", 0, 0, false, 1.25f, SpecialKey::MOVE, true, "View"},
             {"Split", "Split", "Split", 0, 0, false, 1.15f, SpecialKey::SPLIT, true},
+            {"1Hand", "1Hand", "1Hand", 0, 0, false, 1.15f, SpecialKey::ONEHAND, true},
             {"Esc", "Esc", "Esc", KEY_ESC, KEY_ESC, false, 1.0f, SpecialKey::NONE, true},
             {"Ctrl", "Ctrl", "Ctrl", 0, 0, false, 1.15f, SpecialKey::CTRL, true, "L5"},
             {"Alt", "Alt", "Super", 0, 0, false, 1.10f, SpecialKey::ALT, true},
@@ -132,10 +134,9 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const auto& rows = keyboard_rows();
     const bool compact = (height <= 300);
     const double pad_x = std::max(12.0, width * 0.016);
-    const double pad_top = compact ? 34.0 : 42.0; // Room for top SmartBar strip
+    const double pad_top = compact ? 34.0 : 58.0; // Room for top SmartBar strip (40px pills at y=6..46 + gap)
     const double pad_bot = compact ? 6.0  : 14.0;
     const double gap     = compact ? 4.0  : 6.0;
-
     grid_x = pad_x;
     grid_y = pad_top;
     grid_w = width - 2.0 * pad_x;
@@ -215,9 +216,12 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
 }
 
 inline int hit_test(const std::vector<KeyRect>& rects, double x, double y) {
+    // 1px tolerance: accumulated key edges can fall a float epsilon short of the
+    // clamped cursor position at the grid boundary (taps there were lost).
+    // Key gaps are 6px, so ±1px expansion cannot overlap a neighbouring key.
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
-        if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+        if (x >= r.x - 1.0 && x <= r.x + r.w + 1.0 && y >= r.y - 1.0 && y <= r.y + r.h + 1.0) {
             return i;
         }
     }

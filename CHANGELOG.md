@@ -17,6 +17,9 @@ All notable changes to **DeckGlide** are documented in this file.
   transitions, restoring it shortly after startup. A brightness change made during
   the startup grace period or while Steam is running is treated as user-won:
   saved and never clobbered by the pending restore.
+- **One-sided OSK mode** (`osk_one_hand = left|right`, `1Hand` key): compact
+  ~640×360 panel (~0.55 height/width like phone keyboards) anchored to one side;
+  either trackpad maps the whole panel. `1Hand` cycles Full → Right → Left → Full.
 - **`deckglide --doctor`**: read-only diagnostics (hidraw/uinput presence and
   permissions incl. Deck controller identity, KWin script/shortcut registration,
   OSK binary vs `osk_backend`, config path + version, backlight state, Steam
@@ -63,6 +66,23 @@ All notable changes to **DeckGlide** are documented in this file.
   registration is verified after enabling (warning on failure), uninstall pkills
   the daemon as a backstop, deletes the kwinrc enabled key, and removes `*.new`
   staging files.
+
+- **OSK tap reliability at spawn and speed**: input frames are now drained
+  sequentially (no coalescing loss of taps queued during busy periods), buffered
+  in a bounded ring while the OSK spawns and replayed on connect, and identical
+  frames are suppressed in the daemon (change-only + 2/s heartbeat). Rapid
+  typing fixes: taps at the grid edge no longer miss the hit-test, and the pad
+  cursor snaps to the thumb on press so fast sequential taps don't register the
+  previous key. On-device harness: startup trials 0/20 → 20/20, burst taps
+  1/10 → 10/10 (pre-fix vs post-fix).
+- **SmartBar touch targets**: pills are now 40px tall (non-compact heights) with
+  hit tolerance into the gap above the number row, so finger taps stop falling
+  through to the number row.
+- **Daemon/OSK review fixes**: OSK-close chord seeding, brightness repeat-gate
+  and poll-gap races, uinput batching with desync-close on short writes
+  (stuck-key hardening), reconnect state resets, typed-history recorded only on
+  successful delivery, symbols-layer Shift scoping, config numeric
+  retain-previous on hot-reload.
 
 ### Known limitations
 - Brightness restore after cold boot uses KDE ScreenBrightness when available

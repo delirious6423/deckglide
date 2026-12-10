@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -58,6 +59,39 @@ enum OskModFlag : uint8_t {
     OSK_MOD_ALT   = 1u << 2,
     OSK_MOD_RALT  = 1u << 3,
     OSK_MOD_META  = 1u << 4,
+};
+// Bounded FIFO for frames sent while the OSK is spawning but not yet connected.
+// Overwrite-oldest with a counter; replay on connect preserves edge order.
+class FrameRing {
+public:
+    static constexpr size_t kCapacity = 250;
+    void push(const OskInputFrame& f) {
+        if (count_ == kCapacity) {
+            buf_[head_] = f;
+            head_ = (head_ + 1) % kCapacity;
+            tail_ = head_;
+            ++overwritten_;
+            return;
+        }
+        buf_[tail_] = f;
+        tail_ = (tail_ + 1) % kCapacity;
+        ++count_;
+    }
+    bool pop_front(OskInputFrame& out) {
+        if (count_ == 0) return false;
+        out = buf_[head_];
+        head_ = (head_ + 1) % kCapacity;
+        --count_;
+        return true;
+    }
+    bool empty() const { return count_ == 0; }
+    size_t size() const { return count_; }
+    uint64_t overwritten() const { return overwritten_; }
+    void clear() { head_ = tail_ = count_ = 0; overwritten_ = 0; }
+private:
+    std::array<OskInputFrame, kCapacity> buf_{};
+    size_t head_ = 0, tail_ = 0, count_ = 0;
+    uint64_t overwritten_ = 0;
 };
 
 enum class OskCmdType : uint8_t {
@@ -144,12 +178,16 @@ public:
     int  listen_fd()    const { return listen_fd_; }
     int  client_fd()    const { return client_fd_; }
 
-    void send_frame(const OskInputFrame& frame) {
-        if (client_fd_ < 0) return;
+    // Returns true only if the whole frame was queued; on EAGAIN the caller must
+    // not treat it as sent (identical-frame suppression relies on this).
+    bool send_frame(const OskInputFrame& frame) {
+        if (client_fd_ < 0) return false;
         ssize_t n = ::send(client_fd_, &frame, sizeof(frame), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n == static_cast<ssize_t>(sizeof(frame))) return true;
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             close_client();
         }
+        return false;
     }
 
     // Returns true if a command was read.
@@ -198,6 +236,7 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
+        last_buttons_ = 0;
     }
 
     int fd() const { return fd_; }
@@ -224,31 +263,113 @@ public:
         return false;
     }
 
-    // Drains to latest input frame. Returns 1 if new frame received, 0 if none, -1 if disconnected.
-    int recv_latest(OskInputFrame& out) {
+    // Test/compat API only (production loop uses recv_drain_frames sequentially);
+    // do not mix the two on one client — they track edges independently.
+    // Edge-accumulating drain: returns latest LEVELS in `out` plus the OR of rising
+    // edges across ALL queued frames consumed (so a tap contained in intermediate
+    // frames registers exactly once). Caps frames per drain; leftovers stay queued.
+    // Returns 1 if a frame was received, 0 if none, -1 if disconnected.
+    int recv_drain(OskInputFrame& out, uint32_t& rising_edges, int max_frames = 64) {
+        rising_edges = 0;
         if (fd_ < 0) return -1;
         int got = 0;
+        int nframes = 0;
         OskInputFrame tmp{};
-        for (;;) {
+        while (nframes < max_frames) {
             ssize_t n = ::recv(fd_, &tmp, sizeof(tmp), MSG_DONTWAIT);
             if (n == static_cast<ssize_t>(sizeof(tmp))) {
+                rising_edges |= (tmp.buttons & ~last_buttons_);
+                last_buttons_ = tmp.buttons;
                 out = tmp;
                 got = 1;
+                ++nframes;
             } else if (n == 0) {
                 disconnect();
-                return -1;
+                return got > 0 ? got : -1; // deliver valid prefix; disconnect surfaces next call
             } else {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 disconnect();
-                return -1;
+                return got > 0 ? got : -1;
             }
+        }
+        if (nframes >= max_frames) {
+            pollfd pfd{fd_, POLLIN, 0};
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) ++overflow_drains_;
         }
         return got;
     }
 
+    // Drain up to max_frames queued frames in order for sequential processing.
+    // Returns count (>=0), or -1 if disconnected. Overflow counted like recv_drain.
+    int recv_drain_frames(OskInputFrame* out, int max_frames) {
+        if (fd_ < 0 || max_frames <= 0) return fd_ < 0 ? -1 : 0;
+        int nframes = 0;
+        while (nframes < max_frames) {
+            OskInputFrame tmp{};
+            ssize_t n = ::recv(fd_, &tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (n == static_cast<ssize_t>(sizeof(tmp))) {
+                last_buttons_ = tmp.buttons;
+                out[nframes++] = tmp;
+            } else if (n == 0) {
+                disconnect();
+                return nframes > 0 ? nframes : -1; // deliver valid prefix first
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                disconnect();
+                return nframes > 0 ? nframes : -1;
+            }
+        }
+        if (nframes >= max_frames) {
+            pollfd pfd{fd_, POLLIN, 0};
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) ++overflow_drains_;
+        }
+        return nframes;
+    }
+
+    // Back-compat wrapper (levels only; prefer recv_drain so taps are not lost).
+    int recv_latest(OskInputFrame& out) {
+        uint32_t rising = 0;
+        return recv_drain(out, rising);
+    }
+
+    int overflow_drains() const { return overflow_drains_; }
+    void reset_edge_state() { last_buttons_ = 0; }
+
 private:
     int fd_ = -1;
+    uint32_t last_buttons_ = 0;
+    int overflow_drains_ = 0;
 };
+
+// Full-frame equality for identical-frame suppression (all fields; struct is packed
+// naturally with no padding: u32 + 6*i16 + 2*u16).
+inline bool osk_frame_equal(const OskInputFrame& a, const OskInputFrame& b) {
+    return std::memcmp(&a, &b, sizeof(OskInputFrame)) == 0;
+}
+
+// Suppression predicate: buttons/forces exact; axes within a deadband of the last
+// sent frame. Strict memcmp is defeated by idle stick noise (~±35 raw on Deck),
+// while a 64-raw band is ≪1px of pad travel and heartbeat still sends exact state.
+inline bool osk_frame_suppressable(const OskInputFrame& last, const OskInputFrame& cur) {
+    if (last.buttons != cur.buttons || last.lpad_force != cur.lpad_force ||
+        last.rpad_force != cur.rpad_force)
+        return false;
+    auto within = [](int16_t a, int16_t b) {
+        int d = static_cast<int>(a) - static_cast<int>(b);
+        return d >= -64 && d <= 64;
+    };
+    return within(last.lpad_x, cur.lpad_x) && within(last.lpad_y, cur.lpad_y) &&
+           within(last.rpad_x, cur.rpad_x) && within(last.rpad_y, cur.rpad_y) &&
+           within(last.lstick_x, cur.lstick_x) && within(last.lstick_y, cur.lstick_y);
+}
+
+// First-frame consumption: bits still held in the latest (seed) levels are treated
+// as held-at-open and masked; a tap that rose+ fell inside the drain (level now up)
+// is preserved and fires exactly once.
+inline uint32_t first_frame_effective_rising(uint32_t accumulated, uint32_t latest_levels) {
+    return accumulated & ~latest_levels;
+}
 
 } // namespace deckglide

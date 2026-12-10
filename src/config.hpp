@@ -98,6 +98,9 @@ struct Config {
     bool   osk_auto_dock      = true;   // Auto-dock top when cursor is in bottom viewport & non-exclusive
     bool   osk_exclusive_zone = true;   // Push windows up so OSK doesn't cover text boxes
     bool   osk_split          = false;  // iPad-style split keyboard with transparent center gap
+    std::string osk_one_hand  = "off";  // off | left | right: compact one-sided panel (either pad maps whole panel)
+    int    osk_one_hand_width  = 640;   // One-sided panel width px (480..1000)
+    int    osk_one_hand_height = 360;   // One-sided panel height px (300..760); ~0.55x width like phone keyboards
     double osk_pad_dpi        = 1.85;   // Built-in OSK trackpad reach multiplier (1.0..3.0)
     double osk_pad_overlap    = 0.62;   // Dual-pad center overlap fraction (0.50..0.75)
     bool   osk_auto_capitalize = true;  // Auto-capitalize start of sentence in built-in OSK
@@ -152,9 +155,13 @@ inline std::filesystem::path default_config_path() {
 }
 
 inline double parse_double(const std::string& val, double lo, double hi, double fallback) {
-    double v = std::stod(val);
-    if (!std::isfinite(v)) return fallback;
-    return std::clamp(v, lo, hi);
+    try {
+        double v = std::stod(val);
+        if (!std::isfinite(v)) return fallback;
+        return std::clamp(v, lo, hi);
+    } catch (...) {
+        return fallback;
+    }
 }
 
 inline std::string trim(std::string s) {
@@ -217,6 +224,9 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "osk_auto_dock = " << (def.osk_auto_dock ? "true" : "false") << "\n"
         << "osk_exclusive_zone = true\n"
         << "osk_split = false\n"
+        << "osk_one_hand = off   # off | left | right (compact one-sided panel)\n"
+        << "osk_one_hand_width = " << def.osk_one_hand_width << "\n"
+        << "osk_one_hand_height = " << def.osk_one_hand_height << "\n"
         << "osk_pad_dpi = " << def.osk_pad_dpi << "\n"
         << "osk_pad_overlap = " << def.osk_pad_overlap << "\n"
         << "osk_auto_capitalize = " << (def.osk_auto_capitalize ? "true" : "false") << "\n"
@@ -295,6 +305,15 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
 
         std::string key = trim(t.substr(0, eq));
         std::string val = trim(t.substr(eq + 1));
+        auto parse_int = [&](const std::string& v, int lo, int hi, int prev_v) {
+            try {
+                return std::clamp(std::stoi(v), lo, hi);
+            } catch (...) {
+                std::cerr << "[deckglide] WARNING: invalid integer value '" << v
+                          << "' for key '" << key << "' — keeping previous value\n";
+                return prev_v;
+            }
+        };
         auto apply_binding = [&](ActionBinding& dst, const ActionBinding& prev_dst) {
             ActionBinding parsed{};
             if (parse_action_strict(val, parsed)) {
@@ -306,12 +325,12 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             }
         };
         try {
-            if (key == "rpad_sensitivity")         cfg.rpad_sensitivity    = parse_double(val, 0.05, 10.0, cfg.rpad_sensitivity);
-            else if (key == "rpad_accel")          cfg.rpad_accel          = parse_double(val, 0.5, 3.0, cfg.rpad_accel);
-            else if (key == "rpad_jitter")         cfg.rpad_jitter         = parse_double(val, 0.0, 5.0, cfg.rpad_jitter);
-            else if (key == "rpad_decay")          cfg.rpad_decay          = parse_double(val, 0.0, 1.0, cfg.rpad_decay);
-            else if (key == "rpad_click_force")    cfg.rpad_click_force    = parse_double(val, 0.0, 0.9, cfg.rpad_click_force);
-            else if (key == "lpad_click_force")    cfg.lpad_click_force    = parse_double(val, 0.0, 0.9, cfg.lpad_click_force);
+            if (key == "rpad_sensitivity")         cfg.rpad_sensitivity    = parse_double(val, 0.05, 10.0, prev.rpad_sensitivity);
+            else if (key == "rpad_accel")          cfg.rpad_accel          = parse_double(val, 0.5, 3.0, prev.rpad_accel);
+            else if (key == "rpad_jitter")         cfg.rpad_jitter         = parse_double(val, 0.0, 5.0, prev.rpad_jitter);
+            else if (key == "rpad_decay")          cfg.rpad_decay          = parse_double(val, 0.0, 1.0, prev.rpad_decay);
+            else if (key == "rpad_click_force")    cfg.rpad_click_force    = parse_double(val, 0.0, 0.9, prev.rpad_click_force);
+            else if (key == "lpad_click_force")    cfg.lpad_click_force    = parse_double(val, 0.0, 0.9, prev.lpad_click_force);
             else if (key == "lpad_scroll_mode") {
                 if (val == "linear" || val == "circular") cfg.lpad_scroll_mode = val;
                 else {
@@ -320,25 +339,25 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     cfg.lpad_scroll_mode = prev.lpad_scroll_mode;
                 }
             }
-            else if (key == "lpad_scroll_sens")    cfg.lpad_scroll_sens    = parse_double(val, 0.001, 5.0, cfg.lpad_scroll_sens);
-            else if (key == "lpad_circular_sens")  cfg.lpad_circular_sens  = parse_double(val, 0.05, 10.0, cfg.lpad_circular_sens);
-            else if (key == "lpad_decay")          cfg.lpad_decay          = parse_double(val, 0.0, 1.0, cfg.lpad_decay);
-            else if (key == "natural_scroll")      cfg.natural_scroll      = parse_bool(val, cfg.natural_scroll);
-            else if (key == "rstick_speed")        cfg.rstick_speed        = parse_double(val, 0.1, 40.0, cfg.rstick_speed);
-            else if (key == "stick_deadzone")          cfg.stick_deadzone          = parse_double(val, 0.0, 0.9, cfg.stick_deadzone);
-            else if (key == "trigger_click_threshold") cfg.trigger_click_threshold = parse_double(val, 0.0, 0.9, cfg.trigger_click_threshold);
-            else if (key == "haptics_enabled")     cfg.haptics_enabled     = parse_bool(val, cfg.haptics_enabled);
-            else if (key == "haptics_click_us")    cfg.haptics_click_us    = std::clamp(std::stoi(val), 0, 10000);
-            else if (key == "haptics_move_us")     cfg.haptics_move_us     = std::clamp(std::stoi(val), 0, 10000);
-            else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = std::clamp(std::stoi(val), 0, 10000);
-            else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, cfg.haptics_move_step);
-            else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, cfg.haptics_scroll_step);
+            else if (key == "lpad_scroll_sens")    cfg.lpad_scroll_sens    = parse_double(val, 0.001, 5.0, prev.lpad_scroll_sens);
+            else if (key == "lpad_circular_sens")  cfg.lpad_circular_sens  = parse_double(val, 0.05, 10.0, prev.lpad_circular_sens);
+            else if (key == "lpad_decay")          cfg.lpad_decay          = parse_double(val, 0.0, 1.0, prev.lpad_decay);
+            else if (key == "natural_scroll")      cfg.natural_scroll      = parse_bool(val, prev.natural_scroll);
+            else if (key == "rstick_speed")        cfg.rstick_speed        = parse_double(val, 0.1, 40.0, prev.rstick_speed);
+            else if (key == "stick_deadzone")          cfg.stick_deadzone          = parse_double(val, 0.0, 0.9, prev.stick_deadzone);
+            else if (key == "trigger_click_threshold") cfg.trigger_click_threshold = parse_double(val, 0.0, 0.9, prev.trigger_click_threshold);
+            else if (key == "haptics_enabled")     cfg.haptics_enabled     = parse_bool(val, prev.haptics_enabled);
+            else if (key == "haptics_click_us")    cfg.haptics_click_us    = parse_int(val, 0, 10000, prev.haptics_click_us);
+            else if (key == "haptics_move_us")     cfg.haptics_move_us     = parse_int(val, 0, 10000, prev.haptics_move_us);
+            else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = parse_int(val, 0, 10000, prev.haptics_scroll_us);
+            else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, prev.haptics_move_step);
+            else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, prev.haptics_scroll_step);
             else if (key == "config_version")      { file_version = std::clamp(std::stoi(val), 0, 99); cfg.config_version = file_version; }
-            else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, cfg.brightness_remember);
-            else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, cfg.desktop_double_tap);
-            else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = std::clamp(std::stoi(val), 150, 600);
+            else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, prev.brightness_remember);
+            else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, prev.desktop_double_tap);
+            else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = parse_int(val, 150, 600, prev.desktop_double_tap_ms);
             else if (key == "auto_pause_steam") {
-                cfg.auto_pause_steam = parse_bool(val, cfg.auto_pause_steam);
+                cfg.auto_pause_steam = parse_bool(val, prev.auto_pause_steam);
                 if (!cfg.auto_pause_steam && cfg.steam_mode == "yield") cfg.steam_mode = "ignore";
             }
             else if (key == "steam_mode") {
@@ -347,8 +366,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     cfg.auto_pause_steam = (val == "yield");
                 }
             }
-            else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = std::clamp(std::stoi(val), 300, 5000);
-            else if (key == "osk_backend") {
+            else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = parse_int(val, 300, 5000, prev.mode_hold_ms);            else if (key == "osk_backend") {
                 if (val == "builtin" || val == "plasma" || val == "custom" || val == "none")
                     cfg.osk_backend = val;
                 else {
@@ -357,18 +375,27 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     cfg.osk_backend = prev.osk_backend;
                 }
             }
-            else if (key == "osk_height")          cfg.osk_height          = std::clamp(std::stoi(val), 220, 600);
-            else if (key == "osk_opacity_mode")    cfg.osk_opacity_mode    = std::clamp(std::stoi(val), 0, 2);
-            else if (key == "osk_auto_dock")       cfg.osk_auto_dock       = parse_bool(val, cfg.osk_auto_dock);
-            else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
-            else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, cfg.osk_split);
-            else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, cfg.osk_pad_dpi);
-            else if (key == "osk_pad_overlap")     cfg.osk_pad_overlap     = parse_double(val, 0.50, 0.75, cfg.osk_pad_overlap);
-            else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, cfg.osk_auto_capitalize);
-            else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, cfg.double_space_period);
-            else if (key == "double_space_ms")     cfg.double_space_ms     = std::clamp(std::stoi(val), 100, 1000);
-            else if (key == "auto_correct")        cfg.auto_correct        = parse_bool(val, cfg.auto_correct);
-            else if (key == "osk_command")         cfg.osk_command         = val;
+            else if (key == "osk_height")          cfg.osk_height          = parse_int(val, 220, 600, prev.osk_height);
+            else if (key == "osk_opacity_mode")    cfg.osk_opacity_mode    = parse_int(val, 0, 2, prev.osk_opacity_mode);
+            else if (key == "osk_auto_dock")       cfg.osk_auto_dock       = parse_bool(val, prev.osk_auto_dock);
+            else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, prev.osk_exclusive_zone);
+            else if (key == "osk_split")           cfg.osk_split           = parse_bool(val, prev.osk_split);
+            else if (key == "osk_one_hand") {
+                if (val == "off" || val == "left" || val == "right") cfg.osk_one_hand = val;
+                else {
+                    std::cerr << "[deckglide] WARNING: invalid osk_one_hand '" << val
+                              << "' — keeping previous value '" << prev.osk_one_hand << "'\n";
+                    cfg.osk_one_hand = prev.osk_one_hand;
+                }
+            }
+            else if (key == "osk_one_hand_width")  cfg.osk_one_hand_width  = parse_int(val, 480, 1000, prev.osk_one_hand_width);
+            else if (key == "osk_one_hand_height") cfg.osk_one_hand_height = parse_int(val, 300, 760, prev.osk_one_hand_height);
+            else if (key == "osk_pad_dpi")         cfg.osk_pad_dpi         = parse_double(val, 1.0, 3.0, prev.osk_pad_dpi);
+            else if (key == "osk_pad_overlap")     cfg.osk_pad_overlap     = parse_double(val, 0.50, 0.75, prev.osk_pad_overlap);
+            else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, prev.osk_auto_capitalize);
+            else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, prev.double_space_period);
+            else if (key == "double_space_ms")     cfg.double_space_ms     = parse_int(val, 100, 1000, prev.double_space_ms);
+            else if (key == "auto_correct")        cfg.auto_correct        = parse_bool(val, prev.auto_correct);            else if (key == "osk_command")         cfg.osk_command         = val;
             else if (key == "osk_close_command")   cfg.osk_close_command   = val;
             else if (key == "dpad_up") apply_binding(cfg.bind.dpad_up, prev.bind.dpad_up);
             else if (key == "dpad_down") apply_binding(cfg.bind.dpad_down, prev.bind.dpad_down);

@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <csignal>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -172,14 +174,14 @@ void test_typed_history_and_smart_bar() {
     auto empty_bar = compute_smart_bar(empty_h, {}, no_commit);
     check(empty_bar.empty(), "SmartBar: empty when no words or actions");
 
-    // SmartBar: ranking order correction-undo > delete-word > undo-commit > language
+    // SmartBar: ranking order correction-undo > delete-word > undo-commit (no dead LANGUAGE pill)
     TypedHistory non_empty;
     non_empty.push_char('h');
     non_empty.push_char('i');
     LastCommit commit{true, 3, ""};
     CorrectionUndo corr{true, "teh", 4};
-    auto items = compute_smart_bar(non_empty, {"hello", "help"}, commit, corr, "EN");
-    check(items.size() == 6, "SmartBar: 2 WORD + 4 ACTION items");
+    auto items = compute_smart_bar(non_empty, {"hello", "help"}, commit, corr);
+    check(items.size() == 5, "SmartBar: 2 WORD + 3 ACTION items (LANGUAGE pill removed)");
     check(items[0].kind == BarKind::WORD && items[0].label == "hello", "SmartBar: word 0");
     check(items[1].kind == BarKind::WORD && items[1].label == "help", "SmartBar: word 1");
     check(items[2].kind == BarKind::ACTION && items[2].action == BarAction::KEEP_ORIGINAL && items[2].label == "keep teh",
@@ -188,12 +190,13 @@ void test_typed_history_and_smart_bar() {
           "SmartBar: rank 2 action is delete-word");
     check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::UNDO_COMMIT && items[4].label == "undo",
           "SmartBar: rank 3 action is undo-commit");
-    check(items[5].kind == BarKind::ACTION && items[5].action == BarAction::LANGUAGE && items[5].label == "EN",
-          "SmartBar: rank 4 action is language");
 
     auto rects = compute_bar_rects(items, 1280);
     check(rects.size() == items.size(), "SmartBar: rect count matches item count");
     check(hit_bar_rects(rects, rects[2].x + 10.0, rects[2].y + 10.0) == 2, "SmartBar: hit_bar_rects hits action pill");
+    check(rects[0].h >= 40.0, "SmartBar: pill height is a phone-sized touch target");
+    check(hit_bar_rects(rects, rects[0].x + 10.0, rects[0].y + rects[0].h + 5.0) == 0,
+          "SmartBar: tap just below pill still hits pill (gap tolerance)");
     check(hit_bar_rects(rects, 10.0, 200.0) == -1, "SmartBar: hit_bar_rects misses outside bar");
 
     // Split Mode SmartBar: WORD pills stay inside left_panel, ACTION pills inside right_panel,
@@ -214,6 +217,19 @@ void test_typed_history_and_smart_bar() {
     }
     check(words_in_left, "SmartBar split: all WORD pills stay inside left panel");
     check(actions_in_right, "SmartBar split: all ACTION pills stay inside right panel");
+    check(rects[0].y + rects[0].h + 6.0 < gy, "SmartBar: pill hit area ends above number row (grid_y)");
+
+    // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key.
+    {
+        PanelRect lp2{}, rp2{};
+        double gx2 = 0, gy2 = 0, gw2 = 0, gh2 = 0;
+        auto lrects = compute_layout(1280, 360, false, lp2, rp2, gx2, gy2, gw2, gh2);
+        const double ymid = lrects[0].y + lrects[0].h * 0.5;
+        check(hit_test(lrects, gx2 + gw2, ymid) == 11,
+              "HitTest: exact right grid edge hits last key in row");
+        check(hit_test(lrects, gx2 + gw2 + 5.0, ymid) == -1,
+              "HitTest: beyond right edge (outside tolerance) misses");
+    }
 }
 
 
@@ -266,8 +282,10 @@ void test_auto_shift() {
         for (char c : s) h.push_char(c);
     };
 
-    // Empty -> upper
-    check(auto_shift(h), "AutoShift: empty history -> upper");
+    // Fresh/unknown context (reopen mid-text) -> no auto upper; known-empty -> upper.
+    check(!auto_shift(h), "AutoShift: fresh unknown context -> lower");
+    h.note_field_empty();
+    check(auto_shift(h), "AutoShift: known-empty history -> upper");
 
     // "hello " -> lower
     push_str("hello ");
@@ -303,9 +321,36 @@ void test_auto_shift() {
     // Caps lock overrides; one-key override suppresses auto-shift
     push_str("hello ");
     check(is_effective_upper(false, true, true, false, h), "AutoShift: caps lock overrides lower");
-    h.clear();
+    h.note_field_empty();
     check(!is_effective_upper(false, false, true, true, h), "AutoShift: one-key override suppresses auto-shift");
     check(is_effective_upper(false, false, true, false, h), "AutoShift: active when not overridden");
+
+    // Regression: non-empty then cleared (reopen-mid-text) -> unknown -> lower
+    push_str("hello");
+    h.clear();
+    check(!auto_shift(h), "AutoShiftReg: non-empty-then-cleared -> lower");
+    // Arrow-then-letter: cursor movement makes context unknown
+    push_str("hi");
+    h.record_key(KEY_LEFT, false);
+    check(!auto_shift(h), "AutoShiftReg: after cursor arrow -> lower");
+    h.record_key(KEY_A, false);
+    check(!auto_shift(h), "AutoShiftReg: arrow-then-letter known tail 'a' -> lower");
+    // Backspace to empty from non-empty -> unknown -> lower
+    push_str("a");
+    h.record_key(KEY_BACKSPACE, false);
+    check(h.empty() && !auto_shift(h), "AutoShiftReg: backspace-to-empty -> lower");
+    // KEY_DELETE clears/invalidates like cursor keys
+    push_str("hi. ");
+    check(auto_shift(h), "AutoShiftReg: known sentence end -> upper (pre-delete)");
+    h.record_key(KEY_DELETE, false);
+    check(h.empty() && !auto_shift(h), "AutoShiftReg: KEY_DELETE clears history/context");
+
+    // Caps/Shift scoping helper: only printable keys transform.
+    check(is_printable_key(KEY_A) && is_printable_key(KEY_1) && is_printable_key(KEY_MINUS),
+          "ShiftScope: letters/digits/punct are printable");
+    check(!is_printable_key(KEY_TAB) && !is_printable_key(KEY_LEFT) && !is_printable_key(KEY_BACKSPACE) &&
+          !is_printable_key(KEY_ENTER) && !is_printable_key(KEY_DELETE) && !is_printable_key(KEY_SPACE),
+          "ShiftScope: Tab/arrows/Backspace/Enter/Delete/Space not printable");
 }
 
 
@@ -915,6 +960,127 @@ void test_hold_both_detector() {
     }
 }
 
+void test_ipc_edge_drain() {
+    using namespace deckglide;
+    // Pure first-frame masking: held-at-open masked, completed tap preserved.
+    check(first_frame_effective_rising(OSK_BTN_A, 0) == OSK_BTN_A,
+          "IpcDrain: first-frame completed tap (level up) preserved");
+    check(first_frame_effective_rising(OSK_BTN_X, OSK_BTN_X) == 0,
+          "IpcDrain: first-frame held-at-open button masked");
+    check((first_frame_effective_rising(OSK_BTN_A | OSK_BTN_X, OSK_BTN_X) == OSK_BTN_A),
+          "IpcDrain: first-frame tap fires while held opening button masked");
+
+    const char* prev_xdg = std::getenv("XDG_RUNTIME_DIR");
+    const std::string saved_xdg = prev_xdg ? prev_xdg : "";
+    const std::filesystem::path ipc_dir =
+        "/tmp/deckglide_test_drain_" + std::to_string(::getpid());
+    std::error_code ec;
+    std::filesystem::create_directories(ipc_dir, ec);
+    ::setenv("XDG_RUNTIME_DIR", ipc_dir.c_str(), 1);
+    OskServer server;
+    OskClient client;
+    check(server.start() && client.connect_daemon() && server.poll_accept(),
+          "IpcDrain: socket setup");
+    auto send = [&](uint32_t btns) {
+        OskInputFrame f{};
+        f.buttons = btns;
+        server.send_frame(f);
+    };
+    // Tap fully inside intermediate queued frames: A down/up, B down/up, A down/up.
+    send(0);
+    send(OSK_BTN_A);
+    send(0);
+    send(OSK_BTN_B);
+    send(0);
+    send(OSK_BTN_A);
+    send(OSK_BTN_LPAD_PRESS | OSK_BTN_LPAD_TOUCH);
+    send(0);
+    OskInputFrame out{};
+    uint32_t rising = 0;
+    int rc = client.recv_drain(out, rising);
+    check(rc == 1 && out.buttons == 0, "IpcDrain: latest levels returned");
+    check((rising & OSK_BTN_A) != 0, "IpcDrain: tap in intermediate frames accumulated (A)");
+    check((rising & OSK_BTN_B) != 0, "IpcDrain: rapid rollover tap accumulated (B)");
+    check((rising & OSK_BTN_LPAD_PRESS) != 0, "IpcDrain: pad press+release in one drain accumulated");
+
+    // Sequential frames API: order preserved, repeated taps each present.
+    {
+        OskInputFrame seq[8]{};
+        send(OSK_BTN_A); send(0); send(OSK_BTN_A); send(0);
+        int n = client.recv_drain_frames(seq, 8);
+        check(n == 4 && seq[0].buttons == OSK_BTN_A && seq[1].buttons == 0 &&
+              seq[2].buttons == OSK_BTN_A && seq[3].buttons == 0,
+              "IpcDrain: sequential frames preserve repeated taps in order");
+    }
+
+    // Cap: 80 frames alternating; drain caps at 64, overflow counted, rest follows.
+    for (int i = 0; i < 80; ++i) send((i % 2) ? 0u : static_cast<uint32_t>(OSK_BTN_A));
+    uint32_t r1 = 0;
+    check(client.recv_drain(out, r1) == 1 && (r1 & OSK_BTN_A), "IpcDrain: capped drain still accumulates");
+    check(client.overflow_drains() >= 1, "IpcDrain: overflow counted when cap hit with frames pending");
+    uint32_t r2 = 0;
+    check(client.recv_drain(out, r2) == 1, "IpcDrain: leftover frames delivered next drain");
+
+    // Identical-frame equality covers buttons+axes+forces.
+    {
+        OskInputFrame x{}; x.buttons = OSK_BTN_A; x.lpad_x = 5; x.rpad_force = 9;
+        OskInputFrame y = x;
+        check(osk_frame_equal(x, y), "FrameEq: identical frames equal");
+        y.rpad_force = 10;
+        check(!osk_frame_equal(x, y), "FrameEq: force difference detected");
+        y = x; y.lstick_y = -1;
+        check(!osk_frame_equal(x, y), "FrameEq: axis difference detected");
+        // Suppressable: small axis noise suppressable, button/force/large-axis not.
+        y = x; y.lstick_y = static_cast<int16_t>(x.lstick_y + 32);
+        check(osk_frame_suppressable(x, y), "FrameEq: small stick noise suppressable");
+        y = x; y.buttons ^= OSK_BTN_A;
+        check(!osk_frame_suppressable(x, y), "FrameEq: button change never suppressable");
+        y = x; y.rpad_force = static_cast<uint16_t>(x.rpad_force + 1);
+        check(!osk_frame_suppressable(x, y), "FrameEq: force change never suppressable");
+        y = x; y.lpad_x = static_cast<int16_t>(x.lpad_x + 65);
+        check(!osk_frame_suppressable(x, y), "FrameEq: large axis change not suppressable");
+    }
+
+    // Opening ring: replay preserves order; overflow overwrites oldest + counts.
+    {
+        FrameRing ring;
+        OskInputFrame f{};
+        f.buttons = OSK_BTN_X; ring.push(f);
+        f.buttons = 0; ring.push(f);
+        f.buttons = OSK_BTN_A; ring.push(f);
+        check(ring.size() == 3, "Ring: holds opening frames");
+        check(ring.pop_front(f) && f.buttons == OSK_BTN_X, "Ring: replay order 1 (opening button down)");
+        check(ring.pop_front(f) && f.buttons == 0, "Ring: replay order 2 (release)");
+        check(ring.pop_front(f) && f.buttons == OSK_BTN_A, "Ring: replay order 3 (tap after connect window)");
+        check(!ring.pop_front(f), "Ring: empty after replay");
+        FrameRing small;
+        for (size_t i = 0; i < FrameRing::kCapacity + 5; ++i) { f.buttons = static_cast<uint32_t>(i); small.push(f); }
+        check(small.size() == FrameRing::kCapacity && small.overwritten() == 5,
+              "Ring: overflow overwrites oldest and counts");
+        check(small.pop_front(f) && f.buttons == 5, "Ring: oldest surviving frame is correct after overflow");
+        small.clear();
+        check(small.empty() && small.overwritten() == 0, "Ring: clear() resets buffer and overwritten counter");
+    }
+
+    // Partial drain on disconnect: queued frames are delivered before the EOF surfaces.
+    {
+        OskInputFrame seq[4]{};
+        send(OSK_BTN_A);
+        send(0);
+        server.close_client(); // peer goes away after queueing
+        int n = client.recv_drain_frames(seq, 4);
+        check(n == 2 && seq[0].buttons == OSK_BTN_A && seq[1].buttons == 0,
+              "IpcDrain: valid prefix delivered when peer disconnects mid-drain");
+        check(client.recv_drain_frames(seq, 4) == -1, "IpcDrain: disconnect surfaces on next call");
+    }
+
+    client.disconnect();
+    server.close_all();
+    if (prev_xdg) ::setenv("XDG_RUNTIME_DIR", saved_xdg.c_str(), 1);
+    else ::unsetenv("XDG_RUNTIME_DIR");
+    std::filesystem::remove_all(ipc_dir, ec);
+}
+
 void test_config_hardening() {
     const std::filesystem::path tmp_cfg =
         "/tmp/deckglide_test_cfghard_" + std::to_string(::getpid()) + ".ini";
@@ -965,6 +1131,79 @@ void test_config_hardening() {
     check(c7.osk_backend == "plasma", "CfgHard: invalid osk_backend retains previous");
     check(c7.lpad_scroll_mode == "linear", "CfgHard: invalid lpad_scroll_mode retains previous");
 
+    // Invalid numeric/bool/int values retain previous on hot-reload (not defaults).
+    {
+        deckglide::Config prevn;
+        prevn.rpad_sensitivity = 2.0;
+        prevn.brightness_remember = false;
+        prevn.osk_height = 500;
+        write("[Trackpads]\nrpad_sensitivity = bogus\n[General]\nbrightness_remember = tru\nosk_height = bogus\n");
+        auto cn = deckglide::load_config(tmp_cfg, &prevn);
+        check(cn.rpad_sensitivity == 2.0, "CfgHard: invalid double retains previous");
+        check(!cn.brightness_remember, "CfgHard: invalid bool retains previous (no flip to default)");
+        check(cn.osk_height == 500, "CfgHard: invalid int retains previous");
+    }
+    // Empty/truncated binding values retain previous (a = none is the intentional clear).
+    {
+        deckglide::Config prevb;
+        prevb.bind.a = deckglide::parse_action("KEY_SPACE");
+        write("[Bindings]\na =\n");
+        auto cb = deckglide::load_config(tmp_cfg, &prevb);
+        check(cb.bind.a.code == KEY_SPACE, "CfgHard: empty binding retains previous");
+        auto cb2 = deckglide::load_config(tmp_cfg);
+        check(cb2.bind.a.code == KEY_ENTER, "CfgHard: empty binding falls back to default on first load");
+        write("[Bindings]\na = cmd:\n");
+        auto cb3 = deckglide::load_config(tmp_cfg, &prevb);
+        check(cb3.bind.a.code == KEY_SPACE, "CfgHard: empty cmd: retains previous");
+    }
+    // Migration warning contents (stderr captured): stale list + paste block.
+    {
+        write("[Bindings]\nl3 = KEY_LEFTSHIFT\nr3 = BTN_LEFT\n");
+        const std::string warn_path = tmp_cfg.string() + ".warn";
+        int saved_err = ::dup(2);
+        int wfd = ::open(warn_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        ::dup2(wfd, 2);
+        auto cwv = deckglide::load_config(tmp_cfg);
+        ::dup2(saved_err, 2);
+        ::close(saved_err);
+        ::close(wfd);
+        std::ifstream win(warn_path);
+        std::string wtext((std::istreambuf_iterator<char>(win)), std::istreambuf_iterator<char>());
+        check(cwv.bind.l3.code == KEY_LEFTSHIFT, "CfgWarn: stale value loaded as-is");
+        check(wtext.find("l3") != std::string::npos && wtext.find("l3 = none") != std::string::npos,
+              "CfgWarn: warning lists stale l3 with paste snippet");
+        check(wtext.find("r3,") == std::string::npos && wtext.find("defaults: l3.") != std::string::npos,
+              "CfgWarn: non-stale keys not listed as stale");
+        std::filesystem::remove(warn_path);
+    }
+
+    // One-hand mode config: valid values, invalid retains previous, dims clamp.
+    {
+        deckglide::Config prevh;
+        prevh.osk_one_hand = "right";
+        write("[General]\nosk_one_hand = left\nosk_one_hand_width = 9999\nosk_one_hand_height = 10\n");
+        auto ch = deckglide::load_config(tmp_cfg, &prevh);
+        check(ch.osk_one_hand == "left", "CfgHard: osk_one_hand=left parses");
+        check(ch.osk_one_hand_width == 1000, "CfgHard: one-hand width clamps to 1000");
+        check(ch.osk_one_hand_height == 300, "CfgHard: one-hand height clamps to 300");
+        write("[General]\nosk_one_hand = sideways\n");
+        auto ch2 = deckglide::load_config(tmp_cfg, &prevh);
+        check(ch2.osk_one_hand == "right", "CfgHard: invalid osk_one_hand retains previous");
+    }
+    // One-hand panel geometry: narrow layout keeps every key inside the panel.
+    {
+        deckglide::osk::PanelRect lp3{}, rp3{};
+        double gx3 = 0, gy3 = 0, gw3 = 0, gh3 = 0;
+        auto prects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3);
+        bool inside = !prects.empty();
+        for (const auto& r : prects) {
+            if (r.x < gx3 || r.y < gy3 || r.x + r.w > gx3 + gw3 + 1.0 || r.y + r.h > gy3 + gh3 + 1.0) inside = false;
+        }
+        check(inside, "OneHand: all keys inside 640x360 panel grid");
+        const double ymid = prects[0].y + prects[0].h * 0.5;
+        check(deckglide::osk::hit_test(prects, gx3 + gw3, ymid) == 11, "OneHand: right edge of panel hits last key");
+    }
+
     // Config version / migration: absent version loads as-is (no auto-edit).
     write("[Bindings]\nl3 = KEY_LEFTSHIFT\n");
     auto cv0 = deckglide::load_config(tmp_cfg);
@@ -979,6 +1218,41 @@ void test_config_hardening() {
     check(c8.bind.a.code == KEY_B, "CfgHard: duplicate key, later value wins");
 
     std::filesystem::remove(tmp_cfg);
+}
+
+void test_uinput_batching() {
+    std::signal(SIGPIPE, SIG_IGN); // failure path writes to a broken pipe on purpose
+    int fds[2];
+    check(::pipe(fds) == 0, "Uinput: pipe created");
+    deckglide::UinputDesktop dev;
+    check(dev.attach_fd(fds[1]), "Uinput: attach test fd");
+    ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    char buf[8192];
+    dev.set_key(KEY_A, true);
+    dev.set_key(KEY_B, true);
+    ssize_t pre = ::read(fds[0], buf, sizeof(buf));
+    check(pre <= 0, "Uinput: events batched, nothing written before sync");
+    check(dev.sync(), "Uinput: sync succeeds");
+    ssize_t n = ::read(fds[0], buf, sizeof(buf));
+    check(n == static_cast<ssize_t>(3 * sizeof(input_event)),
+          "Uinput: one batched write carries A-down, B-down, SYN");
+    if (n == static_cast<ssize_t>(3 * sizeof(input_event))) {
+        auto* evs = reinterpret_cast<input_event*>(buf);
+        check(evs[0].code == KEY_A && evs[0].value == 1 && evs[1].code == KEY_B,
+              "Uinput: batched event order preserved");
+        check(evs[2].type == EV_SYN, "Uinput: batch ends with SYN");
+    }
+    dev.set_key(KEY_A, false);
+    dev.set_key(KEY_B, false);
+    check(dev.sync(), "Uinput: release sync succeeds");
+    (void)::read(fds[0], buf, sizeof(buf)); // drain
+    // Failure path: peer gone -> sync fails and device desync-closes (no stuck keys).
+    ::close(fds[0]);
+    dev.set_key(KEY_C, true);
+    check(!dev.sync(), "Uinput: failed sync reports failure");
+    check(!dev.is_open(), "Uinput: failed sync closes device for reopen");
+    dev.tap_key(KEY_A); // must be a safe no-op on the closed device
+    check(!dev.is_open(), "Uinput: tap on closed device is a safe no-op");
 }
 
 } // namespace
@@ -1269,6 +1543,8 @@ int main() {
     test_pr4_compact_268px_ghost_and_autodock();
     test_pr5_backspace_curve_and_grip_ipc();
     test_pr6_gamescope_xcb_loader_and_steam_mode();
+    test_ipc_edge_drain();
+    test_uinput_batching();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

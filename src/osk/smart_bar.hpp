@@ -147,8 +147,18 @@ class TypedHistory {
 public:
     static constexpr size_t kMaxChars = 32;
 
+    // Context: whether our tail is known to reflect the field at the cursor.
+    // Starts unknown (reopen mid-text in an existing field is indistinguishable
+    // from a fresh empty field, so we must not assume sentence-start).
+    bool context_known() const { return context_known_; }
+    // Marks an empty field as known sentence-start. No production caller yet:
+    // reopening mid-text is indistinguishable from a genuinely empty field, so
+    // production starts unknown; kept for a future real field-empty signal.
+    void note_field_empty() { len_ = 0; context_known_ = true; }
+
     void push_char(char c) {
         if (c == '\0') return;
+        context_known_ = true;
         if (len_ == kMaxChars) {
             for (size_t i = 1; i < kMaxChars; ++i) buf_[i - 1] = buf_[i];
             buf_[kMaxChars - 1] = c;
@@ -159,15 +169,17 @@ public:
 
     void pop() {
         if (len_ > 0) --len_;
+        if (len_ == 0) context_known_ = false; // backspace-to-empty: preceding context unknown
     }
 
     // Approximate local sync after sending Ctrl+Backspace (WORD_DELETE) to the target app.
     void pop_word() {
         while (len_ > 0 && std::isspace(static_cast<unsigned char>(buf_[len_ - 1]))) --len_;
         while (len_ > 0 && !std::isspace(static_cast<unsigned char>(buf_[len_ - 1]))) --len_;
+        if (len_ == 0) context_known_ = false;
     }
 
-    void clear() { len_ = 0; }
+    void clear() { len_ = 0; context_known_ = false; }
 
     void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false) {
         if (has_non_shift_mod) {
@@ -179,9 +191,10 @@ public:
             pop();
             return;
         }
-        // Cursor navigation invalidates our local tail assumption
+        // Cursor navigation / Delete invalidates our local tail assumption.
         if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN ||
-            code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN) {
+            code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
+            code == KEY_DELETE) {
             clear();
             return;
         }
@@ -206,7 +219,17 @@ public:
 private:
     std::array<char, kMaxChars> buf_{};
     size_t len_ = 0;
+    bool context_known_ = false;
 };
+
+// Printable character keys whose output changes under Shift (letters/digits/punct).
+// Navigation/editing keys (Tab, arrows, Backspace, Enter, Delete, Space) are excluded:
+// Caps/Shift must never transform them into Shift-variants. One-shot Shift is also
+// not consumed by arrows (Shift+Arrow = selection, decided behaviour).
+inline bool is_printable_key(uint16_t code) {
+    const char c = keycode_to_ascii(code, false);
+    return c != '\0' && c != '\n' && c != '\t' && c != ' ';
+}
 
 // SmartBar item model
 enum class BarKind : uint8_t {
@@ -219,7 +242,6 @@ enum class BarAction : uint8_t {
     KEEP_ORIGINAL, // Restore word before auto-correct
     WORD_DELETE,   // Send Ctrl+Backspace (WORD_DELETE IPC)
     UNDO_COMMIT,   // Revert last glide/suggestion commit
-    LANGUAGE,      // Placeholder rank slot for future multi-language toggle
     MACRO_TAB,     // Idle terminal quick-pill: Tab
     MACRO_CTRL_C,  // Idle terminal quick-pill: Ctrl+C
     MACRO_CTRL_R,  // Idle terminal quick-pill: Ctrl+R (reverse history search)
@@ -249,13 +271,12 @@ struct CorrectionUndo {
 };
 
 // Pure function computing SmartBar items from current typing state.
-// Action ranking: correction-undo > delete-word > undo-commit > language.
+// Action ranking: correction-undo > delete-word > undo-commit.
 inline std::vector<BarItem> compute_smart_bar(
     const TypedHistory& history,
     const std::vector<std::string>& suggestions,
     const LastCommit& last_commit,
-    const CorrectionUndo& correction = {},
-    const std::string& lang_label = {}) {
+    const CorrectionUndo& correction = {}) {
 
     std::vector<BarItem> items;
     items.reserve(6);
@@ -269,7 +290,7 @@ inline std::vector<BarItem> compute_smart_bar(
     }
 
     // 2. Contextual action pills in strict priority order:
-    //    correction-undo > delete-word > undo-commit > language
+    //    correction-undo > delete-word > undo-commit
     if (correction.active && !correction.original.empty()) {
         items.push_back({BarKind::ACTION, BarAction::KEEP_ORIGINAL,
                          "keep " + correction.original, correction.original});
@@ -279,9 +300,6 @@ inline std::vector<BarItem> compute_smart_bar(
     }
     if (last_commit.active && last_commit.committed_len > 0) {
         items.push_back({BarKind::ACTION, BarAction::UNDO_COMMIT, "undo", last_commit.previous_text});
-    }
-    if (!lang_label.empty()) {
-        items.push_back({BarKind::ACTION, BarAction::LANGUAGE, lang_label, lang_label});
     }
 
     return items;
@@ -318,9 +336,8 @@ inline std::vector<BarRect> compute_bar_rects(
     if (items.empty() || width <= 0) return rects;
 
     const bool compact = (surface_h <= 300);
-    const double pill_h = compact ? 24.0 : 28.0;
-    const double py     = compact ? 5.0  : 8.0;
-
+    const double pill_h = compact ? 24.0 : 40.0; // phone-sized touch target when not compact
+    const double py     = compact ? 5.0  : 6.0;
     auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         if (idxs.empty() || box_w <= 0.0) return;
         const double max_total_w = std::max(60.0, box_w);
@@ -390,8 +407,9 @@ inline std::vector<BarRect> compute_bar_rects(
 inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y) {
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
-        // Slight vertical tolerance (6..38px) for comfortable finger taps
-        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 2.0) && y <= (r.y + r.h + 2.0)) {
+        // Vertical tolerance: generous below into the gap before the number row
+        // (grid starts at y=58; pill bottom is 46, +6 -> 52, still above keys).
+        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 4.0) && y <= (r.y + r.h + 6.0)) {
             return i;
         }
     }
@@ -422,8 +440,11 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
 
 
 // Phone-style auto-capitalization from TypedHistory tail:
-// true if empty, or last non-space char is '.', '!', '?', or '\n'; otherwise false.
+// true only on known sentence-start (known-empty, or last non-space char is
+// '.', '!', '?', or '\n'); false on unknown context (fresh/reopened field,
+// after cursor movement, or backspace-to-empty-from-nonempty).
 inline bool auto_shift(const TypedHistory& history) {
+    if (!history.context_known()) return false;
     if (history.empty()) return true;
     const std::string_view v = history.view();
     size_t i = v.size();

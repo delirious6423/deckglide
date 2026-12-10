@@ -69,15 +69,17 @@ inline bool parse_action_strict(const std::string& raw, ActionBinding& out) {
     std::string lower = raw;
     std::transform(lower.begin(), lower.end(), lower.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (raw.empty() || lower == "none") {
+    if (lower == "none") {
         out = {};
         return true;
     }
+    if (raw.empty()) return false; // truncated save: retain previous (see load_config)
     if (lower == "osk") {
         out = {ActionBinding::Kind::OSK, 0, {}};
         return true;
     }
     if (lower.rfind("cmd:", 0) == 0) {
+        if (raw.size() == 4) return false; // empty command: retain previous
         out = {ActionBinding::Kind::CMD, 0, raw.substr(4)};
         return true;
     }

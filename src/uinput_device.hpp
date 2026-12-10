@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <iostream>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -81,8 +82,21 @@ public:
         wheel_detent_h_ = 0;
     }
 
+    // Test seam: attach an externally provided fd instead of opening /dev/uinput.
+    bool attach_fd(int fd) {
+        if (fd_ >= 0 || fd < 0) return false;
+        fd_ = fd;
+        key_state_.reset();
+        snap_key_.reset();
+        snap_valid_ = false;
+        batch_n_ = 0;
+        dirty_ = false;
+        return true;
+    }
+
     void release_all_keys() {
         if (fd_ < 0) return;
+        if (batch_n_ == 0 && !snap_valid_) { snap_key_ = key_state_; snap_valid_ = true; }
         bool any = false;
         for (uint16_t code : registered_keys_) {
             if (key_state_.test(code)) {
@@ -108,6 +122,7 @@ public:
     void set_key(uint16_t code, bool pressed) {
         if (fd_ < 0 || code == 0 || code >= KEY_CNT) return;
         if (key_state_.test(code) == pressed) return;
+        if (batch_n_ == 0 && !snap_valid_) { snap_key_ = key_state_; snap_valid_ = true; }
         key_state_.set(code, pressed);
         emit_raw(EV_KEY, code, pressed ? 1 : 0);
         dirty_ = true;
@@ -117,7 +132,7 @@ public:
         set_key(code, true);
         sync();
         set_key(code, false);
-        sync();
+        if (!sync()) release_all_keys(); // never leave a one-shot key held on failure
     }
 
     void add_rel(uint16_t code, double delta) {
@@ -161,24 +176,62 @@ public:
         return std::abs(lo);
     }
 
-    void sync() {
-        if (fd_ < 0 || !dirty_) return;
-        emit_raw(EV_SYN, SYN_REPORT, 0);
-        dirty_ = false;
+    bool sync() {
+        if (fd_ < 0) { batch_n_ = 0; dirty_ = false; snap_valid_ = false; return false; }
+        if (!dirty_ && batch_n_ == 0) return true;
+        if (batch_n_ >= batch_.size() && !flush_batch()) return false;
+        input_event syn{};
+        syn.type = EV_SYN; syn.code = SYN_REPORT; syn.value = 0;
+        batch_[batch_n_++] = syn;
+        return flush_batch();
     }
 
 private:
+    // Batched emit: accumulate events, one write per sync(). On an incomplete
+    // write we cannot roll back reliably (a prefix may already be queued in the
+    // kernel), so the device is destroyed/closed and reopened by the caller's
+    // retry loop; level state resets so the next frame re-emits everything.
+    bool flush_batch() {
+        if (fd_ < 0 || batch_n_ == 0) { batch_n_ = 0; dirty_ = false; snap_valid_ = false; return fd_ >= 0; }
+        ssize_t n = ::write(fd_, batch_.data(), batch_n_ * sizeof(input_event));
+        const bool ok = n == static_cast<ssize_t>(batch_n_ * sizeof(input_event));
+        batch_n_ = 0;
+        dirty_ = false;
+        snap_valid_ = false;
+        if (!ok) {
+            if (!logged_write_fail_) {
+                logged_write_fail_ = true;
+                std::cerr << "[deckglide] uinput write failed — closing device for reopen\n";
+            }
+            key_state_.reset();
+            ::ioctl(fd_, UI_DEV_DESTROY);
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        return true;
+    }
+
     void emit_raw(uint16_t type, uint16_t code, int32_t value) {
+        if (fd_ < 0) return;
+        if (batch_n_ == 0 && !snap_valid_) { snap_key_ = key_state_; snap_valid_ = true; }
+        if (batch_n_ >= batch_.size()) { if (!sync()) return; }
         input_event ev{};
         ev.type  = type;
         ev.code  = code;
         ev.value = value;
-        [[maybe_unused]] ssize_t n = ::write(fd_, &ev, sizeof(ev));
+        batch_[batch_n_++] = ev;
+        dirty_ = true;
     }
 
     int fd_ = -1;
     bool dirty_ = false;
+    bool logged_write_fail_ = false;
+    std::array<input_event, 256> batch_{};
+    size_t batch_n_ = 0;
     std::bitset<KEY_CNT> key_state_{};
+    std::bitset<KEY_CNT> snap_key_{};
+    bool snap_valid_ = false;
     std::vector<uint16_t> registered_keys_;
     std::array<double, REL_CNT> rel_accum_{};
     int32_t wheel_detent_v_ = 0;
@@ -271,6 +324,7 @@ public:
     void set_btn(uint16_t code, bool pressed) {
         if (fd_ < 0 || code >= KEY_CNT) return;
         if (btn_state_.test(code) == pressed) return;
+        if (batch_n_ == 0 && !snap_valid_) { snap_btn_ = btn_state_; snap_abs_ = abs_state_; snap_valid_ = true; }
         btn_state_.set(code, pressed);
         emit_raw(EV_KEY, code, pressed ? 1 : 0);
         dirty_ = true;
@@ -279,30 +333,69 @@ public:
     void set_abs(uint16_t code, int32_t value) {
         if (fd_ < 0 || code >= ABS_CNT) return;
         if (abs_state_[code] == value) return;
+        if (batch_n_ == 0 && !snap_valid_) { snap_btn_ = btn_state_; snap_abs_ = abs_state_; snap_valid_ = true; }
         abs_state_[code] = value;
         emit_raw(EV_ABS, code, value);
         dirty_ = true;
     }
 
-    void sync() {
-        if (fd_ < 0 || !dirty_) return;
-        emit_raw(EV_SYN, SYN_REPORT, 0);
-        dirty_ = false;
+    bool sync() {
+        if (fd_ < 0) { batch_n_ = 0; dirty_ = false; snap_valid_ = false; return false; }
+        if (!dirty_ && batch_n_ == 0) return true;
+        if (batch_n_ >= batch_.size() && !flush_batch()) return false;
+        input_event syn{};
+        syn.type = EV_SYN; syn.code = SYN_REPORT; syn.value = 0;
+        batch_[batch_n_++] = syn;
+        return flush_batch();
     }
 
 private:
+    // Incomplete write = desync (prefix may be queued in kernel): destroy/close
+    // and let the retry loop reopen; state resets so levels re-emit next frame.
+    bool flush_batch() {
+        if (fd_ < 0 || batch_n_ == 0) { batch_n_ = 0; dirty_ = false; snap_valid_ = false; return fd_ >= 0; }
+        ssize_t n = ::write(fd_, batch_.data(), batch_n_ * sizeof(input_event));
+        const bool ok = n == static_cast<ssize_t>(batch_n_ * sizeof(input_event));
+        batch_n_ = 0;
+        dirty_ = false;
+        snap_valid_ = false;
+        if (!ok) {
+            if (!logged_write_fail_) {
+                logged_write_fail_ = true;
+                std::cerr << "[deckglide] gamepad uinput write failed — closing device for reopen\n";
+            }
+            btn_state_.reset();
+            abs_state_.fill(0);
+            ::ioctl(fd_, UI_DEV_DESTROY);
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        return true;
+    }
+
     void emit_raw(uint16_t type, uint16_t code, int32_t value) {
+        if (fd_ < 0) return;
+        if (batch_n_ == 0 && !snap_valid_) { snap_btn_ = btn_state_; snap_abs_ = abs_state_; snap_valid_ = true; }
+        if (batch_n_ >= batch_.size()) { if (!sync()) return; }
         input_event ev{};
         ev.type  = type;
         ev.code  = code;
         ev.value = value;
-        [[maybe_unused]] ssize_t n = ::write(fd_, &ev, sizeof(ev));
+        batch_[batch_n_++] = ev;
+        dirty_ = true;
     }
 
     int fd_ = -1;
     bool dirty_ = false;
+    bool logged_write_fail_ = false;
+    std::array<input_event, 64> batch_{};
+    size_t batch_n_ = 0;
     std::bitset<KEY_CNT> btn_state_{};
+    std::bitset<KEY_CNT> snap_btn_{};
+    bool snap_valid_ = false;
     std::array<int32_t, ABS_CNT> abs_state_{};
+    std::array<int32_t, ABS_CNT> snap_abs_{};
 };
 
 } // namespace deckglide

@@ -28,7 +28,9 @@ mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
 # Locate binaries (works both from release tarball and git repo).
 # Prefer release-sibling binaries next to this script over a possibly stale ../build.
 BIN_DIR="$SCRIPT_DIR/../build"
-[ -x "$SCRIPT_DIR/deckglide" ] && BIN_DIR="$SCRIPT_DIR"
+if [ -x "$SCRIPT_DIR/deckglide" ] && { [ "$INSTALL_OSK" -eq 0 ] || [ -x "$SCRIPT_DIR/deckglide-osk" ]; }; then
+    BIN_DIR="$SCRIPT_DIR"
+fi
 DATA_DIR="$SCRIPT_DIR"
 [ -f "$SCRIPT_DIR/../data/words.txt" ] && DATA_DIR="$SCRIPT_DIR/../data"
 SVC_FILE="$SCRIPT_DIR/deckglide.service"
@@ -83,6 +85,7 @@ if [ "$INSTALL_VD" -eq 1 ]; then
             sleep 1
             kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled true 2>/dev/null || true
             qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+            sleep 1 # script load is async; give KWin a moment before verifying
             # Verify shortcuts actually registered (don't just claim success).
             SHORTCUTS="$(qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames 2>/dev/null || true)"
             for NAME in "DeckGlide: Next Desktop" "DeckGlide: Previous Desktop" "DeckGlide: Remove Current Desktop"; do

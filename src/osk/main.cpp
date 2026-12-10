@@ -171,6 +171,11 @@ struct OskApp {
     bool exclusive_zone = true;
     uint64_t plate_gen = 1;
     bool split_mode = false;
+    enum class OneHandSide { Off, Left, Right };
+    OneHandSide one_hand = OneHandSide::Off;
+    int one_hand_w = 640, one_hand_h = 480;
+    int full_height = 360; // configured full-width bar height (restored when one-hand off)
+    bool one_hand_active() const { return one_hand != OneHandSide::Off; }
     double pad_dpi = 1.85;
     double pad_overlap = 0.62;
     double lpad_click_force = 0.06;
@@ -258,7 +263,64 @@ struct OskApp {
 
     deckglide::OskClient ipc;
 
-    bool effective_split() const { return split_mode && width >= 500; }
+    bool effective_split() const { return !one_hand_active() && split_mode && width >= 500; }
+
+    // Pad X mapping: one-hand mode maps either pad across the whole panel;
+    // split maps to its panel; full mode maps left-pad-left-60% / right-pad-right-64%.
+    double pad_x_for(bool left, double nx) const {
+        if (one_hand_active()) return grid_x + nx * grid_w;
+        if (effective_split()) {
+            const auto& p = left ? left_panel : right_panel;
+            return p.x + 10.0 + nx * (p.w - 20.0);
+        }
+        return left ? (grid_x + nx * (grid_w * 0.60))
+                    : (grid_x + grid_w * 0.36 + nx * (grid_w * 0.64));
+    }
+
+    void apply_surface_mode(bool commit_now = true) {
+        ++plate_gen;
+        if (use_x11) {
+            x11_backend.set_anchor(top_anchored);
+            needs_redraw = true;
+            return;
+        }
+        if (!layer_surf) return;
+        uint32_t anchor = top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
+                                       : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+        const int zone_h = one_hand_active() ? one_hand_h : full_height;
+        const int zone = (exclusive_zone && opacity_mode == 0) ? zone_h : 0;
+        if (one_hand_active()) {
+            zwlr_layer_surface_v1_set_size(layer_surf, static_cast<uint32_t>(one_hand_w),
+                                           static_cast<uint32_t>(one_hand_h));
+            anchor |= (one_hand == OneHandSide::Left
+                           ? ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
+                           : ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        } else {
+            zwlr_layer_surface_v1_set_size(layer_surf, 0, static_cast<uint32_t>(full_height));
+            anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+        }
+        zwlr_layer_surface_v1_set_anchor(layer_surf, anchor);
+        zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, zone);
+        if (commit_now) wl_surface_commit(surface);
+        needs_redraw = true;
+    }
+
+    void cycle_one_hand() {
+        one_hand = one_hand == OneHandSide::Off ? OneHandSide::Right
+                   : one_hand == OneHandSide::Right ? OneHandSide::Left
+                                                     : OneHandSide::Off;
+        pad_glide_side = -1;
+        pad_glide_locked = false;
+        active_touch_id = -1;
+        ptr_dragging = false;
+        glide_active = false;
+        glide_source = GlideSource::NONE;
+        glide_len = 0.0;
+        glide_last_key = -1;
+        glide_trail.clear();
+        apply_surface_mode();
+        rebuild_layout();
+    }
 
     bool has_chord_mods() const {
         return ctrl_mod.is_active() || alt_mod.is_active() || meta_mod.is_active();
@@ -608,18 +670,7 @@ struct OskApp {
 
     void toggle_anchor() {
         top_anchored = !top_anchored;
-        ++plate_gen;
-        if (use_x11) { x11_backend.set_anchor(top_anchored); }
-        else if (layer_surf) {
-            uint32_t anchor = (top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP
-                                            : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
-                              ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-                              ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-            zwlr_layer_surface_v1_set_anchor(layer_surf, anchor);
-            zwlr_layer_surface_v1_set_exclusive_zone(layer_surf, effective_exclusive_zone());
-            wl_surface_commit(surface);
-        }
-        needs_redraw = true;
+        apply_surface_mode();
     }
 
     // Clear pad/glide/repeat state on disconnect/reconnect so stale press-glide
@@ -791,6 +842,9 @@ struct OskApp {
                 glide_last_key = -1;
                 glide_trail.clear();
                 rebuild_layout();
+                return;
+            case deckglide::osk::SpecialKey::ONEHAND:
+                cycle_one_hand();
                 return;
             case deckglide::osk::SpecialKey::CLOSE:
                 std::cerr << "[deckglide-osk] closing: Close key\n";
@@ -1151,7 +1205,7 @@ struct OskApp {
                 lpad_filter.update_raw(frm.lpad_x, frm.lpad_y);
                 double new_cx = 0.0, new_cy = 0.0;
                 lpad_filter.project(true, effective_split(), pad_dpi, pad_overlap, height,
-                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy);
+                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy, one_hand_active());
                 int bar_hit = (new_cy < grid_y) ? hit_bar(new_cx, new_cy) : -1;
                 int key_hit = (bar_hit >= 0)
                     ? -1
@@ -1192,7 +1246,7 @@ struct OskApp {
                 rpad_filter.update_raw(frm.rpad_x, frm.rpad_y);
                 double new_cx = 0.0, new_cy = 0.0;
                 rpad_filter.project(false, effective_split(), pad_dpi, pad_overlap, height,
-                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy);
+                                    left_panel, right_panel, grid_x, grid_w, new_cx, new_cy, one_hand_active());
                 int bar_hit = (new_cy < grid_y) ? hit_bar(new_cx, new_cy) : -1;
                 int key_hit = (bar_hit >= 0)
                     ? -1
@@ -1230,7 +1284,7 @@ struct OskApp {
             lpad_filter.update_raw(frm.lpad_x, frm.lpad_y);
             double ncx = 0.0, ncy = 0.0;
             lpad_filter.project(true, effective_split(), pad_dpi, pad_overlap, height,
-                                left_panel, right_panel, grid_x, grid_w, ncx, ncy);
+                                left_panel, right_panel, grid_x, grid_w, ncx, ncy, one_hand_active());
             lpad_cx = ncx; lpad_cy = ncy;
             int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
             lpad_bar = bar_hit;
@@ -1240,7 +1294,7 @@ struct OskApp {
             rpad_filter.update_raw(frm.rpad_x, frm.rpad_y);
             double ncx = 0.0, ncy = 0.0;
             rpad_filter.project(false, effective_split(), pad_dpi, pad_overlap, height,
-                                left_panel, right_panel, grid_x, grid_w, ncx, ncy);
+                                left_panel, right_panel, grid_x, grid_w, ncx, ncy, one_hand_active());
             rpad_cx = ncx; rpad_cy = ncy;
             int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
             rpad_bar = bar_hit;
@@ -1472,7 +1526,8 @@ struct OskApp {
                 (kd->special == deckglide::osk::SpecialKey::ALT && (symbols ? meta_mod.is_active() : alt_mod.is_active())) ||
                 (kd->special == deckglide::osk::SpecialKey::SUPER && meta_mod.is_active()) ||
                 (kd->special == deckglide::osk::SpecialKey::SYMBOLS && symbols) ||
-                (kd->special == deckglide::osk::SpecialKey::SPLIT && split_mode);
+                (kd->special == deckglide::osk::SpecialKey::SPLIT && split_mode) ||
+                (kd->special == deckglide::osk::SpecialKey::ONEHAND && one_hand_active());
 
             // Key fill
             draw_rounded_rect(cr, kr.x, kr.y, kr.w, kr.h, 8.0);
@@ -1904,6 +1959,12 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--top") == 0) app.top_anchored = true;
     }
     app.split_mode       = cfg.osk_split;
+    app.full_height      = cfg.osk_height;
+    app.one_hand_w       = cfg.osk_one_hand_width;
+    app.one_hand_h       = cfg.osk_one_hand_height;
+    app.one_hand = cfg.osk_one_hand == "left" ? OskApp::OneHandSide::Left
+                   : cfg.osk_one_hand == "right" ? OskApp::OneHandSide::Right
+                                                  : OskApp::OneHandSide::Off;
     app.pad_dpi          = cfg.osk_pad_dpi;
     app.pad_overlap      = cfg.osk_pad_overlap;
     app.lpad_click_force = cfg.lpad_click_force;
@@ -1930,12 +1991,7 @@ int main(int argc, char** argv) {
         app.layer_surf = zwlr_layer_shell_v1_get_layer_surface(
             app.layer_shell, app.surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "deckglide-osk");
 
-        zwlr_layer_surface_v1_set_size(app.layer_surf, 0, static_cast<uint32_t>(app.height));
-        zwlr_layer_surface_v1_set_anchor(app.layer_surf,
-            (app.top_anchored ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surf, app.effective_exclusive_zone());
+        app.apply_surface_mode(false);
         zwlr_layer_surface_v1_set_keyboard_interactivity(app.layer_surf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
         zwlr_layer_surface_v1_add_listener(app.layer_surf, &kLayerListener, &app);
         wl_surface_commit(app.surface);

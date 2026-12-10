@@ -44,7 +44,7 @@ struct PadHoverFilter {
                  int surface_h,
                  const PanelRect& left_panel, const PanelRect& right_panel,
                  double grid_x, double grid_w,
-                 double& out_cx, double& out_cy) const {
+                 double& out_cx, double& out_cy, bool one_hand = false) const {
         const double span = 32767.0 / std::clamp(pad_dpi, 1.0, 3.0);
         const double nx = std::clamp((filt_x + span) / (2.0 * span), 0.0, 1.0);
         const double ny = std::clamp((-filt_y + span) / (2.0 * span), 0.0, 1.0);
@@ -53,7 +53,9 @@ struct PadHoverFilter {
         const double y_max = std::max(y_min + 10.0, static_cast<double>(surface_h) - 8.0);
         out_cy = y_min + ny * (y_max - y_min);
 
-        if (split_mode) {
+        if (one_hand) {
+            out_cx = grid_x + nx * grid_w;
+        } else if (split_mode) {
             const PanelRect& p = is_left_pad ? left_panel : right_panel;
             out_cx = p.x + 10.0 + nx * std::max(1.0, p.w - 20.0);
         } else {

@@ -194,6 +194,9 @@ void test_typed_history_and_smart_bar() {
     auto rects = compute_bar_rects(items, 1280);
     check(rects.size() == items.size(), "SmartBar: rect count matches item count");
     check(hit_bar_rects(rects, rects[2].x + 10.0, rects[2].y + 10.0) == 2, "SmartBar: hit_bar_rects hits action pill");
+    check(rects[0].h >= 40.0, "SmartBar: pill height is a phone-sized touch target");
+    check(hit_bar_rects(rects, rects[0].x + 10.0, rects[0].y + rects[0].h + 5.0) == 0,
+          "SmartBar: tap just below pill still hits pill (gap tolerance)");
     check(hit_bar_rects(rects, 10.0, 200.0) == -1, "SmartBar: hit_bar_rects misses outside bar");
 
     // Split Mode SmartBar: WORD pills stay inside left_panel, ACTION pills inside right_panel,
@@ -214,6 +217,7 @@ void test_typed_history_and_smart_bar() {
     }
     check(words_in_left, "SmartBar split: all WORD pills stay inside left panel");
     check(actions_in_right, "SmartBar split: all ACTION pills stay inside right panel");
+    check(rects[0].y + rects[0].h + 6.0 < gy, "SmartBar: pill hit area ends above number row (grid_y)");
 
     // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key.
     {

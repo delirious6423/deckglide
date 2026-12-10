@@ -1642,7 +1642,7 @@ struct OskApp {
         // Draw top SmartBar (WORD suggestions in blue, contextual ACTION pills with amber outline)
         if (!bar_items.empty() && bar_items.size() == bar_rects.size()) {
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 14.5);
+            cairo_set_font_size(cr, 16.0);
             for (size_t i = 0; i < bar_items.size(); ++i) {
                 const auto& item = bar_items[i];
                 const auto& r = bar_rects[i];

@@ -134,10 +134,9 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const auto& rows = keyboard_rows();
     const bool compact = (height <= 300);
     const double pad_x = std::max(12.0, width * 0.016);
-    const double pad_top = compact ? 34.0 : 42.0; // Room for top SmartBar strip
+    const double pad_top = compact ? 34.0 : 58.0; // Room for top SmartBar strip (40px pills at y=6..46 + gap)
     const double pad_bot = compact ? 6.0  : 14.0;
     const double gap     = compact ? 4.0  : 6.0;
-
     grid_x = pad_x;
     grid_y = pad_top;
     grid_w = width - 2.0 * pad_x;

@@ -336,9 +336,8 @@ inline std::vector<BarRect> compute_bar_rects(
     if (items.empty() || width <= 0) return rects;
 
     const bool compact = (surface_h <= 300);
-    const double pill_h = compact ? 24.0 : 28.0;
-    const double py     = compact ? 5.0  : 8.0;
-
+    const double pill_h = compact ? 24.0 : 40.0; // phone-sized touch target when not compact
+    const double py     = compact ? 5.0  : 6.0;
     auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         if (idxs.empty() || box_w <= 0.0) return;
         const double max_total_w = std::max(60.0, box_w);
@@ -408,8 +407,9 @@ inline std::vector<BarRect> compute_bar_rects(
 inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y) {
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
-        // Slight vertical tolerance (6..38px) for comfortable finger taps
-        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 2.0) && y <= (r.y + r.h + 2.0)) {
+        // Vertical tolerance: generous below into the gap before the number row
+        // (grid starts at y=58; pill bottom is 46, +6 -> 52, still above keys).
+        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 4.0) && y <= (r.y + r.h + 6.0)) {
             return i;
         }
     }

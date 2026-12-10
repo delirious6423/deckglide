@@ -601,6 +601,7 @@ struct OskApp {
             for (size_t i = 0; i < del_count; ++i) {
                 if (send_key(KEY_BACKSPACE, false)) {
                     // Queue dropped mid-composite: abort (counts cleared in enqueue)
+                    cmd_drop_happened_ = false;
                     refresh_smart_bar();
                     return;
                 }
@@ -649,7 +650,7 @@ struct OskApp {
                 for (size_t i = 0; i < correction_undo.replaced_len; ++i) {
                     if (send_key(KEY_BACKSPACE, false)) { aborted = true; break; }
                 }
-                if (aborted) { refresh_smart_bar(); return; }
+                if (aborted) { cmd_drop_happened_ = false; refresh_smart_bar(); return; }
                 const std::string orig = correction_undo.original;
                 correction_undo = {};
                 ext_capslock = deckglide::osk::read_system_capslock_led();
@@ -660,6 +661,7 @@ struct OskApp {
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::UNDO_COMMIT) {
             if (last_commit.active && cmd_queue.empty()) {
+                cmd_drop_happened_ = false;
                 ext_capslock = deckglide::osk::read_system_capslock_led();
                 consume_all_latches();
                 double_space.reset();
@@ -1555,7 +1557,6 @@ struct OskApp {
         const bool rt = (b & deckglide::OSK_BTN_RPAD_TOUCH) != 0;
         const bool lp = (b & deckglide::OSK_BTN_LPAD_PRESS) != 0;
         const bool rp = (b & deckglide::OSK_BTN_RPAD_PRESS) != 0;
-        const bool was_split = effective_split(); // snapshot: mode toggles mid-frame must not re-fire below
         const bool lt_rising = lt && !lpad_active;
         const bool rt_rising = rt && !rpad_active;
         if (!lt) pending_lpad_press = false;
@@ -1767,8 +1768,6 @@ struct OskApp {
         // Trackpad clicks (including SmartBar pill clicks from either pad):
         // A pad press during a trigger-glide must not hijack pad_glide_side
         // (begin_glide would no-op on source mismatch and eat the trigger release).
-        const bool trig_glide_active = glide_active &&
-            (glide_source == GlideSource::TRIG_L || glide_source == GlideSource::TRIG_R);
         // Snap cursor to the thumb's current position on press-rising: the
         // freeze/filter logic can leave the displayed cursor lagging behind a
         // fast-moving thumb, which would register the tap at the previous key.
@@ -1791,7 +1790,8 @@ struct OskApp {
             int bar_hit = (ncy < grid_y) ? hit_bar(ncx, ncy) : -1;
             rpad_bar = bar_hit;
             rpad_key = (bar_hit >= 0) ? -1 : deckglide::osk::resolve_key_hover(keys, ncx, ncy, rpad_key, grid_y);
-        }        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
+        }        const bool was_split = effective_split(); // snapshot after lifts: toggles below must not re-fire
+        if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
             pending_lpad_press = true; // trig/touch glide owns the frame; defer to its end
         if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && glide_active && pad_glide_side < 0)
             pending_rpad_press = true;
@@ -1812,7 +1812,7 @@ struct OskApp {
             }
         }
         if (!was_split && (rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) &&
-            lpad_active && !trig_glide_active) {
+            lpad_active && !glide_active) {
             pending_lpad_press = false;
             if (pad_glide_side >= 0) {
                 pending_lpad_press = true; // rollover consumes it next frame (bar taps defer too)
@@ -1830,7 +1830,7 @@ struct OskApp {
             }
         }
         if (!was_split && (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
-            rpad_active && !trig_glide_active) {
+            rpad_active && !glide_active) {
             pending_rpad_press = false;
             if (pad_glide_side >= 0) {
                 pending_rpad_press = true; // left pad began this same frame; rollover next frame
@@ -2718,7 +2718,7 @@ int main(int argc, char** argv) {
                     }
                     osk_last_virtual_ms = vstart + (rc - 1) * 4;
                 } else {
-                    osk_last_virtual_ms = INT64_MIN; // single frames use real time; re-anchor
+                    osk_last_virtual_ms = batch_base_ms; // anchor: keep clock monotonic across alternation
                     for (int i = 0; i < rc && g_running; ++i) app.handle_ipc_frame(frames[i]);
                 }
                 app.replaying = false;

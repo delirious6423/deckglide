@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
@@ -225,6 +226,129 @@ void handle_button(const deckglide::Config& cfg, const deckglide::ActionBinding&
     edge.prev = pressed;
 }
 
+std::string capture_command(const std::string& cmd) {
+    std::string out;
+    FILE* pipe = ::popen((cmd + " 2>/dev/null").c_str(), "r");
+    if (!pipe) return out;
+    char buf[1024];
+    while (std::fgets(buf, sizeof(buf), pipe)) out += buf;
+    ::pclose(pipe);
+    return out;
+}
+
+int run_doctor() {
+    int failures = 0;
+    auto pass = [&](const std::string& what, const std::string& detail = "") {
+        std::cout << "[ OK ] " << what << (detail.empty() ? "" : ": ") << detail << "\n";
+    };
+    auto warn = [&](const std::string& what, const std::string& detail = "") {
+        std::cout << "[WARN] " << what << (detail.empty() ? "" : ": ") << detail << "\n";
+    };
+    auto fail = [&](const std::string& what, const std::string& hint) {
+        ++failures;
+        std::cout << "[FAIL] " << what << "\n       fix: " << hint << "\n";
+    };
+
+    // HID controller device
+    {
+        bool any = false, accessible = false;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/dev", ec)) {
+            const std::string name = e.path().filename().string();
+            if (name.rfind("hidraw", 0) == 0) {
+                any = true;
+                if (::access(e.path().c_str(), R_OK | W_OK) == 0) accessible = true;
+            }
+        }
+        if (!any) fail("hidraw device", "no /dev/hidraw* found; connect the Steam Deck controller / check the kernel hid driver");
+        else if (!accessible) fail("hidraw permissions", "no readable+writable /dev/hidraw*; SteamOS normally grants deck access — check udev rules/permissions");
+        else pass("hidraw device", "readable+writable /dev/hidraw* present");
+    }
+    // uinput
+    if (::access("/dev/uinput", W_OK) == 0) pass("uinput", "/dev/uinput writable");
+    else fail("uinput", "/dev/uinput not writable; ensure the uinput kernel module is loaded and permissions allow deck");
+
+    const auto cfg_path = deckglide::default_config_path();
+    deckglide::Config cfg = deckglide::load_config(cfg_path);
+    std::cout << "[INFO] config: " << (cfg_path.empty() ? "(none)" : cfg_path.string())
+              << " (config_version=" << cfg.config_version
+              << ", osk_backend=" << cfg.osk_backend << ")\n";
+    if (!cfg_path.empty() && !std::filesystem::exists(cfg_path))
+        warn("config file missing", "will be created with defaults on first daemon run");
+
+    // OSK binary vs backend
+    if (cfg.osk_backend == "builtin") {
+        const char* home = std::getenv("HOME");
+        std::filesystem::path osk_bin = home ? std::filesystem::path(home) / ".local/bin/deckglide-osk" : "";
+        bool ok = !osk_bin.empty() && ::access(osk_bin.c_str(), X_OK) == 0;
+        if (!ok) { // sibling of running executable
+            std::error_code ec;
+            auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+            if (!ec) ok = ::access((exe.parent_path() / "deckglide-osk").c_str(), X_OK) == 0;
+        }
+        if (ok) pass("builtin OSK binary", "deckglide-osk executable found");
+        else fail("builtin OSK binary", "deckglide-osk not found; re-run install.sh (or set osk_backend = plasma/none)");
+    } else if (cfg.osk_backend == "custom") {
+        if (!cfg.osk_command.empty()) pass("custom OSK command", "configured");
+        else fail("custom OSK command", "osk_command is empty while osk_backend = custom");
+    } else {
+        pass("OSK backend", cfg.osk_backend + " (no builtin binary required)");
+    }
+
+    // KWin virtual-desktop script (only required for double-tap gestures)
+    if (cfg.desktop_double_tap) {
+        const char* home = std::getenv("HOME");
+        const std::filesystem::path script =
+            std::filesystem::path(home ? home : "") /
+            ".local/share/kwin/scripts/deckglide-virtual-desktops/contents/code/main.js";
+        if (std::filesystem::exists(script)) pass("KWin script installed", script.string());
+        else fail("KWin script installed", "script missing; re-run install.sh or set desktop_double_tap = false");
+        const std::string enabled =
+            capture_command("kreadconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled");
+        if (enabled.find("true") != std::string::npos) pass("KWin script enabled", "kwinrc Plugins flag is true");
+        else fail("KWin script enabled", "enable via install.sh (kwriteconfig6 + KWin reconfigure) or run: deckglide --doctor after reinstall");
+        const std::string names = capture_command(
+            "qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames");
+        bool names_ok = true;
+        for (const char* n : {"DeckGlide: Next Desktop", "DeckGlide: Previous Desktop",
+                              "DeckGlide: Remove Current Desktop"}) {
+            if (names.find(n) == std::string::npos) names_ok = false;
+        }
+        if (names_ok) pass("KWin shortcuts registered", "all three DeckGlide shortcuts present");
+        else fail("KWin shortcuts registered", "shortcuts missing from kglobalaccel; re-run install.sh and KWin reconfigure (verify with qdbus6 shortcutNames)");
+    } else {
+        pass("KWin script", "not required (desktop_double_tap = false)");
+    }
+
+    // Backlight
+    if (cfg.brightness_remember) {
+        deckglide::BacklightTracker tracker;
+        if (!tracker.device_name().empty()) pass("backlight device", tracker.device_name());
+        else fail("backlight device", "no usable /sys/class/backlight device found");
+        const auto state = tracker.state_path();
+        if (!state.empty() && std::filesystem::exists(state)) {
+            if (tracker.load_saved()) pass("brightness state", state.string() + " readable");
+            else warn("brightness state", state.string() + " unreadable/corrupt — current brightness will be adopted");
+        } else {
+            warn("brightness state", "no saved state yet — current brightness will be adopted on first run");
+        }
+    } else {
+        pass("backlight memory", "disabled (brightness_remember = false)");
+    }
+
+    // Steam (warning only: pausing is by design)
+    {
+        deckglide::SteamWatcher watcher;
+        if (watcher.is_running())
+            warn("Steam is running", "deckglide daemon pauses/yields while Steam runs (normal in Gaming Mode)");
+        else pass("Steam", "not running");
+    }
+
+    std::cout << (failures == 0 ? "[deckglide] doctor: all checks passed\n"
+                                 : "[deckglide] doctor: " + std::to_string(failures) + " failure(s)\n");
+    return failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -232,8 +356,12 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             std::cout << "deckglide " << deckglide::kDeckGlideVersion << " (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
-                      << "Config: " << deckglide::default_config_path() << "\n";
+                      << "Config: " << deckglide::default_config_path() << "\n"
+                      << "Run 'deckglide --doctor' for read-only diagnostics.\n";
             return 0;
+        }
+        if (arg == "--doctor") {
+            return run_doctor();
         }
         if (arg == "-v" || arg == "--version") {
             std::cout << "deckglide " << deckglide::kDeckGlideVersion << "\n";

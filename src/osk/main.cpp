@@ -275,7 +275,18 @@ struct OskApp {
     void apply_surface_mode(bool commit_now = true) {
         ++plate_gen;
         if (use_x11) {
-            x11_backend.set_anchor(top_anchored);
+            // One-sided mode resizes the window itself (not just pad mapping):
+            // full width normally, configured panel anchored left/right when
+            // one-hand is active. Layout callers rebuild against the new
+            // width/height synced here.
+            if (x11_backend.set_panel_geometry(one_hand_active(), one_hand_w, one_hand_h,
+                                               full_height, one_hand == OneHandSide::Left,
+                                               top_anchored)) {
+                width  = x11_backend.width();
+                height = x11_backend.height();
+            } else {
+                x11_backend.set_anchor(top_anchored);
+            }
             needs_redraw = true;
             return;
         }
@@ -2145,6 +2156,7 @@ int main(int argc, char** argv) {
         app.width   = app.x11_backend.width();
         app.height  = app.x11_backend.height();
         app.configured = true;
+        app.apply_surface_mode(false); // honor one-hand config / full_height from the start
         app.rebuild_layout();
     }
 

@@ -1519,6 +1519,14 @@ void test_pr6_gamescope_xcb_loader_and_steam_mode() {
         check(true, "PR6: XCB probe skipped (libxcb-shape absent on test host)");
     }
 
+    // One-sided panel geometry must be a no-op (not a crash) when inactive.
+    {
+        GamescopeX11Backend inactive;
+        check(!inactive.is_active() &&
+                  !inactive.set_panel_geometry(true, 640, 360, 268, true, false),
+              "PR6: set_panel_geometry no-ops on inactive X11 backend");
+    }
+
     // 2. Verify steam_mode & auto_pause_steam config compatibility
     const std::filesystem::path tmp_cfg = "/tmp/deckglide_test_steam_mode_" + std::to_string(::getpid()) + ".ini";
     {

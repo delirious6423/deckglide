@@ -146,6 +146,38 @@ public:
         api_.flush(conn_);
     }
 
+    int screen_width() const { return screen_w_; }
+    int screen_height() const { return screen_h_; }
+
+    // Resize/reposition the overlay window for one-sided panel mode (or back
+    // to full width). Mirrors the Wayland layer-surface geometry: one-hand
+    // anchors left/right at the configured size, full mode spans the screen
+    // width at full_h. Reallocates the pixel buffer to the new stride.
+    // Returns false (no-op) when the backend is not active.
+    bool set_panel_geometry(bool one_hand_active, int oh_w, int oh_h, int full_h,
+                            bool anchor_left, bool top_anchored) {
+        if (!is_active()) return false;
+        top_ = top_anchored;
+        const int w = one_hand_active ? std::clamp(oh_w, 1, screen_w_) : screen_w_;
+        const int h = one_hand_active
+                          ? std::clamp(oh_h, 1, screen_h_)
+                          : std::clamp(full_h, std::min(180, screen_h_), screen_h_);
+        const int x = (one_hand_active && !anchor_left) ? (screen_w_ - w) : 0;
+        const int y = top_ ? 0 : (screen_h_ - h);
+        if (w != width_ || h != height_) {
+            pixel_buf_.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+            width_ = w;
+            height_ = h;
+        }
+        const uint32_t vals[4] = {
+            static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+            static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+        // X|Y|WIDTH|HEIGHT = 1|2|4|8, ascending bit order.
+        api_.configure_window(conn_, win_, 1u | 2u | 4u | 8u, vals);
+        api_.flush(conn_);
+        return true;
+    }
+
     void update_input_region(bool split_mode, const PanelRect& left_p, const PanelRect& right_p) {
         if (!is_active() || !api_.shape_rectangles) return;
         if (split_mode) {

@@ -86,18 +86,18 @@ All notable changes to **DeckGlide** are documented in this file.
 
 ### Known limitations
 - OSK commands are unacknowledged at the protocol level (no ACK/sequence
-  redesign): a dropped `KEY_TAP` loses that keystroke, though typed history is
-  now recorded only on accepted sends so SmartBar state stays consistent.
+  redesign), but `KEY_TAP`/`WORD_DELETE` sends that fail during a daemon
+  gap are queued in the OSK (cap 128, drop-oldest) and delivered in order
+  on reconnect; typed history is recorded at actual delivery time.
+  Haptics remain fire-and-forget.
 - Plasma-backend OSK toggle tracking is heuristic; builtin is the tested default.
 - A tap whose press lands in the very first frame(s) after OSK open counts as
   held-at-open (inherent ambiguity; the daemon streams continuously thereafter).
-- One-sided panel sizing applies to the Wayland backend; the Gamescope/X11
-  presenter keeps its full-width strip.
+- One-sided panel sizing on the Gamescope/X11 backend is implemented
+  (window resize via `xcb_configure_window`) but still needs verification
+  in a live Gaming Mode session.
 - The dead `haptics_scroll_step` config key was removed (it was a no-op);
   existing configs containing it are unaffected (the key is ignored).
-- L1 double-tap-to-Caps-Lock does not engage while auto-capitalise is actively
-  suppressing shift at a sentence start (upstream ModLatch interaction);
-  tap-hold Shift or disabling `osk_auto_capitalize` works around it.
 
 ---
 

@@ -199,7 +199,7 @@ private:
                             (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
             if (!ok) return false;
         }
-        const std::string cmd = "pkexec /usr/bin/steamos-polkit-helpers/steamos-priv-write " +
+        const std::string cmd = "timeout 5 pkexec /usr/bin/steamos-polkit-helpers/steamos-priv-write " +
                                 (device_path() / "brightness").string() + " " +
                                 std::to_string(value) + " 2>/dev/null";
         FILE* pipe = ::popen(cmd.c_str(), "r");

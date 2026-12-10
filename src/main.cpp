@@ -1028,7 +1028,15 @@ int main(int argc, char** argv) {
                 auto frm = build_osk_frame(lpad_osk_press, rpad_osk_press);
                 const bool heartbeat_due =
                     (now - last_osk_send) >= std::chrono::milliseconds(500);
-                if (!have_last_osk_sent || heartbeat_due ||
+                // Repeat-driven buttons/stick must stream: OSK repeat timers are
+                // frame-driven, suppression would collapse them to the heartbeat.
+                const bool repeat_active =
+                    (frm.buttons & (deckglide::OSK_BTN_X | deckglide::OSK_BTN_DPAD_UP |
+                                    deckglide::OSK_BTN_DPAD_DOWN | deckglide::OSK_BTN_DPAD_LEFT |
+                                    deckglide::OSK_BTN_DPAD_RIGHT)) != 0 ||
+                    frm.lstick_x > 14000 || frm.lstick_x < -14000 ||
+                    frm.lstick_y > 14000 || frm.lstick_y < -14000;
+                if (!have_last_osk_sent || heartbeat_due || repeat_active ||
                     !deckglide::osk_frame_suppressable(last_osk_sent, frm)) {
                     if (osk_server.send_frame(frm)) {
                         last_osk_sent = frm;

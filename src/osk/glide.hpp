@@ -520,8 +520,10 @@ public:
         std::array<Pt, kSamples> word_pts{};
 
         auto score_word = [&](std::string_view w, double rank_idx) {
+            if (w.empty()) return;
             const int c0 = w.front() - 'a';
             const int c1 = w.back()  - 'a';
+            if (c0 < 0 || c0 >= 26 || c1 < 0 || c1 >= 26) return;
             if (!start_ok[c0] || !end_ok[c1]) return;
 
             for (const auto& existing : best) {
@@ -533,7 +535,7 @@ public:
             for (char ch : w) {
                 if (ch == prev) continue;
                 prev = ch;
-                if (!has_letter_[ch - 'a']) { word_poly.clear(); break; }
+                if (ch < 'a' || ch > 'z' || !has_letter_[ch - 'a']) { word_poly.clear(); break; }
                 word_poly.push_back(letter_pos_[ch - 'a']);
             }
             if (word_poly.empty()) return;
@@ -609,11 +611,14 @@ private:
             if (h->alpha_offsets[c] > h->alpha_offsets[c + 1]) return false;
         }
         const auto* ents = reinterpret_cast<const DictEntry*>(data + sizeof(DictHeader));
+        const char* arena = reinterpret_cast<const char*>(data + sizeof(DictHeader) + entries_bytes);
         for (uint32_t i = 0; i < h->word_count; ++i) {
             if (static_cast<uint64_t>(ents[i].str_off) + ents[i].len > h->str_bytes ||
                 ents[i].len < 2 || ents[i].len > 24) {
                 return false;
             }
+            const char fc = arena[ents[i].str_off];
+            if (fc < 'a' || fc > 'z') return false; // first char indexes alpha buckets downstream
         }
         hdr_      = h;
         entries_  = ents;

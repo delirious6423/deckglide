@@ -139,11 +139,11 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const double gap     = compact ? 4.0  : 6.0;
     grid_x = pad_x;
     grid_y = pad_top;
-    grid_w = width - 2.0 * pad_x;
-    grid_h = height - pad_top - pad_bot;
+    grid_w = std::max(0.0, width - 2.0 * pad_x);
+    grid_h = std::max(0.0, height - pad_top - pad_bot);
 
     const int nrows = static_cast<int>(rows.size());
-    const double row_h = (grid_h - gap * (nrows - 1)) / nrows;
+    const double row_h = std::max(0.0, (grid_h - gap * (nrows - 1)) / nrows);
 
     std::vector<KeyRect> rects;
     rects.reserve(64);
@@ -156,7 +156,7 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
             const auto& row = rows[r];
             double total_w = 0.0;
             for (const auto& k : row) total_w += k.weight;
-            const double usable_w = grid_w - gap * (row.size() - 1);
+            const double usable_w = std::max(0.0, grid_w - gap * (row.size() - 1));
             double cx = grid_x;
             const double cy = grid_y + r * (row_h + gap);
 

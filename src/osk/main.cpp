@@ -519,7 +519,7 @@ struct OskApp {
     }
 
     int hit_bar(double x, double y) const {
-        return deckglide::osk::hit_bar_rects(bar_rects, x, y);
+        return deckglide::osk::hit_bar_rects(bar_rects, x, y, grid_y);
     }
 
     void activate_bar_item(int idx, uint8_t haptic_pad, bool emit_haptic) {

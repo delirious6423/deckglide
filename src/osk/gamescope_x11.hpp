@@ -59,24 +59,25 @@ public:
         screen_w_ = scr->width_in_pixels > 0 ? scr->width_in_pixels : 1280;
         screen_h_ = scr->height_in_pixels > 0 ? scr->height_in_pixels : 800;
         width_    = screen_w_;
-        height_   = std::clamp(desired_h, 180, screen_h_);
+        height_   = std::clamp(desired_h, std::min(180, screen_h_), screen_h_);
         top_      = top_anchored;
 
         // Locate 32-bit TrueColor ARGB visual if available; fall back to screen root_visual
         uint8_t depth = scr->root_depth;
         uint32_t visual = scr->root_visual;
+        bool found_truecolor = false;
         xcb_depth_iterator_t dit = api_.screen_allowed_depths_iterator(scr);
-        for (; dit.rem > 0; api_.depth_next(&dit)) {
+        for (; dit.rem > 0 && !found_truecolor; api_.depth_next(&dit)) {
             if (dit.data && dit.data->depth == 32) {
                 xcb_visualtype_iterator_t vit = api_.depth_visuals_iterator(dit.data);
                 for (; vit.rem > 0; api_.visualtype_next(&vit)) {
                     if (vit.data && vit.data->_class == 4 /* XCB_VISUAL_CLASS_TRUE_COLOR */) {
                         depth = 32;
                         visual = vit.data->visual_id;
+                        found_truecolor = true;
                         break;
                     }
                 }
-                if (depth == 32) break;
             }
         }
         depth_ = depth;

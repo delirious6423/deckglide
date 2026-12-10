@@ -199,6 +199,12 @@ void test_typed_history_and_smart_bar() {
     check(hit_bar_rects(rects, rects[0].x + 10.0, rects[0].y + rects[0].h + 5.0) == 0,
           "SmartBar: tap just below pill still hits pill (gap tolerance)");
     check(hit_bar_rects(rects, 10.0, 200.0) == -1, "SmartBar: hit_bar_rects misses outside bar");
+    {
+        auto backfill = compute_smart_bar(TypedHistory{}, {"", "alpha", "beta", "gamma"}, LastCommit{});
+        size_t words = 0;
+        for (const auto& it : backfill) if (it.kind == BarKind::WORD) ++words;
+        check(words == 3, "SmartBar: empty suggestion entries do not waste pill slots");
+    }
 
     // Split Mode SmartBar: WORD pills stay inside left_panel, ACTION pills inside right_panel,
     // nothing floats in the transparent center gap.
@@ -340,6 +346,9 @@ void test_auto_shift() {
     push_str("a");
     h.record_key(KEY_BACKSPACE, false);
     check(h.empty() && !auto_shift(h), "AutoShiftReg: backspace-to-empty -> lower");
+    // All-spaces tail carries no sentence-start evidence
+    push_str("  ");
+    check(h.context_known() && !auto_shift(h), "AutoShiftReg: all-spaces tail -> lower");
     // KEY_DELETE clears/invalidates like cursor keys
     push_str("hi. ");
     check(auto_shift(h), "AutoShiftReg: known sentence end -> upper (pre-delete)");
@@ -445,6 +454,13 @@ void test_auto_correct_and_keep() {
     check(eng2.contains("jumps") && eng2.contains("flowing") && eng2.contains("jumped"),
           "AutoCorrect: inflection-aware contains() recognises valid inflected forms");
     check(!eng2.contains("jumpz"), "AutoCorrect: contains() rejects non-inflections");
+    GlideEngine eng_ie;
+    eng_ie.load_words({"die", "tie", "happy"});
+    check(eng_ie.contains("dying") && eng_ie.contains("tying"),
+          "AutoCorrect: -ie verbs' -ying forms are recognised (die->dying, tie->tying)");
+    check(eng_ie.contains("happily"), "AutoCorrect: -ily adverb of -y adjective recognised");
+    check(eng_ie.auto_correct("dying").empty() && eng_ie.auto_correct("tying").empty(),
+          "AutoCorrect: -ying forms are not 'corrected' to neighbours");
 
     GlideEngine eng3;
     eng3.load_words({"steam"});
@@ -732,6 +748,23 @@ void test_brightness_tracker() {
     deckglide::BacklightTracker t3b(root / "sys", state);
     auto info3b = t3b.restore();
     check(info3b && info3b->raw == 600000 && info3b->percent == 100, "Brightness: saved raw > max clamps to max");
+
+    // Absurd saved values are rejected before any scaling cast (UB guard).
+    write_file(state, "9000000000000000000 1\n");
+    {
+        deckglide::BacklightTracker th(root / "sys", state);
+        check(!th.load_saved(), "Brightness: absurd saved raw rejected by load_saved");
+    }
+    // Percent rounds to nearest (599999/600000 reports 100%, not truncated 99%).
+    write_file(state, "599999 600000\n");
+    write_file(dev / "max_brightness", "600000\n");
+    write_file(dev / "brightness", "100000\n");
+    {
+        deckglide::BacklightTracker tr(root / "sys", state);
+        auto infor = tr.restore();
+        check(infor && infor->raw == 599999 && infor->percent == 100,
+              "Brightness: percent rounds to nearest");
+    }
 
     // Corrupt state variants are all rejected by load_saved.
     for (const char* bad : {"300000 garbage\n", "-5 600000\n", "300000 0\n", "300000\n"}) {
@@ -1240,6 +1273,24 @@ void test_config_hardening() {
     auto c8 = deckglide::load_config(tmp_cfg);
     check(c8.bind.a.code == KEY_B, "CfgHard: duplicate key, later value wins");
 
+    // Duplicate valid-then-invalid: the invalid line retains the earlier
+    // valid line from THIS file, not the previous config's value.
+    {
+        deckglide::Config prevd;
+        prevd.rpad_sensitivity = 1.25;
+        prevd.bind.a = deckglide::ActionBinding{deckglide::ActionBinding::Kind::KEY, KEY_C};
+        { std::ofstream out(tmp_cfg); out << "[General]\n"
+            "rpad_sensitivity = 2.5\n"
+            "rpad_sensitivity = bogus\n"
+            "a = KEY_B\n"
+            "a = KEY_NOPE_NOT_A_KEY\n"; }
+        auto cd = deckglide::load_config(tmp_cfg, &prevd);
+        check(cd.rpad_sensitivity == 2.5,
+              "CfgHard: duplicate valid-then-invalid numeric keeps earlier valid line");
+        check(cd.bind.a.code == KEY_B,
+              "CfgHard: duplicate valid-then-invalid binding keeps earlier valid line");
+    }
+
     std::filesystem::remove(tmp_cfg);
 }
 
@@ -1276,6 +1327,17 @@ void test_uinput_batching() {
     check(!dev.is_open(), "Uinput: failed sync closes device for reopen");
     dev.tap_key(KEY_A); // must be a safe no-op on the closed device
     check(!dev.is_open(), "Uinput: tap on closed device is a safe no-op");
+
+    // close_device drops a pending REL-only batch (no sync with no keys down)
+    int fds2[2];
+    check(::pipe(fds2) == 0, "Uinput: second pipe created");
+    deckglide::UinputDesktop dev2;
+    check(dev2.attach_fd(fds2[1]), "Uinput: attach second fd");
+    dev2.add_rel(REL_X, 5.0);
+    dev2.close_device();
+    check(dev2.sync(), "Uinput: sync after close is a clean no-op (stale batch dropped)");
+    ::close(fds2[0]);
+    ::close(fds2[1]);
 }
 
 } // namespace
@@ -1304,6 +1366,36 @@ void test_pr1_mmap_dictionary_zero_anon() {
     auto prefs = eng.prefix_complete("stea", 3);
     check(!prefs.empty() && prefs[0] == "steam",
           "PR1: sorted-arena prefix_complete preserves top frequency rank");
+
+    // Tampered arena: shifting bucket 'b' empty must be rejected at bind time.
+    {
+        const std::filesystem::path tmp_txt =
+            "/tmp/deckglide_test_words_" + std::to_string(::getpid()) + ".txt";
+        const std::filesystem::path tmp_bin2 =
+            "/tmp/deckglide_test_words_tamper_" + std::to_string(::getpid()) + ".bin";
+        { std::ofstream out(tmp_txt); out << "apple\nbanana\ncherry\nzebra\n"; }
+        check(GlideEngine::compile_dictionary_file(tmp_txt.string(), tmp_bin2),
+              "PR1: small dictionary compiles for tamper test");
+        std::vector<char> bytes;
+        {
+            std::ifstream in(tmp_bin2, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        check(bytes.size() > 24, "PR1: compiled dictionary readable for tampering");
+        if (bytes.size() > 24) {
+            uint32_t off_b = 0;
+            std::memcpy(&off_b, bytes.data() + 20, sizeof(off_b)); // alpha_offsets[1]
+            off_b += 1; // 'banana' now falls outside its bucket
+            std::memcpy(bytes.data() + 20, &off_b, sizeof(off_b));
+            { std::ofstream out(tmp_bin2, std::ios::binary); out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); }
+            GlideEngine tampered;
+            check(!tampered.mmap_dictionary_file(tmp_bin2),
+                  "PR1: bind_blob rejects bucket-invariant-violating dictionary");
+        }
+        std::error_code ec2;
+        std::filesystem::remove(tmp_txt, ec2);
+        std::filesystem::remove(tmp_bin2, ec2);
+    }
 
     PanelRect lp{}, rp{};
     double gx = 0, gy = 0, gw = 0, gh = 0;
@@ -1385,6 +1477,14 @@ void test_pr2_mod_latch_and_terminal_chords() {
     check(h.view() == "ls", "PR2: Ctrl+R does not append 'r' to TypedHistory");
     h.record_key(KEY_C, false, true);
     check(h.empty(), "PR2: Ctrl+C clears stale TypedHistory");
+    h.record_key(KEY_H, false, false);
+    h.record_key(KEY_I, false, false);
+    h.record_key(KEY_B, false, true); // Alt+B: cursor motion chord
+    check(h.empty(), "PR2: Alt+B (motion chord) clears stale TypedHistory");
+    h.record_key(KEY_H, false, false);
+    h.record_key(KEY_I, false, false);
+    h.record_key(KEY_BACKSPACE, false, true); // Ctrl+Bksp
+    check(h.empty() && !h.context_known(), "PR2: Ctrl+Bksp pops word from TypedHistory");
 
     auto idle_bar = compute_idle_macro_bar();
     check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
@@ -1483,6 +1583,16 @@ void test_pr4_compact_268px_ghost_and_autodock() {
     check(!keys.empty() && keys[0].h >= 41.5, "PR4: 268px layout preserves >= 42px tall keycaps");
     check(!bar.empty() && (bar[0].y + bar[0].h) < gy,
           "PR4: compact SmartBar pills (5..29px) never overlap Row 0 keys (y >= 34px)");
+    check(hit_bar_rects(bar, bar[0].x + 5.0, gy + 1.0, gy) == -1,
+          "PR4: compact pill hit tolerance stops above Row 0 (no 1px steal)");
+    check(hit_bar_rects(bar, bar[0].x + 5.0, gy - 2.0, gy) == 0,
+          "PR4: compact pill still tappable just above Row 0");
+    {
+        auto tiny = compute_layout(100, 50, false, lp, rp, gx, gy, gw, gh);
+        bool nonneg = gw >= 0.0 && gh >= 0.0;
+        for (const auto& k : tiny) nonneg = nonneg && k.w >= 0.0 && k.h >= 0.0;
+        check(nonneg, "PR4: tiny-surface layout never yields negative key geometry");
+    }
 
     // Verify UinputDesktop virtual cursor auto-dock threshold
     deckglide::UinputDesktop udev;

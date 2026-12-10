@@ -186,7 +186,18 @@ public:
     void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false) {
         if (has_non_shift_mod) {
             // Chords like Ctrl+C, Ctrl+W, Alt+B alter cursor/app state without typing literal letters
-            if (code == KEY_W || code == KEY_U || code == KEY_C) clear();
+            if (code == KEY_BACKSPACE) {
+                pop_word(); // Ctrl+Bksp deletes a word in the field
+                return;
+            }
+            // Cursor-motion/edit chords invalidate the tail unless already cleared above.
+            if (code == KEY_W || code == KEY_U || code == KEY_C ||
+                code == KEY_A || code == KEY_B || code == KEY_E || code == KEY_F ||
+                code == KEY_K || code == KEY_LEFT || code == KEY_RIGHT ||
+                code == KEY_UP || code == KEY_DOWN || code == KEY_HOME ||
+                code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
+                code == KEY_DELETE)
+                clear();
             return;
         }
         if (code == KEY_BACKSPACE) {
@@ -283,12 +294,13 @@ inline std::vector<BarItem> compute_smart_bar(
     std::vector<BarItem> items;
     items.reserve(6);
 
-    // 1. Word suggestions (glide candidates or prefix completions, up to 3)
-    const size_t word_limit = std::min<size_t>(suggestions.size(), 3);
-    for (size_t i = 0; i < word_limit; ++i) {
-        if (!suggestions[i].empty()) {
-            items.push_back({BarKind::WORD, BarAction::NONE, suggestions[i], suggestions[i]});
-        }
+    // 1. Word suggestions (glide candidates or prefix completions, up to 3;
+    //    empty entries don't consume a slot)
+    for (const auto& sug : suggestions) {
+        size_t word_count = 0;
+        for (const auto& it : items) if (it.kind == BarKind::WORD) ++word_count;
+        if (word_count >= 3) break;
+        if (!sug.empty()) items.push_back({BarKind::WORD, BarAction::NONE, sug, sug});
     }
 
     // 2. Contextual action pills in strict priority order:
@@ -406,12 +418,15 @@ inline std::vector<BarRect> compute_bar_rects(
     return rects;
 }
 
-inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y) {
+inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y,
+                         double grid_y = 1e9) {
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
-        // Vertical tolerance: generous below into the gap before the number row
-        // (grid starts at y=58; pill bottom is 46, +6 -> 52, still above keys).
-        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 4.0) && y <= (r.y + r.h + 6.0)) {
+        // Vertical tolerance below the pill reaches into the gap before the
+        // number row but never into it: compact pills end at 29 with grid_y
+        // 34 (tolerance 4), non-compact pills end at 46 with grid_y 58 (6).
+        const double below = std::min(6.0, std::max(0.0, grid_y - (r.y + r.h) - 1.0));
+        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 4.0) && y <= (r.y + r.h + below)) {
             return i;
         }
     }
@@ -451,7 +466,7 @@ inline bool auto_shift(const TypedHistory& history) {
     const std::string_view v = history.view();
     size_t i = v.size();
     while (i > 0 && v[i - 1] == ' ') --i;
-    if (i == 0) return true;
+    if (i == 0) return false; // all-spaces tail: no preceding-char evidence (len==0 handled above)
     const char c = v[i - 1];
     return c == '.' || c == '!' || c == '?' || c == '\n';
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../config.hpp"
 #include "../osk_ipc.hpp"
+#include "cmd_queue.hpp"
 #include "gamescope_x11.hpp"
 #include "glide.hpp"
 #include "layout.hpp"
@@ -264,6 +265,11 @@ struct OskApp {
 
     deckglide::OskClient ipc;
 
+    // OSK->daemon commands that failed their immediate send (daemon
+    // busy/restarting/reconnect gap), retried in order before newer keys.
+    deckglide::osk::CmdRetryQueue cmd_queue;
+    bool cmd_drop_logged = false;
+
     bool effective_split() const { return !one_hand_active() && split_mode && width >= 500; }
 
     void apply_surface_mode(bool commit_now = true) {
@@ -515,7 +521,7 @@ struct OskApp {
             }
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::WORD_DELETE) {
-            if (send_word_delete()) history.pop_word();
+            send_word_delete(); // history pop rides the delivery (immediate or queued)
             double_space.reset();
             correction_undo = {};
             last_commit = {};
@@ -696,18 +702,64 @@ struct OskApp {
         active_touch_id = -1;
     }
 
+    void apply_pending_history(const deckglide::osk::PendingCmd& p) {
+        switch (p.history) {
+            case deckglide::osk::PendingHistory::RecordKey:
+                history.record_key(p.cmd.code, p.shifted, p.non_shift);
+                break;
+            case deckglide::osk::PendingHistory::PopWord:
+                history.pop_word();
+                break;
+            case deckglide::osk::PendingHistory::None:
+                break;
+        }
+    }
+
+    // Deliver queued commands in order (stops at first send failure).
+    // Returns the number delivered; history effects fire at delivery time.
+    int flush_cmd_queue(int max_deliver = 16) {
+        if (!ipc.is_connected() || cmd_queue.empty()) return 0;
+        const int delivered = deckglide::osk::flush_pending_cmds(
+            cmd_queue,
+            [this](const deckglide::OskCommand& cmd) { return ipc.send_cmd(cmd); },
+            [this](const deckglide::osk::PendingCmd& p) { apply_pending_history(p); },
+            max_deliver);
+        if (cmd_queue.empty()) cmd_drop_logged = false;
+        return delivered;
+    }
+
+    void enqueue_cmd(const deckglide::osk::PendingCmd& p) {
+        if (cmd_queue.push(p) && !cmd_drop_logged) {
+            cmd_drop_logged = true;
+            std::cerr << "[deckglide-osk] command retry queue full ("
+                      << deckglide::osk::CmdRetryQueue::kCapacity
+                      << "); dropping oldest undelivered command\n";
+        }
+    }
+
+    // Enqueue-then-flush: if the queue is non-empty the new command waits
+    // behind older ones (ordering); a fast path delivers immediately when
+    // the queue is empty. History is recorded exactly once, on delivery.
+    void send_pending(deckglide::osk::PendingCmd p) {
+        if (cmd_queue.empty() && ipc.is_connected() && ipc.send_cmd(p.cmd)) {
+            apply_pending_history(p);
+            return;
+        }
+        enqueue_cmd(p);
+        flush_cmd_queue();
+    }
+
     void send_key_flags(uint16_t code, uint8_t mod_flags) {
         if (code == 0) return;
-        const bool shifted = (mod_flags & deckglide::OSK_MOD_SHIFT) != 0;
-        const bool non_shift = (mod_flags & (deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_ALT |
-                                             deckglide::OSK_MOD_RALT | deckglide::OSK_MOD_META)) != 0;
-        deckglide::OskCommand cmd{};
-        cmd.type  = deckglide::OskCmdType::KEY_TAP;
-        cmd.flags = mod_flags;
-        cmd.code  = code;
-        // Record history exactly once, only if the daemon accepted the tap;
-        // otherwise TypedHistory diverges from the field (phantom typed text).
-        if (ipc.send_cmd(cmd)) history.record_key(code, shifted, non_shift);
+        deckglide::osk::PendingCmd p;
+        p.cmd.type  = deckglide::OskCmdType::KEY_TAP;
+        p.cmd.flags = mod_flags;
+        p.cmd.code  = code;
+        p.history   = deckglide::osk::PendingHistory::RecordKey;
+        p.shifted   = (mod_flags & deckglide::OSK_MOD_SHIFT) != 0;
+        p.non_shift = (mod_flags & (deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_ALT |
+                                    deckglide::OSK_MOD_RALT | deckglide::OSK_MOD_META)) != 0;
+        send_pending(p);
     }
 
     void send_key(uint16_t code, bool shifted) {
@@ -731,10 +783,20 @@ struct OskApp {
         ipc.send_cmd(cmd);
     }
 
+    // Returns true only if delivered immediately; when queued, the history
+    // pop happens at flush time via PendingHistory::PopWord.
     bool send_word_delete() {
-        deckglide::OskCommand cmd{};
-        cmd.type = deckglide::OskCmdType::WORD_DELETE;
-        return ipc.send_cmd(cmd);
+        deckglide::osk::PendingCmd p;
+        p.cmd.type = deckglide::OskCmdType::WORD_DELETE;
+        p.history  = deckglide::osk::PendingHistory::PopWord;
+        const bool immediate = cmd_queue.empty() && ipc.is_connected() && ipc.send_cmd(p.cmd);
+        if (immediate) {
+            apply_pending_history(p);
+            return true;
+        }
+        enqueue_cmd(p);
+        flush_cmd_queue();
+        return cmd_queue.empty();
     }
 
     void handle_explicit_space(Clock::time_point now) {
@@ -996,7 +1058,7 @@ struct OskApp {
             }
         }
         if (rising(deckglide::OSK_BTN_R4)) {
-            if (send_word_delete()) history.pop_word();
+            send_word_delete(); // history pop rides the delivery (immediate or queued)
             double_space.reset();
             correction_undo = {};
             last_commit = {};
@@ -1029,7 +1091,7 @@ struct OskApp {
                 double_space.reset();
                 correction_undo = {};
                 last_commit = {};
-                if (send_word_delete()) history.pop_word();
+                send_word_delete(); // history pop rides the delivery (immediate or queued)
                 send_haptic(0, step.haptic_us);
                 update_prefix_suggestions();
                 refresh_smart_bar();
@@ -2065,6 +2127,7 @@ int main(int argc, char** argv) {
                 std::cerr << "[deckglide-osk] daemon unavailable (touch/mouse only, retrying)\n";
             }
         }
+        if (app.flush_cmd_queue() > 0) app.refresh_smart_bar();
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
             app.needs_redraw = true;
@@ -2187,6 +2250,14 @@ int main(int argc, char** argv) {
     }
 
     if (app.ipc.is_connected()) {
+        // Best-effort delivery of queued keystrokes before CLOSE so they
+        // keep their order ahead of it; anything still queued is dropped.
+        const int flush_cap = static_cast<int>(deckglide::osk::CmdRetryQueue::kCapacity);
+        app.flush_cmd_queue(flush_cap);
+        if (!app.cmd_queue.empty()) {
+            std::cerr << "[deckglide-osk] closing with " << app.cmd_queue.size()
+                      << " undelivered queued command(s)\n";
+        }
         deckglide::OskCommand close_cmd{};
         close_cmd.type = deckglide::OskCmdType::CLOSE;
         app.ipc.send_cmd(close_cmd);

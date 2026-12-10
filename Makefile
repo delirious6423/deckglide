@@ -18,7 +18,9 @@ XDG_C         := $(GEN_DIR)/xdg-shell-client-protocol.c
 OSK_CFLAGS := $(shell pkg-config --cflags wayland-client cairo)
 OSK_LIBS   := $(shell pkg-config --libs wayland-client cairo)
 
-.PHONY: all clean install test memcheck
+VERSION := $(shell sed -n 's/.*kDeckGlideVersion = "\([^"]*\)".*/\1/p' src/config.hpp | head -1)
+
+.PHONY: all clean install dist test memcheck
 
 all: $(TARGET) $(OSK_BIN)
 
@@ -49,30 +51,26 @@ $(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_
 	$(CXX) $(CXXFLAGS) -I$(GEN_DIR) $(OSK_CFLAGS) src/osk/main.cpp $(GEN_DIR)/xdg-shell.o $(GEN_DIR)/wlr-layer-shell.o $(OSK_LIBS) -o $(OSK_BIN)
 
 install: $(TARGET) $(OSK_BIN)
-	@mkdir -p "$(HOME)/.local/bin" "$(HOME)/.local/share/deckglide" "$(HOME)/.config/systemd/user"
-	cp $(TARGET) "$(HOME)/.local/bin/deckglide.new"
-	chmod 755 "$(HOME)/.local/bin/deckglide.new"
-	mv -f "$(HOME)/.local/bin/deckglide.new" "$(HOME)/.local/bin/deckglide"
-	cp $(OSK_BIN) "$(HOME)/.local/bin/deckglide-osk.new"
-	chmod 755 "$(HOME)/.local/bin/deckglide-osk.new"
-	mv -f "$(HOME)/.local/bin/deckglide-osk.new" "$(HOME)/.local/bin/deckglide-osk"
-	cp data/words.txt "$(HOME)/.local/share/deckglide/words.txt"
-	cp systemd/deckglide.service "$(HOME)/.config/systemd/user/deckglide.service"
-	@if [ -d data/kwin/deckglide-virtual-desktops ]; then \
-		set -e; \
-		mkdir -p "$(HOME)/.local/share/kwin/scripts"; \
-		rm -rf "$(HOME)/.local/share/kwin/scripts/deckglide-virtual-desktops.new"; \
-		cp -r data/kwin/deckglide-virtual-desktops "$(HOME)/.local/share/kwin/scripts/deckglide-virtual-desktops.new"; \
-		rm -rf "$(HOME)/.local/share/kwin/scripts/deckglide-virtual-desktops"; \
-		mv "$(HOME)/.local/share/kwin/scripts/deckglide-virtual-desktops.new" "$(HOME)/.local/share/kwin/scripts/deckglide-virtual-desktops"; \
-		kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true; \
-		qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true; \
-		sleep 1; \
-		kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled true 2>/dev/null || true; \
-		qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true; \
-	else \
-		echo "Warning: data/kwin/deckglide-virtual-desktops not found; skipping KWin script." >&2; \
-	fi
+	./scripts/install.sh
+
+dist: $(TARGET) $(OSK_BIN)
+	@set -eu; \
+	STAGE=dist/deckglide-v$(VERSION)-linux-x86_64; \
+	rm -rf $$STAGE; \
+	mkdir -p $$STAGE/kwin dist; \
+	cp $(TARGET) $$STAGE/deckglide; \
+	cp $(OSK_BIN) $$STAGE/deckglide-osk; \
+	cp systemd/deckglide.service $$STAGE/deckglide.service; \
+	cp data/words.txt $$STAGE/words.txt; \
+	cp -r data/kwin/deckglide-virtual-desktops $$STAGE/kwin/; \
+	cp scripts/install.sh scripts/uninstall.sh $$STAGE/; \
+	for f in deckglide deckglide-osk deckglide.service words.txt install.sh uninstall.sh \
+	         kwin/deckglide-virtual-desktops/contents/code/main.js \
+	         kwin/deckglide-virtual-desktops/metadata.json; do \
+		test -f $$STAGE/$$f || { echo "dist: missing $$STAGE/$$f" >&2; exit 1; }; \
+	done; \
+	tar -czf dist/deckglide-v$(VERSION)-linux-x86_64.tar.gz -C dist deckglide-v$(VERSION)-linux-x86_64; \
+	echo "dist: built dist/deckglide-v$(VERSION)-linux-x86_64.tar.gz"
 
 TEST_BIN  := build/test_deckglide
 TEST_SRCS := tests/test_deckglide.cpp

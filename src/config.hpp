@@ -14,6 +14,8 @@
 
 namespace deckglide {
 
+inline constexpr const char* kDeckGlideVersion = "0.5.0";
+
 struct ButtonBindings {
     ActionBinding dpad_up      = parse_action("KEY_UP");
     ActionBinding dpad_down    = parse_action("KEY_DOWN");
@@ -70,6 +72,7 @@ struct Config {
     double haptics_scroll_step = 18.0;
 
     // Steam auto-yield & OSK settings
+    int    config_version = 2;
     bool   brightness_remember = true;
     bool   desktop_double_tap = true;
     int    desktop_double_tap_ms = 300;
@@ -182,6 +185,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "haptics_move_step = " << def.haptics_move_step << "\n"
         << "haptics_scroll_step = " << def.haptics_scroll_step << "\n\n"
         << "[General]\n"
+        << "config_version = 2\n"
         << "brightness_remember = true\n"
         << "desktop_double_tap = true\n"
         << "desktop_double_tap_ms = " << def.desktop_double_tap_ms << "\n"
@@ -239,6 +243,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
 
     std::ifstream in(path);
     std::string line;
+    int file_version = -1; // -1 = absent
     while (std::getline(in, line)) {
         // Key-aware comment stripping: '#' starts a comment unless this line's key is
         // osk_command/osk_close_command or its value starts with cmd: (case-insensitive).
@@ -305,6 +310,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = std::clamp(std::stoi(val), 0, 10000);
             else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, cfg.haptics_move_step);
             else if (key == "haptics_scroll_step") cfg.haptics_scroll_step = parse_double(val, 1.0, 500.0, cfg.haptics_scroll_step);
+            else if (key == "config_version")      { file_version = std::clamp(std::stoi(val), 0, 99); cfg.config_version = file_version; }
             else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, cfg.brightness_remember);
             else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, cfg.desktop_double_tap);
             else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = std::clamp(std::stoi(val), 150, 600);
@@ -354,6 +360,30 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "rpad_press") apply_binding(cfg.bind.rpad_press, prev.bind.rpad_press);
         } catch (...) {
             std::cerr << "[deckglide] ignoring invalid config value for " << key << "\n";
+        }
+    }
+    // Migration (never auto-edit user config): old/absent version loads values as-is,
+    // with ONE warning listing back-button keys still at pre-stock defaults.
+    if (file_version < 2) {
+        cfg.config_version = file_version < 0 ? 0 : file_version;
+        using K = ActionBinding::Kind;
+        auto is_key = [](const ActionBinding& b, uint16_t code) {
+            return b.kind == K::KEY && b.code == code;
+        };
+        std::string stale;
+        auto note = [&](const char* name, bool old) { if (old) { if (!stale.empty()) stale += ", "; stale += name; } };
+        note("l3", is_key(cfg.bind.l3, KEY_LEFTSHIFT));
+        note("r3", is_key(cfg.bind.r3, BTN_MIDDLE));
+        note("l4", cfg.bind.l4.kind == K::NONE);
+        note("r4", is_key(cfg.bind.r4, BTN_EXTRA));
+        note("l5", is_key(cfg.bind.l5, KEY_PAGEUP));
+        // r5 = KEY_PAGEDOWN in both pre-stock and stock defaults: indistinguishable, not listed.
+        if (!stale.empty()) {
+            std::cerr << "[deckglide] WARNING: config_version < 2 and these back buttons still use "
+                         "pre-stock defaults: " << stale << ". DeckGlide never auto-edits your config; "
+                         "to adopt stock defaults paste:\n"
+                         "  l3 = none\n  r3 = BTN_LEFT\n  l4 = KEY_LEFTSHIFT\n  r4 = KEY_PAGEUP\n"
+                         "  l5 = KEY_LEFTMETA\n  r5 = KEY_PAGEDOWN\n";
         }
     }
     return cfg;

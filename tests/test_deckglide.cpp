@@ -937,6 +937,14 @@ void test_config_hardening() {
     check(c7.osk_backend == "plasma", "CfgHard: invalid osk_backend retains previous");
     check(c7.lpad_scroll_mode == "linear", "CfgHard: invalid lpad_scroll_mode retains previous");
 
+    // Config version / migration: absent version loads as-is (no auto-edit).
+    write("[Bindings]\nl3 = KEY_LEFTSHIFT\n");
+    auto cv0 = deckglide::load_config(tmp_cfg);
+    check(cv0.config_version == 0, "CfgVer: absent version reported as 0");
+    check(cv0.bind.l3.code == KEY_LEFTSHIFT, "CfgVer: pre-stock value loaded as-is (never auto-edited)");
+    write("[General]\nconfig_version = 2\n");
+    check(deckglide::load_config(tmp_cfg).config_version == 2, "CfgVer: version 2 parsed");
+
     // Duplicate keys: later wins.
     write("[Bindings]\na = KEY_A\na = KEY_B\n");
     auto c8 = deckglide::load_config(tmp_cfg);

@@ -231,12 +231,12 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") {
-            std::cout << "deckglide 0.4.0 (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
+            std::cout << "deckglide " << deckglide::kDeckGlideVersion << " (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
                       << "Config: " << deckglide::default_config_path() << "\n";
             return 0;
         }
         if (arg == "-v" || arg == "--version") {
-            std::cout << "deckglide 0.4.0\n";
+            std::cout << "deckglide " << deckglide::kDeckGlideVersion << "\n";
             return 0;
         }
     }
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
     deckglide::Config cfg = deckglide::load_config(cfg_path);
     ConfigWatcher watcher(cfg_path);
 
-    std::cout << "[deckglide] v0.4.0 started (config: " << cfg_path
+    std::cout << "[deckglide] v" << deckglide::kDeckGlideVersion << " started (config: " << cfg_path
               << ", scroll=" << cfg.lpad_scroll_mode
               << ", osk=" << cfg.osk_backend
               << ", auto_pause_steam=" << (cfg.auto_pause_steam ? "true" : "false")

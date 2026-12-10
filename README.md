@@ -1,6 +1,6 @@
 # DeckGlide
 
-A clean-room, ultra-lightweight (**~0.5–0.8 MB PSS / ~2–3 MB RSS**) **Desktop Mode controller & on-screen keyboard replacement for the Steam Deck**—giving you dual-trackpad mouse control, pixel-smooth hi-res circular scrolling, real LRA haptics, soft-pull triggers, and a native Steam Deck-style dual-trackpad + Glide Typing keyboard **without keeping Steam running in memory**.
+A clean-room, ultra-lightweight (**daemon-only ~0.5–0.8 MB PSS / ~2–3 MB RSS; the on-demand OSK adds memory only while open**) **Desktop Mode controller & on-screen keyboard replacement for the Steam Deck**—giving you dual-trackpad mouse control, pixel-smooth hi-res circular scrolling, real LRA haptics, soft-pull triggers, and a native Steam Deck-style dual-trackpad + Glide Typing keyboard **without keeping Steam running in memory**.
 
 > **Scope:** Built for **Desktop Mode** productivity and optional **Gamescope Gaming Mode** OSK coexistence (`steam_mode = yield | osk_only | ignore`).
 
@@ -9,7 +9,7 @@ A clean-room, ultra-lightweight (**~0.5–0.8 MB PSS / ~2–3 MB RSS**) **Deskto
 ## Why DeckGlide?
 In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller input typically consumes **1.2–1.5 GB of RAM** due to `steamwebhelper` (Chromium). Exiting Steam drops you into basic firmware Lizard Mode with no scrolling, no haptics, and no custom bindings.
 
-**DeckGlide** replaces Steam Input (and optionally the on-screen keyboard) in Desktop Mode with zero external library dependencies—and lives entirely inside your home directory (`~/.local` and `~/.config`) so it **survives reboots and SteamOS updates**.
+**DeckGlide** replaces Steam Input (and optionally the on-screen keyboard) in Desktop Mode with a zero-dependency daemon (libc/libm only; the OSK additionally needs `wayland-client` + `cairo`, and runtime helpers shell out to `qdbus6`/`pkill`/`grep`)—and lives entirely inside your home directory (`~/.local` and `~/.config`) so it **survives reboots and SteamOS updates**.
 
 ## Features
 * **Apache-2.0 Licensed** — clean-room C++20 implementation.
@@ -32,10 +32,12 @@ In SteamOS Desktop Mode, keeping Steam running solely for trackpad/controller in
   * `Steam` (tap): Application Launcher (`Super`)
   * `Steam + X` (or `X`): Toggle On-Screen Keyboard
   * `Steam + B` (hold 0.8s): `Alt + F4`
-  * `Steam + R1`: Screenshot (`PrintScreen`)
+  * `Steam + R1`: Screenshot (`KEY_SYSRQ` / PrintScreen — depends on Spectacle's PrintScreen binding being configured)
   * `Steam + D-Pad / Left Stick Up/Down`: Screen Brightness
   * `Steam + Right Trackpad`: Zoom (`Ctrl + Scroll`) in Desktop Mode, or temporary mouse cursor in Gamepad Mode
-* **Desktop ↔ Gamepad Mode Toggle:** Hold `Menu` for 1.2s (double haptic pulse) to switch to a standard virtual Xbox-compatible gamepad for non-Steam games/emulators.
+* **Desktop ↔ Gamepad Mode Toggle:** Hold `Menu` for 1.2s (double haptic pulse) to switch to a **partial** virtual Xbox-style gamepad for non-Steam games/emulators. Limitations: triggers are analog axes only (no digital click buttons), there is no Guide button (`BTN_MODE` always up), `Start` is tap-only (Menu tap), and the back paddles (L4/L5/R4/R5) are dropped.
+* **Virtual Desktops via Double-Tap (`desktop_double_tap`, on by default):** In Desktop Mode, clean double-tap `L1` = previous desktop, clean double-tap `R1` = next desktop. "Next" on the last desktop auto-creates a new one (up to 10, then wraps); previous wraps to last. Only clean taps count — any other button/pad/stick input during the hold marks the tap dirty, so Ctrl+click, Ctrl+C and Alt+Tab never switch desktops. Holding `L1`+`R1` together for 0.8s deletes the current desktop if it is empty (refused when occupied — minimized and sticky/on-all-desktops windows also count as occupying — or when it is the only desktop). The double-tap window constrains tap *duration* too: each tap must be shorter than the window, and the two releases must fall within the window. Requires the bundled KWin script (installed by default; `./install.sh --no-vd-script` opts out and double-tap then falls back to plain prev/next). Set `desktop_double_tap = false` to disable; `desktop_double_tap_ms` (150–600, default 300) tunes the window.
+* **Brightness Memory (`brightness_remember`, on by default):** Remembers your last-used screen brightness across reboots, suspend/resume, and Steam/Gaming Mode transitions (including changes made in Gaming Mode), restoring it shortly after startup via KDE ScreenBrightness when available (falling back to sysfs / `steamos-priv-write`) so the taskbar widget stays in sync. Saved to `~/.local/state/deckglide/brightness`. A brightness change made during the startup grace period or while Steam is running is treated as user-won: it is saved and the pending restore is skipped, so it is never clobbered. Set `brightness_remember = false` to disable.
 * **Auto-Pause for Steam & Suspend/Resume Safe:** Automatically yields when Steam/Gaming Mode runs, and uses `CLOCK_BOOTTIME` to recover cleanly from sleep.
 * **Live Hot-Reload (`inotify` + `SIGHUP`):** Edit `~/.config/deckglide/config.ini` and save—changes apply immediately.
 
@@ -47,8 +49,8 @@ No `steamos-readonly disable`, `sudo`, or compiler required—SteamOS already gr
 
 Download the latest release from [GitHub Releases](https://github.com/delirious6423/deckglide/releases/latest) and run:
 ```bash
-tar -xzf deckglide-v0.5.0-linux-x86_64.tar.gz
-cd deckglide-v0.5.0-linux-x86_64
+tar -xzf deckglide-v0.6.0-linux-x86_64.tar.gz
+cd deckglide-v0.6.0-linux-x86_64
 ./install.sh          # Full install (daemon + built-in OSK)
 # or: ./install.sh --no-osk   (daemon only)
 ```
@@ -79,9 +81,44 @@ On first run, DeckGlide creates `~/.config/deckglide/config.ini`. Any edits you 
 * **`[Trackpads]`:** `rpad_sensitivity`, `rpad_accel`, `rpad_jitter`, `rpad_decay`, `rpad_click_force`, `lpad_click_force`, `lpad_scroll_mode` (`circular` or `linear`), `lpad_scroll_sens`, `lpad_circular_sens`, `lpad_decay`, `natural_scroll`
 * **`[Sticks]`:** `rstick_speed`, `stick_deadzone`, `trigger_click_threshold`
 * **`[Haptics]`:** `haptics_enabled`, `haptics_click_us`, `haptics_move_us`, `haptics_scroll_us`, `haptics_move_step`, `haptics_scroll_step`
-* **`[General]`:** `auto_pause_steam`, `steam_mode` (`yield`, `osk_only`, `ignore`), `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height` (default `268`), `osk_opacity_mode` (`0` solid, `1` translucent, `2` wireframe ghost), `osk_auto_dock`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_pad_overlap`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `osk_command`, `osk_close_command`
+* **`[General]`:** `auto_pause_steam`, `steam_mode` (`yield`, `osk_only`, `ignore`), `mode_hold_ms`, `osk_backend` (`builtin`, `plasma`, `custom`, `none`), `osk_height` (default `268`), `osk_opacity_mode` (`0` solid, `1` translucent, `2` wireframe ghost), `osk_auto_dock`, `osk_exclusive_zone`, `osk_split`, `osk_pad_dpi`, `osk_pad_overlap`, `osk_auto_capitalize`, `double_space_period`, `double_space_ms`, `auto_correct`, `config_version`, `brightness_remember`, `desktop_double_tap`, `desktop_double_tap_ms`, `osk_command`, `osk_close_command`
 * **Personal Glide Words:** Add custom words (one per line; `#` comments and leading/trailing spaces are ignored) to `~/.config/deckglide/user_words.txt`
-* **`[Bindings]`:** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5` (`l4 = none` by default), `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`.
+* **`[Bindings]`:** Remap `dpad_up/down/left/right`, `a/b/x/y`, `l1..r5`, `menu`, `options`, `quick_access`, `lpad_press`, `rpad_press` to any `KEY_*`, `BTN_*`, `osk`, `none`, or `cmd:<shell command>`. Defaults match stock SteamOS Desktop Mode back controls (`l5` = Super, `r4` = Page Up, etc.). Changed defaults do **not** migrate existing `config.ini` files — existing users who want the new stock back-button defaults should paste these six lines into the `[Bindings]` section of `~/.config/deckglide/config.ini`:
+  ```
+  l3 = none
+  r3 = BTN_LEFT
+  l4 = KEY_LEFTSHIFT
+  r4 = KEY_PAGEUP
+  l5 = KEY_LEFTMETA
+  r5 = KEY_PAGEDOWN
+  ```
+  (Note: upstream v0.5.0 defaulted `l4 = none` for external dictation; existing configs keep whatever they already have.)
+
+### Default bindings (from `config.ini` defaults)
+
+| Input | Default | Input | Default |
+|---|---|---|---|
+| D-Pad Up/Down/Left/Right | Arrow keys | L1 / R1 | LeftCtrl / LeftAlt |
+| A / B | Enter / Esc | L2 / R2 (soft-pull) | Right / Left click |
+| X | Toggle OSK | L3 | none |
+| Y | Space | R3 | Left click |
+| Menu (tap) | Esc | L4 | LeftShift |
+| Options (View) | Tab | R4 | PageUp |
+| Quick Access (…) | Right click | L5 | Super (LeftMeta) |
+| Left pad press | Middle click | R5 | PageDown |
+| Right pad press | Left click |  |  |
+
+Hold `Menu` 1.2s toggles Desktop/Gamepad mode. Steam chords: tap = Super, `+X` = OSK, `+B` hold = Alt+F4, `+R1` = screenshot, `+D-Pad/Stick Up/Down` = brightness.
+
+---
+
+## Troubleshooting
+
+* **Logs:** `journalctl --user -u deckglide.service -f`
+* **Diagnostics:** run `deckglide --doctor` — checks hidraw/uinput access, KWin script + shortcut registration, OSK binary vs `osk_backend`, config version, and backlight state, with a fix hint per failure (exit code non-zero on failure).
+* **Controller does nothing?** If Steam is running (Gaming Mode or Steam client open on desktop), DeckGlide intentionally pauses/yields (see `steam_mode`) — quit Steam or use Gaming Mode's own input. Check with `deckglide --doctor`.
+* **hidraw permissions:** `ls -l /dev/hidraw*` — SteamOS normally grants the `deck` user read/write; `--doctor` verifies this.
+* **Virtual desktops not switching?** Verify the KWin script: `deckglide --doctor`, or `qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames | grep DeckGlide` should list all three DeckGlide shortcuts. Re-run `./install.sh` to reinstall/re-enable the script.
 
 ---
 

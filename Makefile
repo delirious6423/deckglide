@@ -6,7 +6,7 @@ TARGET    := build/deckglide
 OSK_BIN   := build/deckglide-osk
 WORDS_BIN := build/words.bin
 SRCS      := src/main.cpp
-HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp
+HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp src/brightness.hpp src/double_tap.hpp
 
 SYS_WLR_XML   := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
 WLR_LAYER_XML ?= $(shell [ -f $(SYS_WLR_XML) ] && echo $(SYS_WLR_XML) || echo protocols/wlr-layer-shell-unstable-v1.xml)
@@ -20,7 +20,9 @@ XDG_C         := $(GEN_DIR)/xdg-shell-client-protocol.c
 OSK_CFLAGS := $(shell pkg-config --cflags wayland-client cairo)
 OSK_LIBS   := $(shell pkg-config --libs wayland-client cairo)
 
-.PHONY: all clean install test memcheck
+VERSION := $(shell sed -n 's/.*kDeckGlideVersion = "\([^"]*\)".*/\1/p' src/config.hpp | head -1)
+
+.PHONY: all clean install dist test memcheck
 
 all: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 
@@ -54,16 +56,31 @@ $(WORDS_BIN): $(OSK_BIN) data/words.txt
 	./$(OSK_BIN) --compile-dict data/words.txt $(WORDS_BIN)
 
 install: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
-	@mkdir -p $(HOME)/.local/bin $(HOME)/.local/share/deckglide $(HOME)/.config/systemd/user
-	cp $(TARGET) $(HOME)/.local/bin/deckglide.new
-	chmod 755 $(HOME)/.local/bin/deckglide.new
-	mv -f $(HOME)/.local/bin/deckglide.new $(HOME)/.local/bin/deckglide
-	cp $(OSK_BIN) $(HOME)/.local/bin/deckglide-osk.new
-	chmod 755 $(HOME)/.local/bin/deckglide-osk.new
-	mv -f $(HOME)/.local/bin/deckglide-osk.new $(HOME)/.local/bin/deckglide-osk
-	cp data/words.txt $(HOME)/.local/share/deckglide/words.txt
-	cp $(WORDS_BIN) $(HOME)/.local/share/deckglide/words.bin
-	cp systemd/deckglide.service $(HOME)/.config/systemd/user/deckglide.service
+	./scripts/install.sh
+
+dist: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
+	@test -n "$(VERSION)" || { echo "dist: VERSION empty — sed failed to read kDeckGlideVersion from src/config.hpp" >&2; exit 1; }
+	@set -eu; \
+	STAGE=dist/deckglide-v$(VERSION)-linux-x86_64; \
+	rm -rf $$STAGE; \
+	mkdir -p $$STAGE/kwin dist; \
+	cp $(TARGET) $$STAGE/deckglide; \
+	cp $(OSK_BIN) $$STAGE/deckglide-osk; \
+	cp $(WORDS_BIN) $$STAGE/words.bin; \
+	cp systemd/deckglide.service $$STAGE/deckglide.service; \
+	cp data/words.txt $$STAGE/words.txt; \
+	cp -r data/kwin/deckglide-virtual-desktops $$STAGE/kwin/; \
+	cp scripts/install.sh scripts/uninstall.sh $$STAGE/; \
+	for f in deckglide deckglide-osk words.bin deckglide.service words.txt install.sh uninstall.sh \
+	         kwin/deckglide-virtual-desktops/contents/code/main.js \
+	         kwin/deckglide-virtual-desktops/metadata.json; do \
+		test -f $$STAGE/$$f || { echo "dist: missing $$STAGE/$$f" >&2; exit 1; }; \
+	done; \
+	for f in deckglide deckglide-osk install.sh uninstall.sh; do \
+		test -x $$STAGE/$$f || { echo "dist: not executable $$STAGE/$$f" >&2; exit 1; }; \
+	done; \
+	tar -czf dist/deckglide-v$(VERSION)-linux-x86_64.tar.gz -C dist deckglide-v$(VERSION)-linux-x86_64; \
+	echo "dist: built dist/deckglide-v$(VERSION)-linux-x86_64.tar.gz"
 
 TEST_BIN  := build/test_deckglide
 TEST_SRCS := tests/test_deckglide.cpp
@@ -71,7 +88,7 @@ TEST_SRCS := tests/test_deckglide.cpp
 test: $(TEST_BIN) $(WORDS_BIN)
 	./$(TEST_BIN)
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/brightness.hpp src/double_tap.hpp src/uinput_device.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -ldl -o $(TEST_BIN)
 
@@ -83,6 +100,7 @@ memcheck: $(TARGET)
 	HOME="$$TMPDIR" XDG_RUNTIME_DIR="$$TMPDIR" ./$(TARGET) >/dev/null 2>&1 & \
 	PID=$$!; \
 	sleep 0.6; \
+	if [ ! -d /proc/$$PID ]; then echo "[memcheck] FAIL: daemon exited early" >&2; exit 1; fi; \
 	RSS=$$(awk '/^VmRSS:/ {print $$2}' /proc/$$PID/status); \
 	ANON=$$(awk '/^RssAnon:/ {print $$2}' /proc/$$PID/status); \
 	PSS=$$(awk '/^Pss:/ {print $$2}' /proc/$$PID/smaps_rollup 2>/dev/null || echo "N/A"); \

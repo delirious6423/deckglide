@@ -4,17 +4,20 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_OSK=1
+INSTALL_VD=1
 for arg in "$@"; do
     case "$arg" in
         --no-osk) INSTALL_OSK=0 ;;
+        --no-vd-script) INSTALL_VD=0 ;;
         -h|--help)
-            echo "Usage: ./install.sh [--no-osk]"
-            echo "  --no-osk   Install only the deckglide controller daemon (skip built-in OSK)"
+            echo "Usage: ./install.sh [--no-osk] [--no-vd-script]"
+            echo "  --no-osk        Install only the deckglide controller daemon (skip built-in OSK)"
+            echo "  --no-vd-script  Skip the KWin virtual-desktop auto-create script"
             exit 0
             ;;
         *)
             echo "Unknown option: $arg" >&2
-            echo "Usage: ./install.sh [--no-osk]" >&2
+            echo "Usage: ./install.sh [--no-osk] [--no-vd-script]" >&2
             exit 1
             ;;
     esac
@@ -22,13 +25,16 @@ done
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
 
-# Locate binaries (works both from release tarball and git repo)
-BIN_DIR="$SCRIPT_DIR"
-[ -x "$SCRIPT_DIR/../build/deckglide" ] && BIN_DIR="$SCRIPT_DIR/../build"
+# Locate binaries (works both from release tarball and git repo).
+# Prefer release-sibling binaries next to this script over a possibly stale ../build.
+BIN_DIR="$SCRIPT_DIR/../build"
+[ -x "$SCRIPT_DIR/deckglide" ] && BIN_DIR="$SCRIPT_DIR"
 DATA_DIR="$SCRIPT_DIR"
 [ -f "$SCRIPT_DIR/../data/words.txt" ] && DATA_DIR="$SCRIPT_DIR/../data"
 SVC_FILE="$SCRIPT_DIR/deckglide.service"
 [ -f "$SCRIPT_DIR/../systemd/deckglide.service" ] && SVC_FILE="$SCRIPT_DIR/../systemd/deckglide.service"
+
+[ -f "$SVC_FILE" ] || { echo "Error: service file not found: $SVC_FILE" >&2; exit 1; }
 
 cp "$BIN_DIR/deckglide" "$HOME/.local/bin/deckglide.new"
 chmod 755 "$HOME/.local/bin/deckglide.new"
@@ -53,9 +59,52 @@ if [ "$INSTALL_OSK" -eq 1 ]; then
     else
         echo "Warning: deckglide-osk not found or not executable in $BIN_DIR; skipping OSK install." >&2
     fi
+else
+    # Mirror --no-vd-script: remove stale OSK binary/wordlist on reinstall.
+    rm -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
+    rm -f "$HOME/.local/share/deckglide/words.txt"
 fi
 
-cp "$SVC_FILE" "$HOME/.config/systemd/user/deckglide.service"
+VD_SRC=""
+[ -d "$SCRIPT_DIR/../data/kwin/deckglide-virtual-desktops" ] && VD_SRC="$SCRIPT_DIR/../data/kwin/deckglide-virtual-desktops"
+[ -z "$VD_SRC" ] && [ -d "$SCRIPT_DIR/kwin/deckglide-virtual-desktops" ] && VD_SRC="$SCRIPT_DIR/kwin/deckglide-virtual-desktops"
+
+if [ "$INSTALL_VD" -eq 1 ]; then
+    if [ -n "$VD_SRC" ]; then
+        mkdir -p "$HOME/.local/share/kwin/scripts"
+        rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
+        cp -r "$VD_SRC" "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
+        rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
+        mv "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new" "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
+        if command -v kwriteconfig6 >/dev/null && command -v qdbus6 >/dev/null; then
+            # Toggle off/on: reconfigure alone does not reload an already-loaded script.
+            kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true
+            qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+            sleep 1
+            kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled true 2>/dev/null || true
+            qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+            # Verify shortcuts actually registered (don't just claim success).
+            SHORTCUTS="$(qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames 2>/dev/null || true)"
+            for NAME in "DeckGlide: Next Desktop" "DeckGlide: Previous Desktop" "DeckGlide: Remove Current Desktop"; do
+                case "$SHORTCUTS" in
+                    *"$NAME"*) ;;
+                    *) echo "Warning: KWin shortcut '$NAME' not registered after enabling script; virtual-desktop gestures may fall back." >&2 ;;
+                esac
+            done
+        else
+            echo "Warning: kwriteconfig6/qdbus6 not found; KWin script copied but not enabled." >&2
+        fi
+    else
+        echo "Warning: KWin script package not found; skipping (double-tap falls back to plain prev/next)." >&2
+    fi
+else
+    kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true
+    rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
+    qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+fi
+
+cp "$SVC_FILE" "$HOME/.config/systemd/user/deckglide.service.new"
+mv -f "$HOME/.config/systemd/user/deckglide.service.new" "$HOME/.config/systemd/user/deckglide.service"
 systemctl --user daemon-reload
 systemctl --user enable deckglide.service
 systemctl --user restart deckglide.service

@@ -10,6 +10,7 @@ rm -f "$HOME/.local/bin/deckglide" "$HOME/.local/bin/deckglide-osk"
 rm -f "$HOME/.local/bin/deckglide.new" "$HOME/.local/bin/deckglide-osk.new" "$HOME/.config/systemd/user/deckglide.service.new"
 rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
 rm -rf "$HOME/.local/share/deckglide"
+rm -f "$HOME/.cache/deckglide/words.bin"
 rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/deckglide"
 kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled --delete 2>/dev/null || true
 rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"

@@ -1576,7 +1576,7 @@ void test_pr2_mod_latch_and_terminal_chords() {
     h.record_key(KEY_S, false, false);
     check(h.view() == "ls", "PR2: normal keys recorded");
     h.record_key(KEY_R, false, true);
-    check(h.view() == "ls", "PR2: Ctrl+R does not append 'r' to TypedHistory");
+    check(h.empty(), "PR2: Ctrl+R clears TypedHistory (reverse-search prompt)");
     h.record_key(KEY_C, false, true);
     check(h.empty(), "PR2: Ctrl+C clears stale TypedHistory");
     h.record_key(KEY_H, false, false);

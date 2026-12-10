@@ -183,8 +183,9 @@ public:
 
     void clear() { len_ = 0; context_known_ = false; }
 
-    // ctrl: the Ctrl bit specifically (ASCII-equivalent chords H/M/J/I are
-    // Ctrl-only semantics; under Alt/Meta they type literal letters).
+    // ctrl: the Ctrl bit specifically. ASCII-equivalent chords (H/M/J/I)
+    // only apply under Ctrl; under Alt/Meta they fall to the clear list
+    // below (unknown-context, conservative) rather than typing history.
     void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false, bool ctrl = false) {
         if (has_non_shift_mod) {
             // Chords like Ctrl+C, Ctrl+W, Alt+B alter cursor/app state without typing literal letters
@@ -198,10 +199,12 @@ public:
                 push_char('\n');
                 return;
             }
-            if (ctrl && code == KEY_I) { clear(); return; }      // Ctrl+I = Tab
+            if (ctrl && (code == KEY_I || code == KEY_MINUS)) { clear(); return; } // Ctrl+I = Tab, Ctrl+_ = undo
             // Cursor-motion/edit chords invalidate the tail unless already cleared above.
             if (code == KEY_W || code == KEY_U || code == KEY_C ||
                 code == KEY_Y || code == KEY_D || code == KEY_T ||
+                code == KEY_Z || code == KEY_R ||
+                code == KEY_H || code == KEY_M || code == KEY_J || code == KEY_I ||
                 code == KEY_N || code == KEY_P ||
                 code == KEY_A || code == KEY_B || code == KEY_E || code == KEY_F ||
                 code == KEY_K || code == KEY_LEFT || code == KEY_RIGHT ||
@@ -365,7 +368,7 @@ inline std::vector<BarRect> compute_bar_rects(
     const double py     = compact ? 5.0  : 6.0;
     auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         if (idxs.empty() || box_w <= 0.0) return;
-        const double max_total_w = std::max(60.0, box_w);
+        const double max_total_w = box_w;
         std::vector<double> widths;
         widths.reserve(idxs.size());
         double sum_w = 0.0;

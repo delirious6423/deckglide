@@ -688,6 +688,22 @@ int main(int argc, char** argv) {
         }
         return outcome.completed();
     };
+    // Adopt a genuine user brightness change while a resume restore is
+    // pending. Pending clears only when the value actually persisted
+    // (written now or already saved), so a failed persist keeps the
+    // pending protection alive for the next retry instead of letting a
+    // later restore clobber the panel. Returns whether it persisted.
+    auto adopt_pending_brightness = [&](const std::optional<long long>& cur) {
+        const bool saved = backlight.poll_and_save();
+        const bool persisted =
+            saved || (cur && backlight.load_saved() && backlight.load_saved()->raw == *cur);
+        if (persisted) {
+            bright_resume_pending = false;
+            bright_resume_tries = 0;
+            bright_pending_baseline.reset();
+        }
+        return persisted;
+    };
     auto mark_bright_resume_pending = [&]() {
         if (!bright_resume_pending) {
             bright_resume_tries = 0;
@@ -809,9 +825,7 @@ int main(int argc, char** argv) {
             if (bright_resume_pending && !bright_pending_baseline) {
                 if (auto cur = backlight.read_current()) {
                     if (deckglide::brightness_user_won(bright_initial_current, cur)) {
-                        backlight.poll_and_save(); // adopt user change, don't seed over it
-                        bright_resume_pending = false;
-                        bright_resume_tries = 0;
+                        adopt_pending_brightness(cur); // adopt user change, don't seed over it
                         return;
                     }
                     bright_pending_baseline = cur; // seed now, defer restore one cycle
@@ -824,10 +838,7 @@ int main(int argc, char** argv) {
                 user_changed = cur && *cur != *bright_pending_baseline;
             }
             if (user_changed) {
-                backlight.poll_and_save();
-                bright_resume_pending = false;
-                bright_resume_tries = 0;
-                bright_pending_baseline.reset();
+                adopt_pending_brightness(backlight.read_current());
             } else {
                 last_bright_try = now;
                 if (!do_brightness_restore()) mark_bright_resume_pending();
@@ -897,10 +908,7 @@ int main(int argc, char** argv) {
                             deckglide::brightness_user_won(bright_initial_current, cur_now)) {
                             // User changed brightness while the device was unreadable:
                             // adopt it now instead of seeding over it.
-                            backlight.poll_and_save();
-                            bright_resume_pending = false;
-                            bright_resume_tries = 0;
-                            bright_pending_baseline.reset();
+                            adopt_pending_brightness(cur_now);
                             seeded_now = true; // skip restore this cycle (value adopted)
                         } else if (!bright_pending_baseline && cur_now) {
                             // Baseline was unreadable when pending began; seed it
@@ -914,10 +922,7 @@ int main(int argc, char** argv) {
                             // re-check next retry cycle against the seeded baseline
                         } else if (user_changed) {
                             // User changed brightness while pending: adopt theirs.
-                            backlight.poll_and_save();
-                            bright_resume_pending = false;
-                            bright_resume_tries = 0;
-                            bright_pending_baseline.reset();
+                            adopt_pending_brightness(cur_now);
                         } else if (bright_resume_tries >= 5) {
                             // Give up: adopt current panel value as the saved baseline.
                             backlight.poll_and_save();

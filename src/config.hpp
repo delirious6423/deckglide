@@ -280,6 +280,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
     bool seen_auto_pause = false, seen_steam_mode = false;
     bool seen_valid_steam_mode = false, version_seen_invalid = false;
     std::string steam_invalid_token;
+    bool steam_invalid_seen = false;
     std::string assigned_keys; // " key " per line seen (fallback: earlier line > previous)
     bool file_auto_pause = false;
     std::string file_steam_mode;
@@ -389,6 +390,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
                     seen_valid_steam_mode = true;
                 } else {
                     steam_invalid_token = val; // warn after coupling with final value
+                    steam_invalid_seen = true;
                 }
             }
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = parse_int(val, 300, 5000, (assigned_keys.find(" mode_hold_ms ") != std::string::npos ? cfg.mode_hold_ms : prev.mode_hold_ms));
@@ -469,7 +471,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
         cfg.steam_mode = prev.steam_mode;
         cfg.auto_pause_steam = prev.auto_pause_steam;
     }
-    if (!steam_invalid_token.empty())
+    if (steam_invalid_seen)
         std::cerr << "[deckglide] WARNING: invalid steam_mode '" << steam_invalid_token
                   << "' — keeping value '" << cfg.steam_mode << "'\n";
     // Migration (never auto-edit user config): old/absent version loads values as-is,

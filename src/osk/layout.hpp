@@ -149,7 +149,8 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     rects.reserve(64);
 
     if (!split_mode || width < 500) {
-        left_panel  = {0, 0, static_cast<double>(width), static_cast<double>(height)};
+        left_panel  = {0, 0, std::max(0.0, static_cast<double>(width)),
+                       std::max(0.0, static_cast<double>(height))};
         right_panel = {0, 0, 0, 0};
 
         for (int r = 0; r < nrows; ++r) {
@@ -171,9 +172,10 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
 
     // iPad-style Split Mode: two thumb-friendly side panels with a transparent center gap
     const double center_gap = std::max(140.0, width * 0.16);
-    const double side_panel_w = (width - center_gap - 2.0 * 10.0) * 0.5;
-    left_panel  = {10.0, 4.0, side_panel_w, static_cast<double>(height) - 8.0};
-    right_panel = {width - 10.0 - side_panel_w, 4.0, side_panel_w, static_cast<double>(height) - 8.0};
+    const double side_panel_w = std::max(0.0, (width - center_gap - 2.0 * 10.0) * 0.5);
+    const double panel_h = std::max(0.0, height - 8.0);
+    left_panel  = {10.0, 4.0, side_panel_w, panel_h};
+    right_panel = {width - 10.0 - side_panel_w, 4.0, side_panel_w, panel_h};
 
     const double inner_pad = 10.0;
     const double lx0 = left_panel.x + inner_pad;

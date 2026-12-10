@@ -1290,6 +1290,37 @@ void test_config_hardening() {
         check(cd.bind.a.code == KEY_B,
               "CfgHard: duplicate valid-then-invalid binding keeps earlier valid line");
     }
+    {
+        // steam_mode valid-then-invalid must retain the valid token, not reset to previous.
+        deckglide::Config prevs;
+        prevs.steam_mode = "yield";
+        prevs.auto_pause_steam = true;
+        write("[General]\nsteam_mode = ignore\nsteam_mode = bogus\n");
+        auto cs = deckglide::load_config(tmp_cfg, &prevs);
+        check(cs.steam_mode == "ignore" && !cs.auto_pause_steam,
+              "CfgHard: steam_mode valid-then-invalid keeps valid token");
+        // auto_pause valid-then-invalid retains earlier valid line.
+        write("[General]\nauto_pause_steam = false\nauto_pause_steam = bogus\n");
+        auto cs2 = deckglide::load_config(tmp_cfg, &prevs);
+        check(!cs2.auto_pause_steam && cs2.steam_mode == "ignore",
+              "CfgHard: auto_pause valid-then-invalid keeps earlier valid line");
+        // Valid auto_pause + bogus steam_mode: auto_pause mapping applies.
+        write("[General]\nauto_pause_steam = false\nsteam_mode = bogus\n");
+        auto cs3 = deckglide::load_config(tmp_cfg, &prevs);
+        check(!cs3.auto_pause_steam && cs3.steam_mode == "ignore",
+              "CfgHard: bogus steam_mode does not discard valid auto_pause line");
+        // Partial numerics are invalid (trailing junk not silently accepted).
+        write("[General]\nrpad_sensitivity = 2garbage\nmode_hold_ms = 1000junk\n");
+        auto cs4 = deckglide::load_config(tmp_cfg, &prevs);
+        check(cs4.mode_hold_ms == prevs.mode_hold_ms,
+              "CfgHard: trailing-junk integer retains previous value");
+        // Invalid config_version retains previous instead of resetting to 0.
+        deckglide::Config prevv;
+        prevv.config_version = 2;
+        write("[General]\nconfig_version = garbage\n");
+        auto cs5 = deckglide::load_config(tmp_cfg, &prevv);
+        check(cs5.config_version == 2, "CfgHard: invalid config_version retains previous");
+    }
 
     std::filesystem::remove(tmp_cfg);
 }
@@ -1485,6 +1516,19 @@ void test_pr2_mod_latch_and_terminal_chords() {
     h.record_key(KEY_I, false, false);
     h.record_key(KEY_BACKSPACE, false, true); // Ctrl+Bksp
     check(h.empty() && !h.context_known(), "PR2: Ctrl+Bksp pops word from TypedHistory");
+    h.record_key(KEY_H, false, false);
+    h.record_key(KEY_I, false, false);
+    h.record_key(KEY_H, false, true); // Ctrl+H = Backspace
+    check(h.view() == "h", "PR2: Ctrl+H pops one char from TypedHistory");
+    h.record_key(KEY_M, false, true); // Ctrl+M = Enter
+    check(h.view() == "h\n", "PR2: Ctrl+M pushes newline into TypedHistory");
+    check(auto_shift(h), "PR2: Ctrl+M newline tail auto-shifts like Enter");
+    h.record_key(KEY_H, false, true);
+    h.record_key(KEY_I, false, true);
+    check(h.view() == "h", "PR2: Ctrl+H pops newline; KEY_I chord leaves tail");
+    h.record_key(KEY_A, false, false);
+    h.record_key(KEY_B, false, true);
+    check(h.empty(), "PR2: Alt+B clears after Ctrl+H/M/J sequence");
 
     auto idle_bar = compute_idle_macro_bar();
     check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
@@ -1592,6 +1636,11 @@ void test_pr4_compact_268px_ghost_and_autodock() {
         bool nonneg = gw >= 0.0 && gh >= 0.0;
         for (const auto& k : tiny) nonneg = nonneg && k.w >= 0.0 && k.h >= 0.0;
         check(nonneg, "PR4: tiny-surface layout never yields negative key geometry");
+        check(lp.w >= 0.0 && lp.h >= 0.0 && rp.w >= 0.0 && rp.h >= 0.0,
+              "PR4: tiny-surface layout never yields negative panel geometry");
+        auto tiny2 = compute_layout(1280, 0, true, lp, rp, gx, gy, gw, gh);
+        check(lp.h >= 0.0 && rp.h >= 0.0 && lp.w >= 0.0 && rp.w >= 0.0,
+              "PR4: zero-height split layout panels stay non-negative");
     }
 
     // Verify UinputDesktop virtual cursor auto-dock threshold

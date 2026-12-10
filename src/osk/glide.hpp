@@ -312,11 +312,17 @@ public:
             if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
                 try_stem(std::string(b) + "e"))
                 return true;
+            if (!b.empty() && b.back() == 'i' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
+                return true;
         }
         if (ends("er")) {
             const std::string_view b = w.substr(0, w.size() - 2);
             if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
                 try_stem(std::string(b) + "e"))
+                return true;
+            if (!b.empty() && b.back() == 'i' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
                 return true;
         }
         if (ends("es") && try_stem(std::string(w.substr(0, w.size() - 2)))) return true;
@@ -727,6 +733,10 @@ private:
             }
             const char fc = arena[ents[i].str_off];
             if (fc < 'a' || fc > 'z') return false; // first char indexes alpha buckets downstream
+            for (uint16_t ci = 0; ci < ents[i].len; ++ci) {
+                const char ch = arena[ents[i].str_off + ci];
+                if (ch < 'a' || ch > 'z') return false; // mask/last_char checks assume a-z
+            }
             // Bucket invariant: entry i must lie in its first letter's bucket,
             // entries must be strictly ascending, and cached fields must match
             // the arena text (contains/prefix/match rely on all three).

@@ -190,8 +190,15 @@ public:
                 pop_word(); // Ctrl+Bksp deletes a word in the field
                 return;
             }
+            if (code == KEY_H) { pop(); return; }        // Ctrl+H = Backspace
+            if (code == KEY_M || code == KEY_J) {        // Ctrl+M/J = Enter
+                push_char('\n');
+                return;
+            }
+            if (code == KEY_ENTER || code == KEY_TAB) { clear(); return; }
             // Cursor-motion/edit chords invalidate the tail unless already cleared above.
             if (code == KEY_W || code == KEY_U || code == KEY_C ||
+                code == KEY_N || code == KEY_P ||
                 code == KEY_A || code == KEY_B || code == KEY_E || code == KEY_F ||
                 code == KEY_K || code == KEY_LEFT || code == KEY_RIGHT ||
                 code == KEY_UP || code == KEY_DOWN || code == KEY_HOME ||

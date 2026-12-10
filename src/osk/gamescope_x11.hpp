@@ -200,19 +200,19 @@ public:
     // Uploads dirty scanline band in <= 64-row chunks (zero SysV shm segment leak risk on SIGKILL).
     void present_damage(int dx, int dy, int dw, int dh) {
         if (!is_active() || pixel_buf_.empty()) return;
-        const int x0 = std::clamp(dx, 0, width_);
-        const int y0 = std::clamp(dy, 0, height_);
-        const int x1 = std::clamp(dx + dw, 0, width_);
-        const int y1 = std::clamp(dy + dh, 0, height_);
+        const int64_t x0 = std::clamp<int64_t>(dx, 0, width_);
+        const int64_t y0 = std::clamp<int64_t>(dy, 0, height_);
+        const int64_t x1 = std::clamp<int64_t>(static_cast<int64_t>(dx) + dw, 0, width_);
+        const int64_t y1 = std::clamp<int64_t>(static_cast<int64_t>(dy) + dh, 0, height_);
         if (x1 <= x0 || y1 <= y0) return;
 
-        const int sub_w = x1 - x0;
-        constexpr int kChunkRows = 64;
+        const int sub_w = static_cast<int>(x1 - x0);
+        constexpr int64_t kChunkRows = 64;
         std::vector<uint8_t> strip;
         strip.resize(static_cast<size_t>(sub_w) * static_cast<size_t>(std::min(kChunkRows, y1 - y0)) * 4u);
 
-        for (int row = y0; row < y1; row += kChunkRows) {
-            const int rows = std::min(kChunkRows, y1 - row);
+        for (int64_t row = y0; row < y1; row += kChunkRows) {
+            const int rows = static_cast<int>(std::min(kChunkRows, y1 - row));
             for (int r = 0; r < rows; ++r) {
                 const uint8_t* src = pixel_buf_.data() +
                     (static_cast<size_t>(row + r) * static_cast<size_t>(width_) + static_cast<size_t>(x0)) * 4u;

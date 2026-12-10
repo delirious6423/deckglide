@@ -155,8 +155,9 @@ inline std::filesystem::path default_config_path() {
 
 inline double parse_double(const std::string& val, double lo, double hi, double fallback) {
     try {
-        double v = std::stod(val);
-        if (!std::isfinite(v)) return fallback;
+        size_t used = 0;
+        double v = std::stod(val, &used);
+        if (used != val.size() || !std::isfinite(v)) return fallback;
         return std::clamp(v, lo, hi);
     } catch (...) {
         return fallback;
@@ -277,6 +278,7 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
     std::string line;
     int file_version = -1; // -1 = absent
     bool seen_auto_pause = false, seen_steam_mode = false;
+    bool seen_valid_steam_mode = false, version_seen_invalid = false;
     std::string assigned_keys; // " key " per line seen (fallback: earlier line > previous)
     bool file_auto_pause = false;
     std::string file_steam_mode;
@@ -310,7 +312,10 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
         std::string val = trim(t.substr(eq + 1));
         auto parse_int = [&](const std::string& v, int lo, int hi, int prev_v) {
             try {
-                return std::clamp(std::stoi(v), lo, hi);
+                size_t used = 0;
+                const int parsed = std::stoi(v, &used);
+                if (used != v.size()) throw std::invalid_argument("trailing junk");
+                return std::clamp(parsed, lo, hi);
             } catch (...) {
                 std::cerr << "[deckglide] WARNING: invalid integer value '" << v
                           << "' for key '" << key << "' — keeping previous value\n";
@@ -354,17 +359,36 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "haptics_move_us")     cfg.haptics_move_us     = parse_int(val, 0, 10000, (assigned_keys.find(" haptics_move_us ") != std::string::npos ? cfg.haptics_move_us : prev.haptics_move_us));
             else if (key == "haptics_scroll_us")   cfg.haptics_scroll_us   = parse_int(val, 0, 10000, (assigned_keys.find(" haptics_scroll_us ") != std::string::npos ? cfg.haptics_scroll_us : prev.haptics_scroll_us));
             else if (key == "haptics_move_step")   cfg.haptics_move_step   = parse_double(val, 1.0, 500.0, (assigned_keys.find(" haptics_move_step ") != std::string::npos ? cfg.haptics_move_step : prev.haptics_move_step));
-            else if (key == "config_version")      { file_version = std::clamp(std::stoi(val), 0, 99); cfg.config_version = file_version; }
+            else if (key == "config_version")      {
+                try {
+                    size_t used = 0;
+                    const int v = std::stoi(val, &used);
+                    if (used != val.size()) throw std::invalid_argument("trailing junk");
+                    file_version = std::clamp(v, 0, 99);
+                    cfg.config_version = file_version;
+                } catch (...) {
+                    version_seen_invalid = true;
+                    std::cerr << "[deckglide] WARNING: invalid config_version '" << val
+                              << "' — keeping previous value '" << prev.config_version << "'\n";
+                }
+            }
             else if (key == "brightness_remember") cfg.brightness_remember = parse_bool(val, (assigned_keys.find(" brightness_remember ") != std::string::npos ? cfg.brightness_remember : prev.brightness_remember));
             else if (key == "desktop_double_tap")  cfg.desktop_double_tap  = parse_bool(val, (assigned_keys.find(" desktop_double_tap ") != std::string::npos ? cfg.desktop_double_tap : prev.desktop_double_tap));
             else if (key == "desktop_double_tap_ms") cfg.desktop_double_tap_ms = parse_int(val, 150, 600, (assigned_keys.find(" desktop_double_tap_ms ") != std::string::npos ? cfg.desktop_double_tap_ms : prev.desktop_double_tap_ms));
             else if (key == "auto_pause_steam") {
+                file_auto_pause = parse_bool(val, seen_auto_pause ? file_auto_pause : prev.auto_pause_steam);
                 seen_auto_pause = true;
-                file_auto_pause = parse_bool(val, (assigned_keys.find(" auto_pause_steam ") != std::string::npos ? cfg.auto_pause_steam : prev.auto_pause_steam));
             }
             else if (key == "steam_mode") {
                 seen_steam_mode = true;
-                file_steam_mode = val;
+                if (val == "yield" || val == "osk_only" || val == "ignore") {
+                    file_steam_mode = val;
+                    seen_valid_steam_mode = true;
+                } else {
+                    std::cerr << "[deckglide] WARNING: invalid steam_mode '" << val
+                              << "' — keeping previous value '"
+                              << (seen_valid_steam_mode ? file_steam_mode : prev.steam_mode) << "'\n";
+                }
             }
             else if (key == "mode_hold_ms")        cfg.mode_hold_ms        = parse_int(val, 300, 5000, (assigned_keys.find(" mode_hold_ms ") != std::string::npos ? cfg.mode_hold_ms : prev.mode_hold_ms));
             else if (key == "osk_backend") {
@@ -428,25 +452,28 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
     }
     // steam_mode/auto_pause_steam coupling: steam_mode (when present) is authoritative
     // regardless of file order; invalid steam_mode retains previous with a warning.
-    if (seen_steam_mode) {
-        if (file_steam_mode == "yield" || file_steam_mode == "osk_only" || file_steam_mode == "ignore") {
-            cfg.steam_mode = file_steam_mode;
-            cfg.auto_pause_steam = (file_steam_mode == "yield");
-        } else {
-            std::cerr << "[deckglide] WARNING: invalid steam_mode '" << file_steam_mode
-                      << "' — keeping previous value '" << prev.steam_mode << "'\n";
-            cfg.steam_mode = prev.steam_mode;
-            cfg.auto_pause_steam = prev.auto_pause_steam;
-        }
+    if (seen_valid_steam_mode) {
+        cfg.steam_mode = file_steam_mode;
+        cfg.auto_pause_steam = (file_steam_mode == "yield");
     } else if (seen_auto_pause) {
+        // No valid steam_mode line: legacy key is authoritative. Invalid-only
+        // steam lines fall through to here too (their valid auto_pause line
+        // must not be discarded by the invalid-token reset).
         cfg.auto_pause_steam = file_auto_pause;
+        const std::string& base_mode = prev.steam_mode;
         if (file_auto_pause) cfg.steam_mode = "yield";
-        else if (cfg.steam_mode == "yield") cfg.steam_mode = "ignore";
+        else cfg.steam_mode = (base_mode == "yield") ? "ignore" : base_mode;
+    } else if (seen_steam_mode) {
+        // Only invalid steam_mode lines: retain previous pair.
+        cfg.steam_mode = prev.steam_mode;
+        cfg.auto_pause_steam = prev.auto_pause_steam;
     }
     // Migration (never auto-edit user config): old/absent version loads values as-is,
     // with ONE warning listing back-button keys still at pre-stock defaults.
-    if (file_version < 2) {
-        cfg.config_version = file_version < 0 ? 0 : file_version;
+    const int effective_version =
+        file_version >= 0 ? file_version : (version_seen_invalid ? prev.config_version : 0);
+    if (effective_version < 2) {
+        cfg.config_version = effective_version;
         using K = ActionBinding::Kind;
         auto is_key = [](const ActionBinding& b, uint16_t code) {
             return b.kind == K::KEY && b.code == code;

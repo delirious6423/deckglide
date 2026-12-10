@@ -25,9 +25,10 @@ done
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
 
-# Locate binaries (works both from release tarball and git repo)
-BIN_DIR="$SCRIPT_DIR"
-[ -x "$SCRIPT_DIR/../build/deckglide" ] && BIN_DIR="$SCRIPT_DIR/../build"
+# Locate binaries (works both from release tarball and git repo).
+# Prefer release-sibling binaries next to this script over a possibly stale ../build.
+BIN_DIR="$SCRIPT_DIR/../build"
+[ -x "$SCRIPT_DIR/deckglide" ] && BIN_DIR="$SCRIPT_DIR"
 DATA_DIR="$SCRIPT_DIR"
 [ -f "$SCRIPT_DIR/../data/words.txt" ] && DATA_DIR="$SCRIPT_DIR/../data"
 SVC_FILE="$SCRIPT_DIR/deckglide.service"
@@ -49,6 +50,10 @@ if [ "$INSTALL_OSK" -eq 1 ]; then
     else
         echo "Warning: deckglide-osk not found or not executable in $BIN_DIR; skipping OSK install." >&2
     fi
+else
+    # Mirror --no-vd-script: remove stale OSK binary/wordlist on reinstall.
+    rm -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
+    rm -f "$HOME/.local/share/deckglide/words.txt"
 fi
 
 VD_SRC=""
@@ -69,6 +74,14 @@ if [ "$INSTALL_VD" -eq 1 ]; then
             sleep 1
             kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled true 2>/dev/null || true
             qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+            # Verify shortcuts actually registered (don't just claim success).
+            SHORTCUTS="$(qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames 2>/dev/null || true)"
+            for NAME in "DeckGlide: Next Desktop" "DeckGlide: Previous Desktop" "DeckGlide: Remove Current Desktop"; do
+                case "$SHORTCUTS" in
+                    *"$NAME"*) ;;
+                    *) echo "Warning: KWin shortcut '$NAME' not registered after enabling script; virtual-desktop gestures may fall back." >&2 ;;
+                esac
+            done
         else
             echo "Warning: kwriteconfig6/qdbus6 not found; KWin script copied but not enabled." >&2
         fi

@@ -1719,6 +1719,29 @@ void test_cmd_retry_queue() {
         check(q.size() == CmdRetryQueue::kCapacity && q.dropped() == 2 && q.front().cmd.code == 3,
               "retry queue: overflow drops oldest, counts drops");
     }
+
+    // 6. Shadow history: delivered + queued effects in order, so readers
+    //    (auto-correct etc.) decide against the text as it will land.
+    {
+        TypedHistory base;
+        base.record_key(KEY_T, false);
+        base.record_key(KEY_E, false);
+        CmdRetryQueue q;
+        PendingCmd h;
+        h.cmd.type = deckglide::OskCmdType::KEY_TAP;
+        h.cmd.code = KEY_H;
+        h.history = PendingHistory::RecordKey;
+        q.push(h);
+        const TypedHistory shadow = history_with_pending(base, q);
+        check(shadow.view() == "teh" && shadow.current_word() == "teh" && base.view() == "te",
+              "shadow history: queued letters applied in order, base untouched");
+        PendingCmd wd;
+        wd.cmd.type = deckglide::OskCmdType::WORD_DELETE;
+        wd.history = PendingHistory::PopWord;
+        q.push(wd);
+        check(history_with_pending(base, q).empty(),
+              "shadow history: queued WORD_DELETE pops the shadow word");
+    }
 }
 
 int main() {

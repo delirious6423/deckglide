@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "cmd_queue.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -532,6 +534,24 @@ inline void apply_commit_undo(LastCommit& commit, EmitFn&& emit_fn) {
         }
     }
     commit = {};
+}
+
+// Delivered history plus every queued command's history effect, in queue
+// order. History-dependent transforms (auto-correct, double-space, prefix
+// replacement, trailing-space checks) must read this snapshot while the
+// retry queue is non-empty: the queued letters are already on their way to
+// the field, so decisions made from delivered-only history corrupt text
+// (e.g. correcting "te" + queued "h" would emit "tthe").
+inline TypedHistory history_with_pending(const TypedHistory& base, const CmdRetryQueue& q) {
+    TypedHistory h = base;
+    for (size_t i = 0; i < q.size(); ++i) {
+        const PendingCmd& p = q.at(i);
+        if (p.history == PendingHistory::RecordKey)
+            h.record_key(p.cmd.code, p.shifted, p.non_shift);
+        else if (p.history == PendingHistory::PopWord)
+            h.pop_word();
+    }
+    return h;
 }
 
 } // namespace deckglide::osk

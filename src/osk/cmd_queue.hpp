@@ -47,6 +47,7 @@ public:
     }
 
     const PendingCmd& front() const { return buf_[head_]; }
+    const PendingCmd& at(size_t i) const { return buf_[(head_ + i) % kCapacity]; }
 
     void pop_front() {
         if (count_ == 0) return;

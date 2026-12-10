@@ -176,6 +176,7 @@ struct OskApp {
     OneHandSide one_hand = OneHandSide::Off;
     int one_hand_w = 640, one_hand_h = 360;
     int full_height = 360; // configured full-width bar height (restored when one-hand off)
+    int full_width = 0;  // last compositor-assigned full-mode width (0 = unknown yet)
     bool one_hand_active() const { return one_hand != OneHandSide::Off; }
     double pad_dpi = 1.85;
     double pad_overlap = 0.62;
@@ -230,6 +231,18 @@ struct OskApp {
         return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
     }
 
+    // Replay-aware timestamp: drained batches carry synthetic per-frame
+    // times (batch_base + i*4ms) so double-tap/repeat windows behave as if
+    // frames arrived continuously, not all within the same real millisecond.
+    int64_t replay_now_ms(Clock::time_point tp) const {
+        return replaying ? replay_frame_ms_ : now_ms_of(tp);
+    }
+
+    // Delivered history + queued effects in order (see smart_bar.hpp).
+    deckglide::osk::TypedHistory shadow_history() const {
+        return deckglide::osk::history_with_pending(history, cmd_queue);
+    }
+
     // Dual trackpad cursors, click-freeze stabilization, & press-and-glide state
     bool   lpad_active = false, rpad_active = false;
     double lpad_cx = 0, lpad_cy = 0;
@@ -260,7 +273,7 @@ struct OskApp {
     bool     debug = false; // DECKGLIDE_OSK_DEBUG=1: pad tap path diagnostics
     int      nav_dir_x = 0, nav_dir_y = 0;
     bool     nav_wait_release = false;
-    Clock::time_point nav_next_repeat{};
+    int64_t nav_next_repeat_ms = 0; // replay-aware deadline (latch_ms clock)
     deckglide::osk::BackspaceRepeater bs_repeater;
     // Hold-to-repeat for the on-screen Bksp key (touch/pad/pointer hold):
     // a stationary hold past kTouchBsHoldMs feeds the same accelerated
@@ -303,13 +316,20 @@ struct OskApp {
                                        : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
         const int zone_h = one_hand_active() ? one_hand_h : full_height;
         const int zone = (exclusive_zone && opacity_mode == 0) ? zone_h : 0;
+        // Optimistically adopt the requested geometry so the immediate
+        // rebuild_layout() (one-hand cycle / Split) uses the new panel size
+        // instead of the stale pre-resize one; layer_configure confirms it.
         if (one_hand_active()) {
+            width = one_hand_w;
+            height = one_hand_h;
             zwlr_layer_surface_v1_set_size(layer_surf, static_cast<uint32_t>(one_hand_w),
                                            static_cast<uint32_t>(one_hand_h));
             anchor |= (one_hand == OneHandSide::Left
                            ? ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT
                            : ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         } else {
+            if (full_width > 0) width = full_width;
+            height = full_height;
             zwlr_layer_surface_v1_set_size(layer_surf, 0, static_cast<uint32_t>(full_height));
             anchor |= ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
         }
@@ -344,7 +364,8 @@ struct OskApp {
     bool effective_upper() const {
         if (has_chord_mods()) return shift_mod.is_active();
         return deckglide::osk::is_effective_upper(
-            shift_mod.is_active(), shift_mod.is_locked(), auto_capitalize, auto_shift_override, history);
+            shift_mod.is_active(), shift_mod.is_locked(), auto_capitalize, auto_shift_override,
+            shadow_history());
     }
 
     static bool is_ascii_letter_key(const deckglide::osk::KeyDef* kd) {
@@ -353,11 +374,12 @@ struct OskApp {
 
     void toggle_shift(Clock::time_point now) {
         const int64_t ms = replaying ? replay_frame_ms_ : now_ms_of(now);
+        const auto hist = shadow_history();
         if (shift_mod.is_locked()) {
             shift_mod.reset();
-            auto_shift_override = auto_capitalize && deckglide::osk::auto_shift(history);
+            auto_shift_override = auto_capitalize && deckglide::osk::auto_shift(hist);
         } else if (!shift_mod.is_active() && auto_capitalize &&
-                   !has_chord_mods() && deckglide::osk::auto_shift(history)) {
+                   !has_chord_mods() && deckglide::osk::auto_shift(hist)) {
             if (auto_shift_override && shift_mod.suppressed_tap_recent(ms)) {
                 // Second quick tap while auto-shift is suppressed: Caps Lock.
                 // (Previously the first tap reset last_tap_ms, so a keycap
@@ -396,7 +418,9 @@ struct OskApp {
         meta_mod.on_key_emitted();
     }
 
-    uint8_t consume_chord_mod_flags(bool shifted, bool is_letter) {
+    uint8_t consume_chord_mod_flags(bool shifted, bool is_letter,
+                                    bool* intended_shift_out = nullptr) {
+        if (intended_shift_out) *intended_shift_out = shifted;
         if (is_letter) ext_capslock = deckglide::osk::read_system_capslock_led();
         bool eff_shift = shifted;
         if (is_letter && ext_capslock) eff_shift = !eff_shift;
@@ -434,7 +458,8 @@ struct OskApp {
     }
 
     void update_prefix_suggestions() {
-        const std::string partial = history.current_word();
+        const auto hist = shadow_history();
+        const std::string partial(hist.current_word());
         if (partial.size() >= 2) {
             std::string lower = partial;
             for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -485,8 +510,9 @@ struct OskApp {
 
     size_t type_word(const std::string& word, bool capitalize_first, bool all_caps) {
         double_space.reset();
+        const auto hist = shadow_history();
         size_t emitted = deckglide::osk::emit_word_with_space(
-            word, capitalize_first, all_caps, history,
+            word, capitalize_first, all_caps, hist,
             [this](uint16_t code, bool shifted) { send_key(code, shifted); });
         last_glide_chars = emitted;
         return emitted;
@@ -502,12 +528,13 @@ struct OskApp {
         if (emit_haptic) send_haptic(haptic_pad, 500); // Crisp haptic tick on pill press
 
         if (item.kind == deckglide::osk::BarKind::WORD) {
+            const auto hist = shadow_history();
             bool cap = false;
             bool all_caps = shift_mod.is_locked();
             size_t del_count = last_glide_chars;
             std::string prev_text;
             if (suggestions_from_prefix) {
-                const std::string partial = history.current_word();
+                const std::string partial(hist.current_word());
                 prev_text = partial;
                 del_count = partial.size();
                 if (!partial.empty() && std::isupper(static_cast<unsigned char>(partial[0]))) {
@@ -520,8 +547,8 @@ struct OskApp {
                     }
                     if (all_up) all_caps = true;
                 }
-            } else if (del_count > 0 && del_count <= history.size()) {
-                auto v = history.view();
+            } else if (del_count > 0 && del_count <= hist.size()) {
+                auto v = hist.view();
                 prev_text = std::string(v.substr(v.size() - del_count));
             }
             for (size_t i = 0; i < del_count; ++i) {
@@ -545,6 +572,7 @@ struct OskApp {
                     cap = effective_upper();
                 }
             }
+            ext_capslock = deckglide::osk::read_system_capslock_led();
             const size_t emitted = type_word(item.payload, cap, all_caps);
             last_commit = {true, emitted, std::move(prev_text)};
             correction_undo = {};
@@ -556,7 +584,10 @@ struct OskApp {
             suggestions_from_prefix = false;
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::KEEP_ORIGINAL) {
-            if (correction_undo.active) {
+            // Undo counts assume the field ends with the corrected text; while
+            // commands are queued that no longer holds. Skip (bar refreshes
+            // after the queue flushes at the top of the main loop).
+            if (correction_undo.active && cmd_queue.empty()) {
                 for (size_t i = 0; i < correction_undo.replaced_len; ++i) {
                     send_key(KEY_BACKSPACE, false);
                 }
@@ -567,7 +598,7 @@ struct OskApp {
             }
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::UNDO_COMMIT) {
-            if (last_commit.active) {
+            if (last_commit.active && cmd_queue.empty()) {
                 double_space.reset();
                 deckglide::osk::apply_commit_undo(
                     last_commit, [this](uint16_t code, bool shifted) { send_key(code, shifted); });
@@ -578,6 +609,7 @@ struct OskApp {
             }
         } else if (item.kind == deckglide::osk::BarKind::ACTION &&
                    item.action == deckglide::osk::BarAction::WORD_DELETE) {
+            consume_all_latches();
             send_word_delete(); // history pop rides the delivery (immediate or queued)
             double_space.reset();
             correction_undo = {};
@@ -587,6 +619,9 @@ struct OskApp {
             suggestions_from_prefix = false;
             update_prefix_suggestions();
         } else if (item.kind == deckglide::osk::BarKind::ACTION) {
+            if (item.action != deckglide::osk::BarAction::MACRO_PASTE &&
+                item.action != deckglide::osk::BarAction::TOGGLE_GHOST)
+                consume_all_latches();
             switch (item.action) {
                 case deckglide::osk::BarAction::MACRO_TAB:
                     send_key_flags(KEY_TAB, 0);
@@ -604,6 +639,9 @@ struct OskApp {
                     } else {
                         send_key_flags(KEY_V, deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_SHIFT);
                     }
+                    alt_mod.on_key_emitted();
+                    meta_mod.on_key_emitted();
+                    shift_mod.on_key_emitted();
                     break;
                 case deckglide::osk::BarAction::MACRO_SLASH:
                     send_key(KEY_SLASH, false);
@@ -621,9 +659,11 @@ struct OskApp {
         refresh_smart_bar();
     }
 
-    void begin_glide(double x, double y, GlideSource src) {
+    // Returns false when another source owns the active glide; callers must
+    // not latch per-source state (e.g. pad_glide_side) on failure.
+    bool begin_glide(double x, double y, GlideSource src) {
         if (debug) std::cerr << "[oskdbg] begin_glide src=" << (int)src << " x=" << x << " y=" << y << "\n";
-        if (glide_active && glide_source != src) return;
+        if (glide_active && glide_source != src) return false;
         glide_trail.clear();
         glide_trail.push_back({x, y});
         glide_len = 0.0;
@@ -633,6 +673,7 @@ struct OskApp {
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
+        return true;
     }
 
     void update_glide(double x, double y, GlideSource src, uint8_t haptic_pad = 0) {
@@ -641,16 +682,23 @@ struct OskApp {
         double d = std::hypot(x - prev.x, y - prev.y);
         if (d < 3.0) return;
         glide_len += d;
-        if (glide_trail.size() < 2048) {
-            glide_trail.push_back({x, y});
+        if (glide_trail.size() >= 2048) {
+            // Decimate in place (keep every second point) rather than
+            // truncating, so very long swipes retain their endpoint shape.
+            size_t w = 0;
+            for (size_t i = 0; i < glide_trail.size(); i += 2) glide_trail[w++] = glide_trail[i];
+            glide_trail.resize(w);
         }
-        if (glide_len >= 28.0) {
+        glide_trail.push_back({x, y});
+        // Resolve hover on every move (not just past 28px): Bksp hold-repeat
+        // keys off glide_last_key and must track the finger within 28px too.
+        {
             int hit = deckglide::osk::resolve_key_hover(keys, x, y, glide_last_key, grid_y, 2.5);
             if (hit != glide_last_key && hit >= 0) {
-                send_haptic(haptic_pad, 150);
+                if (glide_len >= 28.0) send_haptic(haptic_pad, 150);
                 glide_last_key = hit;
             }
-            needs_redraw = true;
+            if (glide_len >= 28.0) needs_redraw = true;
         }
     }
 
@@ -695,6 +743,7 @@ struct OskApp {
                 correction_undo = {};
                 suggestions_from_prefix = false;
                 suggestions = matches;
+                ext_capslock = deckglide::osk::read_system_capslock_led();
                 const bool cap = effective_upper();
                 const size_t emitted = type_word(matches[0], cap, shift_mod.is_locked());
                 last_commit = {true, emitted, ""};
@@ -739,11 +788,14 @@ struct OskApp {
         correction_undo = {};
         last_commit = {};
         if (step.emit == deckglide::osk::RepeatEmit::CHAR_DELETE) {
-            send_key(KEY_BACKSPACE, false);
+            send_chord_key(KEY_BACKSPACE);
         } else {
             send_word_delete(); // history pop rides the delivery
         }
-        send_haptic(glide_source == GlideSource::TRIG_L ? 1 : 0, step.haptic_us);
+        send_haptic((glide_source == GlideSource::TRIG_L ||
+                     (glide_source == GlideSource::PAD && pad_glide_side == 1))
+                        ? 1 : 0,
+                    step.haptic_us);
         update_prefix_suggestions();
         refresh_smart_bar();
     }
@@ -805,6 +857,8 @@ struct OskApp {
         ext_capslock = deckglide::osk::read_system_capslock_led();
         nav_dir_x = nav_dir_y = 0;
         nav_wait_release = false;
+        nav_next_repeat_ms = 0;
+        auto_shift_override = false;
         ptr_dragging = false;
         active_touch_id = -1;
     }
@@ -856,17 +910,40 @@ struct OskApp {
         flush_cmd_queue();
     }
 
-    void send_key_flags(uint16_t code, uint8_t mod_flags) {
+    // hist_shifted is the *intended* (pre external-Caps inversion) shift
+    // state recorded into TypedHistory; mod_flags carry what is emitted.
+    void send_key_flags(uint16_t code, uint8_t mod_flags, bool hist_shifted) {
         if (code == 0) return;
         deckglide::osk::PendingCmd p;
         p.cmd.type  = deckglide::OskCmdType::KEY_TAP;
         p.cmd.flags = mod_flags;
         p.cmd.code  = code;
-        p.history   = deckglide::osk::PendingHistory::RecordKey;
-        p.shifted   = (mod_flags & deckglide::OSK_MOD_SHIFT) != 0;
-        p.non_shift = (mod_flags & (deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_ALT |
-                                    deckglide::OSK_MOD_RALT | deckglide::OSK_MOD_META)) != 0;
+        const bool ctrl = (mod_flags & deckglide::OSK_MOD_CTRL) != 0;
+        if (code == KEY_BACKSPACE && ctrl) {
+            p.history = deckglide::osk::PendingHistory::PopWord; // Ctrl+Bksp = word delete
+        } else {
+            p.history   = deckglide::osk::PendingHistory::RecordKey;
+            p.shifted   = hist_shifted;
+            p.non_shift = (mod_flags & (deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_ALT |
+                                        deckglide::OSK_MOD_RALT | deckglide::OSK_MOD_META)) != 0;
+        }
         send_pending(p);
+    }
+
+    void send_key_flags(uint16_t code, uint8_t mod_flags) {
+        send_key_flags(code, mod_flags, (mod_flags & deckglide::OSK_MOD_SHIFT) != 0);
+    }
+
+    // Direct non-printable sends (Enter/Bksp/...): latched Ctrl/Alt/Meta
+    // apply and are consumed, so they cannot leak into the next letter.
+    // Shift is preserved, matching trigger_key()'s non-printable branch.
+    void send_chord_key(uint16_t code) {
+        uint8_t flags = 0;
+        if (ctrl_mod.is_active()) flags |= deckglide::OSK_MOD_CTRL;
+        if (alt_mod.is_active())  flags |= deckglide::OSK_MOD_ALT;
+        if (meta_mod.is_active()) flags |= deckglide::OSK_MOD_META;
+        consume_chord_latches();
+        send_key_flags(code, flags, false);
     }
 
     void send_key(uint16_t code, bool shifted) {
@@ -879,7 +956,8 @@ struct OskApp {
                 }
             }
         }
-        send_key_flags(code, eff_shift ? static_cast<uint8_t>(deckglide::OSK_MOD_SHIFT) : uint8_t{0});
+        send_key_flags(code, eff_shift ? static_cast<uint8_t>(deckglide::OSK_MOD_SHIFT) : uint8_t{0},
+                       shifted);
     }
 
     void send_haptic(uint8_t pad, uint16_t us) {
@@ -907,6 +985,8 @@ struct OskApp {
     }
 
     void handle_explicit_space(Clock::time_point now) {
+        ext_capslock = deckglide::osk::read_system_capslock_led();
+        const auto hist = shadow_history();
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count();
         suggestions.clear();
@@ -915,7 +995,7 @@ struct OskApp {
         last_commit = {};
         int bs = 0;
         if (replaying) double_space.reset(); // replayed taps are compressed in time; don't convert to ". "
-        else bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, history);
+        else bs = double_space.on_explicit_space(now_ms, double_space_ms, double_space_period, hist);
         if (bs > 0) {
             correction_undo = {};
             for (int i = 0; i < bs; ++i) {
@@ -927,7 +1007,7 @@ struct OskApp {
             correction_undo = {};
             bool corrected_now = false;
             if (auto_correct) {
-                const std::string raw_word = history.current_word();
+                const std::string raw_word(hist.current_word());
                 if (raw_word.size() >= 2) {
                     std::string lower = raw_word;
                     bool all_upper = true;
@@ -942,7 +1022,7 @@ struct OskApp {
                             send_key(KEY_BACKSPACE, false);
                         }
                         const size_t emitted = deckglide::osk::emit_word_with_space(
-                            guess, cap_first, all_upper && raw_word.size() > 1, history,
+                            guess, cap_first, all_upper && raw_word.size() > 1, hist,
                             [this](uint16_t code, bool shifted) { send_key(code, shifted); });
                         correction_undo = {true, raw_word, emitted};
                         corrected_now = true;
@@ -975,16 +1055,16 @@ struct OskApp {
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::CTRL:
-                ctrl_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                ctrl_mod.on_keycap_tap(replay_now_ms(now_tp), true);
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::ALT:
-                if (symbols) meta_mod.on_keycap_tap(now_ms_of(now_tp), true);
-                else         alt_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                if (symbols) meta_mod.on_keycap_tap(replay_now_ms(now_tp), true);
+                else         alt_mod.on_keycap_tap(replay_now_ms(now_tp), true);
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::SUPER:
-                meta_mod.on_keycap_tap(now_ms_of(now_tp), true);
+                meta_mod.on_keycap_tap(replay_now_ms(now_tp), true);
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::SYMBOLS:
@@ -1042,15 +1122,18 @@ struct OskApp {
             // non-printable keys neither emit Shift nor consume one-shot latches.
             const bool printable = deckglide::osk::is_printable_key(k->sym_code);
             uint8_t flags = 0;
+            bool hist_shifted = false;
             if (printable) {
-                flags = consume_chord_mod_flags(k->sym_shift || shift_mod.is_active(), false);
+                flags = consume_chord_mod_flags(k->sym_shift || shift_mod.is_active(), false,
+                                                &hist_shifted);
             } else {
                 if (ctrl_mod.is_active()) flags |= deckglide::OSK_MOD_CTRL;
                 if (alt_mod.is_active())  flags |= deckglide::OSK_MOD_ALT;
                 if (meta_mod.is_active()) flags |= deckglide::OSK_MOD_META;
                 consume_chord_latches();
+                if (shift_mod.is_held()) shift_mod.chord_used = true;
             }
-            send_key_flags(k->sym_code, flags);
+            send_key_flags(k->sym_code, flags, hist_shifted);
             if (printable) auto_shift_override = false;
         } else {
             // Shift transform only for printable keys; Tab/arrows/Backspace/Enter/Delete
@@ -1058,9 +1141,10 @@ struct OskApp {
             const bool is_let = is_ascii_letter_key(k);
             const bool printable = deckglide::osk::is_printable_key(k->code);
             uint8_t flags = 0;
+            bool hist_shifted = false;
             if (printable) {
                 const bool upper = is_let ? effective_upper() : shift_mod.is_active();
-                flags = consume_chord_mod_flags(upper, is_let);
+                flags = consume_chord_mod_flags(upper, is_let, &hist_shifted);
             } else {
                 // Navigation/editing keys: no Shift bit, no latch consumption
                 // (Ctrl/Alt/Meta chords still apply, e.g. Ctrl+Arrow word navigation).
@@ -1068,8 +1152,9 @@ struct OskApp {
                 if (alt_mod.is_active())  flags |= deckglide::OSK_MOD_ALT;
                 if (meta_mod.is_active()) flags |= deckglide::OSK_MOD_META;
                 consume_chord_latches();
+                if (shift_mod.is_held()) shift_mod.chord_used = true;
             }
-            send_key_flags(k->code, flags);
+            send_key_flags(k->code, flags, hist_shifted);
             if (printable) auto_shift_override = false;
         }
         if (!had_chord) update_prefix_suggestions();
@@ -1094,7 +1179,7 @@ struct OskApp {
             nav_dir_y = ((b & deckglide::OSK_BTN_DPAD_DOWN)  || frm.lstick_y < -14000 ? 1 : 0) -
                         ((b & deckglide::OSK_BTN_DPAD_UP)    || frm.lstick_y >  14000 ? 1 : 0);
             nav_wait_release = true; // pending until a neutral frame is observed (see above)
-            nav_next_repeat = now + std::chrono::milliseconds(300);
+            nav_next_repeat_ms = now_ms_of(now) + 300;
             std::cerr << "[deckglide-osk] first frame buttons=0x" << std::hex << b
                       << " rising=0x" << eff_rising << std::dec << "\n";
             first_frame = false;
@@ -1114,12 +1199,12 @@ struct OskApp {
 
         // Shortcut buttons (matching Steam Deck OSK)
         if (rising(deckglide::OSK_BTN_Y))       { clear_suggestions(); handle_explicit_space(now); send_haptic(0, 650); }
-        if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); double_space.reset(); correction_undo = {}; last_commit = {}; send_key(KEY_ENTER, false); send_haptic(0, 750); refresh_smart_bar(); }
+        if (rising(deckglide::OSK_BTN_MENU))    { clear_suggestions(); double_space.reset(); correction_undo = {}; last_commit = {}; send_chord_key(KEY_ENTER); send_haptic(0, 750); refresh_smart_bar(); }
         if (rising(deckglide::OSK_BTN_OPTIONS)) { toggle_anchor();            send_haptic(1, 650); }
         if (rising(deckglide::OSK_BTN_R1))      { symbols = !symbols; ++plate_gen; needs_redraw = true; send_haptic(0, 550); }
         if (rising(deckglide::OSK_BTN_L1)) {
             if (!shift_mod.is_active() && auto_capitalize && !auto_shift_override &&
-                !has_chord_mods() && deckglide::osk::auto_shift(history)) {
+                !has_chord_mods() && deckglide::osk::auto_shift(shadow_history())) {
                 shift_mod.on_hw_press(latch_ms());
                 auto_shift_override = true;
             } else {
@@ -1137,8 +1222,12 @@ struct OskApp {
             const bool was_override_candidate = auto_shift_override && !shift_mod.chord_used;
             const bool suppressed_recent =
                 was_override_candidate && shift_mod.suppressed_tap_recent(rel_ms);
+            const bool was_hw_down = shift_mod.hw_down;
             shift_mod.on_hw_release(rel_ms, true);
-            if (was_override_candidate) {
+            if (!was_hw_down) {
+                // L1 was never pressed this session (held-at-open masking):
+                // on_hw_release no-opped; do not re-arm override/suppression.
+            } else if (was_override_candidate) {
                 shift_mod.reset();
                 shift_mod.last_suppressed_tap_ms = rel_ms;
                 if (suppressed_recent) {
@@ -1200,13 +1289,13 @@ struct OskApp {
 
         // X -> Backspace with 3-stage accelerated repeat curve (escalates to WORD_DELETE on long hold)
         {
-            const auto step = bs_repeater.update((b & deckglide::OSK_BTN_X) != 0, now_ms_of(now));
+            const auto step = bs_repeater.update((b & deckglide::OSK_BTN_X) != 0, latch_ms());
             if (step.emit == deckglide::osk::RepeatEmit::CHAR_DELETE) {
                 clear_suggestions();
                 double_space.reset();
                 correction_undo = {};
                 last_commit = {};
-                send_key(KEY_BACKSPACE, false);
+                send_chord_key(KEY_BACKSPACE);
                 send_haptic(0, step.haptic_us);
                 update_prefix_suggestions();
                 refresh_smart_bar();
@@ -1260,10 +1349,10 @@ struct OskApp {
             } else if (dx != nav_dir_x || dy != nav_dir_y) {
                 nav_dir_x = dx; nav_dir_y = dy;
                 step_focus(dx, dy);
-                nav_next_repeat = now + std::chrono::milliseconds(300);
-            } else if (now >= nav_next_repeat) {
+                nav_next_repeat_ms = latch_ms() + 300;
+            } else if (latch_ms() >= nav_next_repeat_ms) {
                 step_focus(dx, dy);
-                nav_next_repeat = now + std::chrono::milliseconds(85);
+                nav_next_repeat_ms = latch_ms() + 85;
             }
         } else {
             nav_dir_x = nav_dir_y = 0;
@@ -1281,6 +1370,8 @@ struct OskApp {
         const bool rt = (b & deckglide::OSK_BTN_RPAD_TOUCH) != 0;
         const bool lp = (b & deckglide::OSK_BTN_LPAD_PRESS) != 0;
         const bool rp = (b & deckglide::OSK_BTN_RPAD_PRESS) != 0;
+        const bool lt_rising = lt && !lpad_active;
+        const bool rt_rising = rt && !rpad_active;
 
         // If actively press-gliding on a trackpad (Full Mode):
         // - If the OTHER pad is pressed before glide locks (<24px), the user is fast dual-thumb
@@ -1518,7 +1609,7 @@ struct OskApp {
         } else if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && !trig_glide_active) {
             if (lpad_bar >= 0) {
                 activate_bar_item(lpad_bar, 1, true);
-            } else {
+            } else if (begin_glide(lpad_cx, lpad_cy, GlideSource::PAD)) {
                 pad_glide_side = 1;
                 pad_glide_locked = false;
                 pad_glide_vx = pad_glide_vy = 0.0;
@@ -1526,13 +1617,12 @@ struct OskApp {
                 pad_glide_prev_y = frm.lpad_y;
                 pad_glide_cx = lpad_cx;
                 pad_glide_cy = lpad_cy;
-                begin_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
                 send_haptic(1, 0);
             }
         } else if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && !trig_glide_active) {
             if (rpad_bar >= 0) {
                 activate_bar_item(rpad_bar, 0, true);
-            } else {
+            } else if (begin_glide(rpad_cx, rpad_cy, GlideSource::PAD)) {
                 pad_glide_side = 0;
                 pad_glide_locked = false;
                 pad_glide_vx = pad_glide_vy = 0.0;
@@ -1540,7 +1630,6 @@ struct OskApp {
                 pad_glide_prev_y = frm.rpad_y;
                 pad_glide_cx = rpad_cx;
                 pad_glide_cy = rpad_cy;
-                begin_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD);
                 send_haptic(0, 0);
             }
         }
@@ -1569,11 +1658,16 @@ struct OskApp {
                 double_space.reset();
                 correction_undo = {};
                 last_commit = {};
-                send_key(KEY_BACKSPACE, false);
+                send_chord_key(KEY_BACKSPACE);
                 send_haptic(1, 650);
                 update_prefix_suggestions();
                 refresh_smart_bar();
             }
+        } else if (l2_down && lt_rising && lt && !glide_active) {
+            // Thumb slipped off and re-touched while L2 still held: restart
+            // the trigger glide instead of losing the whole gesture.
+            begin_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L);
+            send_haptic(1, 0);
         } else if (l2_down && glide_active && glide_source == GlideSource::TRIG_L && lpad_active) {
             update_glide(lpad_cx, lpad_cy, GlideSource::TRIG_L, 1);
         } else if (l2_fall && glide_active && glide_source == GlideSource::TRIG_L) {
@@ -1594,10 +1688,13 @@ struct OskApp {
                 double_space.reset();
                 correction_undo = {};
                 last_commit = {};
-                send_key(KEY_ENTER, false);
+                send_chord_key(KEY_ENTER);
                 send_haptic(0, 750);
                 refresh_smart_bar();
             }
+        } else if (r2_down && rt_rising && rt && !glide_active) {
+            begin_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R);
+            send_haptic(0, 0);
         } else if (r2_down && glide_active && glide_source == GlideSource::TRIG_R && rpad_active) {
             update_glide(rpad_cx, rpad_cy, GlideSource::TRIG_R, 0);
         } else if (r2_fall && glide_active && glide_source == GlideSource::TRIG_R) {
@@ -2115,6 +2212,7 @@ void layer_configure(void* data, zwlr_layer_surface_v1* ls, uint32_t serial, uin
     auto* app = static_cast<OskApp*>(data);
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     if (w > 0) app->width = static_cast<int>(w);
+    if (w > 0 && !app->one_hand_active()) app->full_width = static_cast<int>(w);
     if (h > 0) app->height = static_cast<int>(h);
     app->configured = true;
     app->rebuild_layout();
@@ -2380,10 +2478,18 @@ int main(int argc, char** argv) {
     }
 
     if (app.ipc.is_connected()) {
-        // Best-effort delivery of queued keystrokes before CLOSE so they
-        // keep their order ahead of it; anything still queued is dropped.
+        // Bounded-retry delivery of queued keystrokes before CLOSE so they
+        // keep their order ahead of it (single-pass flush stops at the first
+        // EAGAIN-failed send); anything still queued after the deadline is
+        // dropped and logged.
         const int flush_cap = static_cast<int>(deckglide::osk::CmdRetryQueue::kCapacity);
-        app.flush_cmd_queue(flush_cap);
+        const auto flush_deadline = Clock::now() + std::chrono::milliseconds(250);
+        while (!app.cmd_queue.empty() && Clock::now() < flush_deadline) {
+            app.flush_cmd_queue(flush_cap);
+            if (app.cmd_queue.empty()) break;
+            pollfd pfd{app.ipc.fd(), POLLOUT, 0};
+            ::poll(&pfd, 1, 25);
+        }
         if (!app.cmd_queue.empty()) {
             std::cerr << "[deckglide-osk] closing with " << app.cmd_queue.size()
                       << " undelivered queued command(s)\n";

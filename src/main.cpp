@@ -332,14 +332,27 @@ int run_doctor() {
         }
         if (!any) fail("hidraw device", "no /dev/hidraw* found; connect the Steam Deck controller / check the kernel hid driver");
         else if (!accessible) fail("hidraw permissions", "no readable+writable /dev/hidraw*; SteamOS normally grants deck access — check udev rules/permissions");
-        else pass("hidraw device", "readable+writable /dev/hidraw* present");
+        else {
+            // Verify a Steam Deck controller (VID 28de PID 1205) is among hid devices.
+            bool deck_found = false;
+            std::error_code ec2;
+            for (const auto& e : std::filesystem::directory_iterator("/sys/bus/hid/devices", ec2)) {
+                const std::string n = e.path().filename().string();
+                if (n.find(":28DE:1205") != std::string::npos || n.find(":28de:1205") != std::string::npos)
+                    deck_found = true;
+            }
+            if (deck_found) pass("hidraw device", "Steam Deck controller (28de:1205) present and accessible");
+            else fail("hidraw device identity", "no Steam Deck controller (28de:1205) in /sys/bus/hid/devices; daemon needs that specific device");
+        }
     }
     // uinput
     if (::access("/dev/uinput", W_OK) == 0) pass("uinput", "/dev/uinput writable");
     else fail("uinput", "/dev/uinput not writable; ensure the uinput kernel module is loaded and permissions allow deck");
 
     const auto cfg_path = deckglide::default_config_path();
-    deckglide::Config cfg = deckglide::load_config(cfg_path);
+    // Read-only: don't let load_config create a default file as a side effect.
+    deckglide::Config cfg = (!cfg_path.empty() && std::filesystem::exists(cfg_path))
+        ? deckglide::load_config(cfg_path) : deckglide::Config{};
     std::cout << "[INFO] config: " << (cfg_path.empty() ? "(none)" : cfg_path.string())
               << " (config_version=" << cfg.config_version
               << ", osk_backend=" << cfg.osk_backend << ")\n";
@@ -373,18 +386,22 @@ int run_doctor() {
             ".local/share/kwin/scripts/deckglide-virtual-desktops/contents/code/main.js";
         if (std::filesystem::exists(script)) pass("KWin script installed", script.string());
         else fail("KWin script installed", "script missing; re-run install.sh or set desktop_double_tap = false");
+        const bool have_kread = !capture_command("command -v kreadconfig6").empty();
+        const bool have_qdbus = !capture_command("command -v qdbus6").empty();
         const std::string enabled =
             capture_command("kreadconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled");
-        if (enabled.find("true") != std::string::npos) pass("KWin script enabled", "kwinrc Plugins flag is true");
+        if (!have_kread) warn("KWin script enabled", "kreadconfig6 not found — cannot verify");
+        else if (enabled.find("true") != std::string::npos) pass("KWin script enabled", "kwinrc Plugins flag is true");
         else fail("KWin script enabled", "enable via install.sh (kwriteconfig6 + KWin reconfigure) or run: deckglide --doctor after reinstall");
         const std::string names = capture_command(
             "qdbus6 org.kde.kglobalaccel /component/kwin org.kde.kglobalaccel.Component.shortcutNames");
-        bool names_ok = true;
+        bool names_ok = have_qdbus;
         for (const char* n : {"DeckGlide: Next Desktop", "DeckGlide: Previous Desktop",
                               "DeckGlide: Remove Current Desktop"}) {
             if (names.find(n) == std::string::npos) names_ok = false;
         }
-        if (names_ok) pass("KWin shortcuts registered", "all three DeckGlide shortcuts present");
+        if (!have_qdbus) warn("KWin shortcuts registered", "qdbus6 not found — cannot verify");
+        else if (names_ok) pass("KWin shortcuts registered", "all three DeckGlide shortcuts present");
         else fail("KWin shortcuts registered", "shortcuts missing from kglobalaccel; re-run install.sh and KWin reconfigure (verify with qdbus6 shortcutNames)");
     } else {
         pass("KWin script", "not required (desktop_double_tap = false)");
@@ -485,11 +502,11 @@ int main(int argc, char** argv) {
     deckglide::HoldBothDetector hold_both;
     constexpr int64_t kDesktopDeleteHoldMs = 800;
     const auto loop_start = Clock::now();
-    auto last_bright_poll = loop_start;
     bool startup_restore_done = false;
     bool bright_saved_during_pause = false;
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_start;
     std::optional<long long> bright_initial_current = backlight.read_current(); // startup baseline for user-won detection
+    std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_pause;
     auto last_bright_poll_tick = loop_start;
     auto fire_desktop_switch = [](bool next) {
         const char* name = next ? "DeckGlide: Next Desktop" : "DeckGlide: Previous Desktop";
@@ -531,6 +548,7 @@ int main(int argc, char** argv) {
     bool chord_b_holding = false, chord_b_fired = false, chord_b_prev = false;
     Clock::time_point chord_b_start{};
     Clock::time_point chord_bright_last{};
+    bool chord_bright_fired = false; // true only after a genuine in-chord rising edge fired
 
     bool menu_holding = false, menu_toggled = false;
     Clock::time_point menu_start{};
@@ -549,6 +567,7 @@ int main(int argc, char** argv) {
         chord_bright_dn_prev = st.dpad_down || lsy_c < 0.0;
         chord_b_prev = st.b;
         chord_b_holding = chord_b_fired = false;
+        chord_bright_fired = false;
     };
     auto reset_all_inputs = [&]() {
         const bool l2_p = ltrig.pulled, r2_p = rtrig.pulled;
@@ -573,7 +592,9 @@ int main(int argc, char** argv) {
         suppress_b_after_osk = st.b;
         suppress_lpad_after_osk = lpad_p || st.lpad_press;
         suppress_rpad_after_osk = rpad_p || st.rpad_press;
-        if (!osk_server.is_connected()) osk_maybe_open = false;
+        if (!osk_server.is_connected() && cfg.osk_backend != "plasma") osk_maybe_open = false;
+        opening_buffer = false;
+        opening_ring.clear();
     };
 
     while (g_running) {
@@ -619,7 +640,6 @@ int main(int argc, char** argv) {
                     } else if (backlight.poll_and_save() && paused_for_steam) {
                         bright_saved_during_pause = true;
                     }
-                    last_bright_poll = now;
                 }
                 if (!startup_restore_done && !paused_for_steam &&
                     (now - loop_start) >= std::chrono::seconds(3)) {
@@ -666,6 +686,7 @@ int main(int argc, char** argv) {
                     std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
                     if (cfg.brightness_remember) backlight.poll_and_save();
                     bright_saved_during_pause = false;
+                    bright_saved_at_pause = backlight.load_saved();
                     if (osk_server.is_connected() || osk_maybe_open) {
                         osk_server.close_client();
                         osk_launcher.close(cfg);
@@ -688,6 +709,14 @@ int main(int argc, char** argv) {
                     last_boot_ms = boottime_ms();
                     last_periodic = now;
                     last_steam_check = now;
+                    // Final capture before restoring: a Gaming Mode change in the last
+                    // poll gap (or a failed save) must still win over the restore.
+                    if (cfg.brightness_remember) {
+                        if (backlight.poll_and_save()) bright_saved_during_pause = true;
+                        auto cur = backlight.read_current();
+                        if (bright_saved_at_pause && cur && *cur != bright_saved_at_pause->raw)
+                            bright_saved_during_pause = true;
+                    }
                     // Never overwrite a value saved during the pause (Gaming Mode change wins).
                     if (bright_saved_during_pause) {
                         startup_restore_done = true;
@@ -924,7 +953,7 @@ int main(int argc, char** argv) {
         // Opening window: OSK spawned but not yet connected. Buffer frames (no desktop
         // leak) and replay on connect; give up after 2s so a failed spawn cannot wedge.
         if (osk_maybe_open && !opening_buffer && !osk_server.is_connected() && !was_osk_connected &&
-            (cfg.osk_backend == "builtin" || cfg.osk_backend == "custom")) {
+            cfg.osk_backend == "builtin") {
             opening_buffer = true;
             opening_since = now;
             opening_ring.clear();
@@ -968,10 +997,11 @@ int main(int argc, char** argv) {
                     (now - last_osk_send) >= std::chrono::milliseconds(500);
                 if (!have_last_osk_sent || heartbeat_due ||
                     !deckglide::osk_frame_suppressable(last_osk_sent, frm)) {
-                    osk_server.send_frame(frm);
-                    last_osk_sent = frm;
-                    have_last_osk_sent = true;
-                    last_osk_send = now;
+                    if (osk_server.send_frame(frm)) {
+                        last_osk_sent = frm;
+                        have_last_osk_sent = true;
+                        last_osk_send = now;
+                    }
                 }
             }
             drain_osk_commands();
@@ -990,9 +1020,11 @@ int main(int argc, char** argv) {
             if (st.steam) {
                 steam_held = true;
                 steam_chord_used = true;
-                chord_x_prev = st.x; // Prevent Steam+X close from immediately re-spawning OSK
+                // Prevent held Steam+X/R1/D-pad/B at close from firing chord actions:
+                // chord prevs were frozen at connect while the OSK session ran.
+                seed_chord_prev();
             }
-            edges.sync_from(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
+            edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
             dt_l1.reset();
             dt_r1.reset();
             hold_both.reset();
@@ -1047,10 +1079,13 @@ int main(int argc, char** argv) {
                 edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lp_was, rp_was);
                 seed_chord_prev();
                 steam_held = false;
+                dt_l1.reset();
+                dt_r1.reset();
+                hold_both.reset();
                 suppress_a_after_osk = st.a;
                 suppress_b_after_osk = st.b;
-                suppress_lpad_after_osk = st.lpad_press;
-                suppress_rpad_after_osk = st.rpad_press;
+                suppress_lpad_after_osk = lp_was || st.lpad_press;
+                suppress_rpad_after_osk = rp_was || st.rpad_press;
                 menu_holding = true;
                 menu_toggled = true;
                 if (gamepad_mode) {
@@ -1151,10 +1186,12 @@ int main(int argc, char** argv) {
             double lsy_c = apply_deadzone(st.lstick_y, 0.4);
             bool bup = st.dpad_up || lsy_c > 0.0;
             bool bdn = st.dpad_down || lsy_c < 0.0;
+            const bool bright_rising = (bup && !chord_bright_up_prev) || (bdn && !chord_bright_dn_prev);
             if ((bup || bdn) &&
-                ((!chord_bright_up_prev && !chord_bright_dn_prev) ||
-                 (now - chord_bright_last) >= std::chrono::milliseconds(150))) {
+                (bright_rising ||
+                 (chord_bright_fired && (now - chord_bright_last) >= std::chrono::milliseconds(150)))) {
                 steam_chord_used = true;
+                chord_bright_fired = true;
                 chord_bright_last = now;
                 desktop_dev.tap_key(bup ? KEY_BRIGHTNESSUP : KEY_BRIGHTNESSDOWN);
             }
@@ -1198,7 +1235,7 @@ int main(int argc, char** argv) {
                 desktop_dev.tap_key(KEY_LEFTMETA);
             }
             // Sync edges and reset pad scale tracking on chord exit
-            edges.sync_from(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
+            edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lpad.soft_pressed, rpad.soft_pressed);
             dt_l1.reset();
             dt_r1.reset();
             hold_both.reset();

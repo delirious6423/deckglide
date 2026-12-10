@@ -87,7 +87,7 @@ public:
     bool empty() const { return count_ == 0; }
     size_t size() const { return count_; }
     uint64_t overwritten() const { return overwritten_; }
-    void clear() { head_ = tail_ = count_ = 0; }
+    void clear() { head_ = tail_ = count_ = 0; overwritten_ = 0; }
 private:
     std::array<OskInputFrame, kCapacity> buf_{};
     size_t head_ = 0, tail_ = 0, count_ = 0;
@@ -178,12 +178,16 @@ public:
     int  listen_fd()    const { return listen_fd_; }
     int  client_fd()    const { return client_fd_; }
 
-    void send_frame(const OskInputFrame& frame) {
-        if (client_fd_ < 0) return;
+    // Returns true only if the whole frame was queued; on EAGAIN the caller must
+    // not treat it as sent (identical-frame suppression relies on this).
+    bool send_frame(const OskInputFrame& frame) {
+        if (client_fd_ < 0) return false;
         ssize_t n = ::send(client_fd_, &frame, sizeof(frame), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n == static_cast<ssize_t>(sizeof(frame))) return true;
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             close_client();
         }
+        return false;
     }
 
     // Returns true if a command was read.
@@ -259,6 +263,8 @@ public:
         return false;
     }
 
+    // Test/compat API only (production loop uses recv_drain_frames sequentially);
+    // do not mix the two on one client — they track edges independently.
     // Edge-accumulating drain: returns latest LEVELS in `out` plus the OR of rising
     // edges across ALL queued frames consumed (so a tap contained in intermediate
     // frames registers exactly once). Caps frames per drain; leftovers stay queued.
@@ -279,12 +285,12 @@ public:
                 ++nframes;
             } else if (n == 0) {
                 disconnect();
-                return -1;
+                return got > 0 ? got : -1; // deliver valid prefix; disconnect surfaces next call
             } else {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 disconnect();
-                return -1;
+                return got > 0 ? got : -1;
             }
         }
         if (nframes >= max_frames) {
@@ -307,12 +313,12 @@ public:
                 out[nframes++] = tmp;
             } else if (n == 0) {
                 disconnect();
-                return -1;
+                return nframes > 0 ? nframes : -1; // deliver valid prefix first
             } else {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 disconnect();
-                return -1;
+                return nframes > 0 ? nframes : -1;
             }
         }
         if (nframes >= max_frames) {

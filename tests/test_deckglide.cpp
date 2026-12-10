@@ -1040,6 +1040,20 @@ void test_ipc_edge_drain() {
         check(small.size() == FrameRing::kCapacity && small.overwritten() == 5,
               "Ring: overflow overwrites oldest and counts");
         check(small.pop_front(f) && f.buttons == 5, "Ring: oldest surviving frame is correct after overflow");
+        small.clear();
+        check(small.empty() && small.overwritten() == 0, "Ring: clear() resets buffer and overwritten counter");
+    }
+
+    // Partial drain on disconnect: queued frames are delivered before the EOF surfaces.
+    {
+        OskInputFrame seq[4]{};
+        send(OSK_BTN_A);
+        send(0);
+        server.close_client(); // peer goes away after queueing
+        int n = client.recv_drain_frames(seq, 4);
+        check(n == 2 && seq[0].buttons == OSK_BTN_A && seq[1].buttons == 0,
+              "IpcDrain: valid prefix delivered when peer disconnects mid-drain");
+        check(client.recv_drain_frames(seq, 4) == -1, "IpcDrain: disconnect surfaces on next call");
     }
 
     client.disconnect();

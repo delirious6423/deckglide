@@ -519,6 +519,9 @@ public:
 
         // 1. Fast zero-RssAnon mmap path over precompiled words.bin
         std::vector<std::filesystem::path> bin_candidates;
+        if (const char* xdg_data = std::getenv("XDG_DATA_HOME"); xdg_data && *xdg_data) {
+            bin_candidates.push_back(std::filesystem::path(xdg_data) / "deckglide" / "words.bin");
+        }
         if (const char* home = std::getenv("HOME"); home && *home) {
             bin_candidates.push_back(std::filesystem::path(home) / ".local/share/deckglide/words.bin");
         }
@@ -543,6 +546,9 @@ public:
 
         // 2. Fallback: compile words.txt once into cache_bin and mmap it (or hold blob if uncached)
         std::vector<std::filesystem::path> txt_candidates;
+        if (const char* xdg_data = std::getenv("XDG_DATA_HOME"); xdg_data && *xdg_data) {
+            txt_candidates.push_back(std::filesystem::path(xdg_data) / "deckglide" / "words.txt");
+        }
         if (const char* home = std::getenv("HOME"); home && *home) {
             txt_candidates.push_back(std::filesystem::path(home) / ".local/share/deckglide/words.txt");
         }

@@ -102,7 +102,13 @@ public:
     }
 
     void toggle(const deckglide::Config& cfg, bool ipc_connected, bool& osk_maybe_open, bool dock_top = false) {
-        if (cfg.osk_backend == "none") return;
+        if (cfg.osk_backend == "none") {
+            if (ipc_connected) {
+                close(cfg); // kill a builtin OSK stranded by a backend hot-reload
+                osk_maybe_open = false;
+            }
+            return;
+        }
         if (!cfg.uses_builtin_osk()) {
             if (osk_maybe_open) {
                 close(cfg);
@@ -497,12 +503,16 @@ int main(int argc, char** argv) {
     deckglide::SteamWatcher steam_watcher;
     deckglide::OskServer osk_server;
     OskLauncher osk_launcher;
+    // A previous daemon may have died by signal leaving its tracked OSK alive;
+    // two survivors would ping-pong the single IPC slot forever. Clear them.
+    spawn_command("pkill -x deckglide-osk 2>/dev/null || true");
     if (!osk_server.start()) {
         std::cerr << "[deckglide] warning: failed to start OSK IPC socket\n";
     }
     bool was_osk_connected = false;
     deckglide::FrameRing opening_ring;
     bool opening_buffer = false;
+    bool opening_toggle_prev = false; // OSK-toggle button level last frame of the spawn window
     Clock::time_point opening_since{};
     deckglide::OskInputFrame last_osk_sent{};
     bool have_last_osk_sent = false;
@@ -533,6 +543,8 @@ int main(int argc, char** argv) {
     Clock::time_point last_bright_try{};
     Clock::time_point bright_grace_since = loop_start; // (re)starts on brightness_remember enable
     bool bright_resume_pending = false; // resume restore failed; poll-save must not overwrite saved value
+    int bright_resume_tries = 0;        // exponential backoff for the resume retry
+    std::optional<long long> bright_pending_baseline; // panel value when pending began (user-change detect)
     bool need_hid_frame_sync = true;    // resync edges/chords from first frame after HID (re)open
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_pause;
     auto last_bright_poll_tick = loop_start;
@@ -559,7 +571,17 @@ int main(int argc, char** argv) {
         if (outcome.info)
             std::cout << "[deckglide] backlight " << outcome.info->device << ": restored "
                       << outcome.info->percent << "% (" << outcome.info->raw << "/" << outcome.info->max << ")\n" << std::flush;
+        if (outcome.completed()) {
+            bright_resume_pending = false;
+            bright_resume_tries = 0;
+            bright_pending_baseline.reset();
+        }
         return outcome.completed();
+    };
+    auto mark_bright_resume_pending = [&]() {
+        bright_resume_pending = true;
+        bright_resume_tries = 0;
+        bright_pending_baseline = backlight.read_current();
     };
 
     bool gamepad_mode = false;
@@ -579,6 +601,7 @@ int main(int argc, char** argv) {
     bool chord_bright_fired = false; // true only after a genuine in-chord rising edge fired
 
     bool menu_holding = false, menu_toggled = false;
+    bool menu_needs_release = false; // Menu held across a resync: no fresh hold until released
     Clock::time_point menu_start{};
 
     auto last_periodic    = Clock::time_point{};
@@ -626,11 +649,19 @@ int main(int argc, char** argv) {
         steam_held = steam_chord_used = false;
         seed_chord_prev();
         menu_holding = menu_toggled = false;
+        menu_needs_release = st.menu;
         // Recompute OSK suppression from current physical state (never stale across transitions).
+        // Pad suppression also arms on raw force above the soft-press threshold:
+        // the 3-frame debounce must not mature into a click after the sync.
+        auto pad_force_held = [&](bool touch, uint16_t force, double thr) {
+            return thr > 0.0 && touch && static_cast<double>(force) / 32767.0 >= thr;
+        };
         suppress_a_after_osk = st.a;
         suppress_b_after_osk = st.b;
-        suppress_lpad_after_osk = lpad_p || st.lpad_press;
-        suppress_rpad_after_osk = rpad_p || st.rpad_press;
+        suppress_lpad_after_osk =
+            lpad_p || st.lpad_press || pad_force_held(st.lpad_touch, st.lpad_force, cfg.lpad_click_force);
+        suppress_rpad_after_osk =
+            rpad_p || st.rpad_press || pad_force_held(st.rpad_touch, st.rpad_force, cfg.rpad_click_force);
         suppress_l3_after_osk = st.l3;
         suppress_r4_after_osk = st.r4;
         suppress_l5_after_osk = st.l5;
@@ -641,27 +672,39 @@ int main(int argc, char** argv) {
         opening_ring.clear();
     };
 
+    auto handle_system_resume = [&](Clock::time_point now) {
+        std::cout << "[deckglide] system resume detected — re-initializing controller state\n" << std::flush;
+        if (hid.is_open()) {
+            hid.set_lizard_mode(false);
+            last_lizard_keep = now;
+        }
+        reset_all_inputs();
+        need_hid_frame_sync = true; // resync from first post-resume frame, not stale pre-suspend st
+        if (!paused_for_steam && cfg.brightness_remember && startup_restore_done) {
+            last_bright_try = now;
+            if (!do_brightness_restore()) mark_bright_resume_pending();
+        }
+    };
+
     while (g_running) {
         auto now = Clock::now();
+        // Suspend gap check every iteration (not just on the steady-clock
+        // 500ms periodic tick, which freezes during suspend and can lag
+        // ~500ms of awake time after wake processing stale edges).
+        {
+            const int64_t boot_top = boottime_ms();
+            if (boot_top - last_boot_ms >= 3000) {
+                last_boot_ms = boot_top;
+                handle_system_resume(now);
+            }
+        }
 
         // Periodic 500ms housekeeping: suspend/resume check & config hot-reload
         const bool periodic_due = (now - last_periodic) >= std::chrono::milliseconds(500);
         if (periodic_due) {
             last_periodic = now;
             const int64_t boot_now = boottime_ms();
-            if (boot_now - last_boot_ms >= 3000) {
-                std::cout << "[deckglide] system resume detected — re-initializing controller state\n" << std::flush;
-                if (hid.is_open()) {
-                    hid.set_lizard_mode(false);
-                    last_lizard_keep = now;
-                }
-                reset_all_inputs();
-                need_hid_frame_sync = true; // resync from first post-resume frame, not stale pre-suspend st
-                if (!paused_for_steam && cfg.brightness_remember && startup_restore_done) {
-                    last_bright_try = now;
-                    if (!do_brightness_restore()) bright_resume_pending = true;
-                }
-            }
+            if (boot_now - last_boot_ms >= 3000) handle_system_resume(now);
             last_boot_ms = boot_now;
             if (cfg.brightness_remember) {
                 // Poll-and-save runs always (even in startup grace / Steam pause) to capture
@@ -689,18 +732,37 @@ int main(int argc, char** argv) {
                         bright_saved_during_pause = true;
                     }
                 }
-                if (bright_resume_pending && !paused_for_steam &&
-                    (now - last_bright_try) >= std::chrono::seconds(30)) {
-                    last_bright_try = now;
-                    if (do_brightness_restore()) {
-                        bright_resume_pending = false;
-                        backlight.poll_and_save();
-                        last_bright_poll_tick = now;
+                if (bright_resume_pending && !paused_for_steam) {
+                    const long long delay_s =
+                        std::min<long long>(30LL << std::min(bright_resume_tries, 3), 300);
+                    if ((now - last_bright_try) >= std::chrono::seconds(delay_s)) {
+                        last_bright_try = now;
+                        auto cur_now = backlight.read_current();
+                        const bool user_changed =
+                            bright_pending_baseline && cur_now && *cur_now != *bright_pending_baseline;
+                        if (user_changed) {
+                            // User changed brightness while pending: adopt theirs.
+                            backlight.poll_and_save();
+                            bright_resume_pending = false;
+                            bright_resume_tries = 0;
+                            bright_pending_baseline.reset();
+                        } else if (bright_resume_tries >= 5) {
+                            // Give up: adopt current panel value as the saved baseline.
+                            backlight.poll_and_save();
+                            bright_resume_pending = false;
+                            bright_resume_tries = 0;
+                            bright_pending_baseline.reset();
+                        } else if (do_brightness_restore()) {
+                            backlight.poll_and_save();
+                            last_bright_poll_tick = now;
+                        } else {
+                            ++bright_resume_tries;
+                        }
                     }
                 }
                 if (!startup_restore_done && !paused_for_steam &&
                     (now - bright_grace_since) >= std::chrono::seconds(3) &&
-                    bright_restore_tries < 3 &&
+                    bright_restore_tries < 12 &&
                     (now - last_bright_try) >= std::chrono::seconds(30)) {
                     ++bright_restore_tries;
                     last_bright_try = now;
@@ -722,7 +784,16 @@ int main(int argc, char** argv) {
         if (g_reload.exchange(false) || (periodic_due && watcher.poll_changed())) {
             const bool was_brightness_remember = cfg.brightness_remember;
             const std::string was_steam_mode = cfg.steam_mode;
+            const std::string was_osk_backend = cfg.osk_backend;
             cfg = deckglide::load_config(cfg_path, &cfg);
+            if (was_osk_backend == "builtin" && cfg.osk_backend != "builtin" &&
+                (osk_server.is_connected() || osk_maybe_open)) {
+                // Backend switched away with the builtin OSK live: close it now
+                // (close_client triggers the normal close-suppression next loop).
+                osk_launcher.close(cfg);
+                osk_server.close_client();
+                osk_maybe_open = false;
+            }
             if (cfg.steam_mode != was_steam_mode)
                 last_steam_check = Clock::time_point{}; // re-evaluate coexistence promptly
             if (!was_brightness_remember && cfg.brightness_remember) {
@@ -731,7 +802,7 @@ int main(int argc, char** argv) {
                 bright_saved_during_pause = false;
                 bright_initial_current = backlight.read_current();
                 bright_restore_tries = 0;
-                last_bright_try = now;
+                last_bright_try = now - std::chrono::seconds(30); // grace governs first try
                 bright_grace_since = now;
                 bright_resume_pending = false;
             }
@@ -752,7 +823,7 @@ int main(int argc, char** argv) {
                 steam_osk_coexist = false;
                 if (steam_up && !paused_for_steam) {
                     std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
-                    if (cfg.brightness_remember) backlight.poll_and_save();
+                    if (cfg.brightness_remember && !bright_resume_pending) backlight.poll_and_save();
                     bright_saved_during_pause = false;
                     bright_saved_at_pause = backlight.load_saved();
                     if (osk_server.is_connected() || osk_maybe_open) {
@@ -781,6 +852,11 @@ int main(int argc, char** argv) {
                     // poll gap (or a failed save) must still win over the restore.
                     if (cfg.brightness_remember) {
                         if (backlight.poll_and_save()) bright_saved_during_pause = true;
+                        // The pause-end capture is authoritative (user-won in Gaming
+                        // Mode): any pending resume restore is now moot.
+                        bright_resume_pending = false;
+                        bright_resume_tries = 0;
+                        bright_pending_baseline.reset();
                         auto cur = backlight.read_current();
                         if (bright_saved_at_pause && cur && *cur != bright_saved_at_pause->raw)
                             bright_saved_during_pause = true;
@@ -793,7 +869,7 @@ int main(int argc, char** argv) {
                             startup_restore_done = true;
                     } else if (cfg.brightness_remember) {
                         last_bright_try = now;
-                        if (!do_brightness_restore()) bright_resume_pending = true;
+                        if (!do_brightness_restore()) mark_bright_resume_pending();
                     }
                     bright_saved_during_pause = false;
                 }
@@ -906,6 +982,7 @@ int main(int argc, char** argv) {
             hold_both.reset();
             // Clear stale chord/menu timers so OSK dwell time cannot fire them on close.
             menu_holding = menu_toggled = false;
+            menu_needs_release = st.menu;
             steam_held = false;
             steam_chord_used = false;
             chord_b_start = Clock::time_point{};
@@ -941,7 +1018,12 @@ int main(int argc, char** argv) {
             // Seed all edge/chord/suppression state from this fresh frame so
             // buttons held across (re)open/resume need a release + fresh press
             // instead of firing phantom actions/double-taps on frame one.
+            // Derived trigger state must be recomputed from the fresh frame
+            // first: reset_all_inputs seeds edges from ltrig.pulled, which is
+            // stale (pre-gap) until update() runs on this frame.
             need_hid_frame_sync = false;
+            (void)ltrig.update(st.l2, st.l_trigg, cfg.trigger_click_threshold);
+            (void)rtrig.update(st.r2, st.r_trigg, cfg.trigger_click_threshold);
             reset_all_inputs();
         }
 
@@ -1012,32 +1094,51 @@ int main(int argc, char** argv) {
             opening_buffer = true;
             opening_since = now;
             opening_ring.clear();
+            opening_toggle_prev = st.x; // the spawning press itself is not a cancel
         }
         if (!osk_maybe_open) opening_buffer = false;
         if (opening_buffer && !osk_server.is_connected()) {
-            if ((now - opening_since) >= std::chrono::seconds(2)) {
-                std::cerr << "[deckglide] OSK did not connect within 2s — assuming spawn failed, resuming\n";
+            // Shared abort path (timeout or toggle-cancel): resync edges/chords
+            // so buttons pressed during the window don't rising-fire on resume
+            // (or instant-fire Menu mode-toggle), and reset frozen pad trackers.
+            auto abort_opening = [&]() {
                 opening_buffer = false;
                 osk_maybe_open = false;
                 opening_ring.clear();
-                // Resync edges/chords so buttons pressed during the window don't
-                // rising-fire on resume (or instant-fire Menu mode-toggle).
                 {
                     const bool lp2 = lpad.soft_pressed, rp2 = rpad.soft_pressed;
                     edges.sync_preserving_fire(st, l2_pulled, r2_pulled, lp2, rp2);
                 }
                 seed_chord_prev();
                 menu_holding = menu_toggled = false;
+                menu_needs_release = st.menu;
                 dt_l1.reset();
                 dt_r1.reset();
                 hold_both.reset();
-                suppress_lpad_after_osk = lpad.soft_pressed || st.lpad_press;
-                suppress_rpad_after_osk = rpad.soft_pressed || st.rpad_press;
+                auto pad_force_held = [&](bool touch, uint16_t force, double thr) {
+                    return thr > 0.0 && touch && static_cast<double>(force) / 32767.0 >= thr;
+                };
+                suppress_lpad_after_osk = lpad.soft_pressed || st.lpad_press ||
+                    pad_force_held(st.lpad_touch, st.lpad_force, cfg.lpad_click_force);
+                suppress_rpad_after_osk = rpad.soft_pressed || st.rpad_press ||
+                    pad_force_held(st.rpad_touch, st.rpad_force, cfg.rpad_click_force);
                 suppress_held_mask = held_buttons_mask(l2_pulled, r2_pulled);
-                // Pad trackers froze during the buffering window; reset so the
-                // first resumed delta cannot teleport the cursor/scroll.
                 lpad.reset();
                 rpad.reset();
+            };
+            // Re-pressing the OSK-toggle button during the spawn window cancels
+            // the spawn instead of being buffered and replayed into the OSK as a
+            // fresh X edge (which it would read as Backspace).
+            const bool toggle_cancel =
+                cfg.bind.x.kind == deckglide::ActionBinding::Kind::OSK && st.x && !opening_toggle_prev;
+            opening_toggle_prev = st.x;
+            if (toggle_cancel) {
+                std::cerr << "[deckglide] OSK spawn cancelled by toggle button\n";
+                osk_launcher.close(cfg);
+                abort_opening();
+            } else if ((now - opening_since) >= std::chrono::seconds(2)) {
+                std::cerr << "[deckglide] OSK did not connect within 2s — assuming spawn failed, resuming\n";
+                abort_opening();
             } else {
                 const bool rp = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
                 const bool lp = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
@@ -1132,7 +1233,8 @@ int main(int argc, char** argv) {
         }
 
         // Hold Menu for mode_hold_ms to toggle Desktop <-> Gamepad mode; tap on release if short
-        if (st.menu && !st.steam) {
+        if (menu_needs_release && !st.menu) menu_needs_release = false;
+        if (st.menu && !st.steam && !menu_needs_release) {
             if (!menu_holding) {
                 menu_holding = true;
                 menu_toggled = false;
@@ -1365,8 +1467,15 @@ int main(int argc, char** argv) {
         // ---------------- DESKTOP MODE ----------------
         const bool rpad_raw_clicked = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
         const bool lpad_raw_clicked = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);
-        if (suppress_rpad_after_osk && !rpad_raw_clicked && !st.rpad_press) suppress_rpad_after_osk = false;
-        if (suppress_lpad_after_osk && !lpad_raw_clicked && !st.lpad_press) suppress_lpad_after_osk = false;
+        auto pad_force_down = [&](bool touch, uint16_t force, double thr) {
+            return thr > 0.0 && touch && static_cast<double>(force) / 32767.0 >= thr;
+        };
+        if (suppress_rpad_after_osk && !rpad_raw_clicked && !st.rpad_press &&
+            !pad_force_down(st.rpad_touch, st.rpad_force, cfg.rpad_click_force))
+            suppress_rpad_after_osk = false;
+        if (suppress_lpad_after_osk && !lpad_raw_clicked && !st.lpad_press &&
+            !pad_force_down(st.lpad_touch, st.lpad_force, cfg.lpad_click_force))
+            suppress_lpad_after_osk = false;
         const bool rpad_clicked = rpad_raw_clicked && !suppress_rpad_after_osk;
         const bool lpad_clicked = lpad_raw_clicked && !suppress_lpad_after_osk;
 

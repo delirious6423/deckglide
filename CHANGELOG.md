@@ -95,6 +95,9 @@ All notable changes to **DeckGlide** are documented in this file.
   presenter keeps its full-width strip.
 - The dead `haptics_scroll_step` config key was removed (it was a no-op);
   existing configs containing it are unaffected (the key is ignored).
+- L1 double-tap-to-Caps-Lock does not engage while auto-capitalise is actively
+  suppressing shift at a sentence start (upstream ModLatch interaction);
+  tap-hold Shift or disabling `osk_auto_capitalize` works around it.
 
 ---
 

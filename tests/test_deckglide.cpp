@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <csignal>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -1113,6 +1115,52 @@ void test_config_hardening() {
     check(c7.osk_backend == "plasma", "CfgHard: invalid osk_backend retains previous");
     check(c7.lpad_scroll_mode == "linear", "CfgHard: invalid lpad_scroll_mode retains previous");
 
+    // Invalid numeric/bool/int values retain previous on hot-reload (not defaults).
+    {
+        deckglide::Config prevn;
+        prevn.rpad_sensitivity = 2.0;
+        prevn.brightness_remember = false;
+        prevn.osk_height = 500;
+        write("[Trackpads]\nrpad_sensitivity = bogus\n[General]\nbrightness_remember = tru\nosk_height = bogus\n");
+        auto cn = deckglide::load_config(tmp_cfg, &prevn);
+        check(cn.rpad_sensitivity == 2.0, "CfgHard: invalid double retains previous");
+        check(!cn.brightness_remember, "CfgHard: invalid bool retains previous (no flip to default)");
+        check(cn.osk_height == 500, "CfgHard: invalid int retains previous");
+    }
+    // Empty/truncated binding values retain previous (a = none is the intentional clear).
+    {
+        deckglide::Config prevb;
+        prevb.bind.a = deckglide::parse_action("KEY_SPACE");
+        write("[Bindings]\na =\n");
+        auto cb = deckglide::load_config(tmp_cfg, &prevb);
+        check(cb.bind.a.code == KEY_SPACE, "CfgHard: empty binding retains previous");
+        auto cb2 = deckglide::load_config(tmp_cfg);
+        check(cb2.bind.a.code == KEY_ENTER, "CfgHard: empty binding falls back to default on first load");
+        write("[Bindings]\na = cmd:\n");
+        auto cb3 = deckglide::load_config(tmp_cfg, &prevb);
+        check(cb3.bind.a.code == KEY_SPACE, "CfgHard: empty cmd: retains previous");
+    }
+    // Migration warning contents (stderr captured): stale list + paste block.
+    {
+        write("[Bindings]\nl3 = KEY_LEFTSHIFT\nr3 = BTN_LEFT\n");
+        const std::string warn_path = tmp_cfg.string() + ".warn";
+        int saved_err = ::dup(2);
+        int wfd = ::open(warn_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        ::dup2(wfd, 2);
+        auto cwv = deckglide::load_config(tmp_cfg);
+        ::dup2(saved_err, 2);
+        ::close(saved_err);
+        ::close(wfd);
+        std::ifstream win(warn_path);
+        std::string wtext((std::istreambuf_iterator<char>(win)), std::istreambuf_iterator<char>());
+        check(cwv.bind.l3.code == KEY_LEFTSHIFT, "CfgWarn: stale value loaded as-is");
+        check(wtext.find("l3") != std::string::npos && wtext.find("l3 = none") != std::string::npos,
+              "CfgWarn: warning lists stale l3 with paste snippet");
+        check(wtext.find("r3,") == std::string::npos && wtext.find("defaults: l3.") != std::string::npos,
+              "CfgWarn: non-stale keys not listed as stale");
+        std::filesystem::remove(warn_path);
+    }
+
     // Config version / migration: absent version loads as-is (no auto-edit).
     write("[Bindings]\nl3 = KEY_LEFTSHIFT\n");
     auto cv0 = deckglide::load_config(tmp_cfg);
@@ -1127,6 +1175,41 @@ void test_config_hardening() {
     check(c8.bind.a.code == KEY_B, "CfgHard: duplicate key, later value wins");
 
     std::filesystem::remove(tmp_cfg);
+}
+
+void test_uinput_batching() {
+    std::signal(SIGPIPE, SIG_IGN); // failure path writes to a broken pipe on purpose
+    int fds[2];
+    check(::pipe(fds) == 0, "Uinput: pipe created");
+    deckglide::UinputDesktop dev;
+    check(dev.attach_fd(fds[1]), "Uinput: attach test fd");
+    ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    char buf[8192];
+    dev.set_key(KEY_A, true);
+    dev.set_key(KEY_B, true);
+    ssize_t pre = ::read(fds[0], buf, sizeof(buf));
+    check(pre <= 0, "Uinput: events batched, nothing written before sync");
+    check(dev.sync(), "Uinput: sync succeeds");
+    ssize_t n = ::read(fds[0], buf, sizeof(buf));
+    check(n == static_cast<ssize_t>(3 * sizeof(input_event)),
+          "Uinput: one batched write carries A-down, B-down, SYN");
+    if (n == static_cast<ssize_t>(3 * sizeof(input_event))) {
+        auto* evs = reinterpret_cast<input_event*>(buf);
+        check(evs[0].code == KEY_A && evs[0].value == 1 && evs[1].code == KEY_B,
+              "Uinput: batched event order preserved");
+        check(evs[2].type == EV_SYN, "Uinput: batch ends with SYN");
+    }
+    dev.set_key(KEY_A, false);
+    dev.set_key(KEY_B, false);
+    check(dev.sync(), "Uinput: release sync succeeds");
+    (void)::read(fds[0], buf, sizeof(buf)); // drain
+    // Failure path: peer gone -> sync fails and device desync-closes (no stuck keys).
+    ::close(fds[0]);
+    dev.set_key(KEY_C, true);
+    check(!dev.sync(), "Uinput: failed sync reports failure");
+    check(!dev.is_open(), "Uinput: failed sync closes device for reopen");
+    dev.tap_key(KEY_A); // must be a safe no-op on the closed device
+    check(!dev.is_open(), "Uinput: tap on closed device is a safe no-op");
 }
 
 } // namespace
@@ -1418,6 +1501,7 @@ int main() {
     test_pr5_backspace_curve_and_grip_ipc();
     test_pr6_gamescope_xcb_loader_and_steam_mode();
     test_ipc_edge_drain();
+    test_uinput_batching();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

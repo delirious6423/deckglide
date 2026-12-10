@@ -225,8 +225,11 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "rpad_press = BTN_LEFT\n";
 }
 
-inline Config load_config(const std::filesystem::path& path) {
+// previous: on hot-reload, invalid binding/enum values retain the previous value
+// (struct default on first load) instead of silently becoming NONE/default.
+inline Config load_config(const std::filesystem::path& path, const Config* previous = nullptr) {
     Config cfg;
+    const Config prev = previous ? *previous : Config{};
     if (path.empty()) return cfg;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
@@ -237,12 +240,24 @@ inline Config load_config(const std::filesystem::path& path) {
     std::ifstream in(path);
     std::string line;
     while (std::getline(in, line)) {
-        // Strip comments except inside osk_command / osk_close_command / cmd:
-        if (line.find("osk_command") == std::string::npos &&
-            line.find("osk_close_command") == std::string::npos &&
-            line.find("cmd:") == std::string::npos) {
-            auto hash = line.find('#');
-            if (hash != std::string::npos) line.resize(hash);
+        // Key-aware comment stripping: '#' starts a comment unless this line's key is
+        // osk_command/osk_close_command or its value starts with cmd: (case-insensitive).
+        // A trailing comment mentioning those substrings must not poison parsing.
+        {
+            auto eq0 = line.find('=');
+            bool keep_hash = false;
+            if (eq0 != std::string::npos) {
+                std::string k0 = trim(line.substr(0, eq0));
+                std::string v0 = trim(line.substr(eq0 + 1));
+                std::string lv = v0;
+                for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                keep_hash = (k0 == "osk_command" || k0 == "osk_close_command" ||
+                             lv.rfind("cmd:", 0) == 0);
+            }
+            if (!keep_hash) {
+                auto hash = line.find('#');
+                if (hash != std::string::npos) line.resize(hash);
+            }
         }
         std::string t = trim(line);
         if (t.empty() || t[0] == '#' || t[0] == '[') continue;
@@ -252,6 +267,16 @@ inline Config load_config(const std::filesystem::path& path) {
 
         std::string key = trim(t.substr(0, eq));
         std::string val = trim(t.substr(eq + 1));
+        auto apply_binding = [&](ActionBinding& dst, const ActionBinding& prev_dst) {
+            ActionBinding parsed{};
+            if (parse_action_strict(val, parsed)) {
+                dst = parsed;
+            } else {
+                std::cerr << "[deckglide] WARNING: unknown binding value '" << val
+                          << "' for key '" << key << "' — keeping previous value\n";
+                dst = prev_dst;
+            }
+        };
         try {
             if (key == "rpad_sensitivity")         cfg.rpad_sensitivity    = parse_double(val, 0.05, 10.0, cfg.rpad_sensitivity);
             else if (key == "rpad_accel")          cfg.rpad_accel          = parse_double(val, 0.5, 3.0, cfg.rpad_accel);
@@ -259,7 +284,14 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "rpad_decay")          cfg.rpad_decay          = parse_double(val, 0.0, 1.0, cfg.rpad_decay);
             else if (key == "rpad_click_force")    cfg.rpad_click_force    = parse_double(val, 0.0, 0.9, cfg.rpad_click_force);
             else if (key == "lpad_click_force")    cfg.lpad_click_force    = parse_double(val, 0.0, 0.9, cfg.lpad_click_force);
-            else if (key == "lpad_scroll_mode")    cfg.lpad_scroll_mode    = (val == "linear") ? "linear" : "circular";
+            else if (key == "lpad_scroll_mode") {
+                if (val == "linear" || val == "circular") cfg.lpad_scroll_mode = val;
+                else {
+                    std::cerr << "[deckglide] WARNING: invalid lpad_scroll_mode '" << val
+                              << "' — keeping previous value '" << prev.lpad_scroll_mode << "'\n";
+                    cfg.lpad_scroll_mode = prev.lpad_scroll_mode;
+                }
+            }
             else if (key == "lpad_scroll_sens")    cfg.lpad_scroll_sens    = parse_double(val, 0.001, 5.0, cfg.lpad_scroll_sens);
             else if (key == "lpad_circular_sens")  cfg.lpad_circular_sens  = parse_double(val, 0.05, 10.0, cfg.lpad_circular_sens);
             else if (key == "lpad_decay")          cfg.lpad_decay          = parse_double(val, 0.0, 1.0, cfg.lpad_decay);
@@ -281,6 +313,11 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "osk_backend") {
                 if (val == "builtin" || val == "plasma" || val == "custom" || val == "none")
                     cfg.osk_backend = val;
+                else {
+                    std::cerr << "[deckglide] WARNING: invalid osk_backend '" << val
+                              << "' — keeping previous value '" << prev.osk_backend << "'\n";
+                    cfg.osk_backend = prev.osk_backend;
+                }
             }
             else if (key == "osk_height")          cfg.osk_height          = std::clamp(std::stoi(val), 220, 600);
             else if (key == "osk_exclusive_zone")  cfg.osk_exclusive_zone  = parse_bool(val, cfg.osk_exclusive_zone);
@@ -292,29 +329,29 @@ inline Config load_config(const std::filesystem::path& path) {
             else if (key == "auto_correct")        cfg.auto_correct        = parse_bool(val, cfg.auto_correct);
             else if (key == "osk_command")         cfg.osk_command         = val;
             else if (key == "osk_close_command")   cfg.osk_close_command   = val;
-            else if (key == "dpad_up")             cfg.bind.dpad_up        = parse_action(val);
-            else if (key == "dpad_down")           cfg.bind.dpad_down      = parse_action(val);
-            else if (key == "dpad_left")           cfg.bind.dpad_left      = parse_action(val);
-            else if (key == "dpad_right")          cfg.bind.dpad_right     = parse_action(val);
-            else if (key == "a")                   cfg.bind.a              = parse_action(val);
-            else if (key == "b")                   cfg.bind.b              = parse_action(val);
-            else if (key == "x")                   cfg.bind.x              = parse_action(val);
-            else if (key == "y")                   cfg.bind.y              = parse_action(val);
-            else if (key == "l1")                  cfg.bind.l1             = parse_action(val);
-            else if (key == "r1")                  cfg.bind.r1             = parse_action(val);
-            else if (key == "l2")                  cfg.bind.l2             = parse_action(val);
-            else if (key == "r2")                  cfg.bind.r2             = parse_action(val);
-            else if (key == "l3")                  cfg.bind.l3             = parse_action(val);
-            else if (key == "r3")                  cfg.bind.r3             = parse_action(val);
-            else if (key == "l4")                  cfg.bind.l4             = parse_action(val);
-            else if (key == "r4")                  cfg.bind.r4             = parse_action(val);
-            else if (key == "l5")                  cfg.bind.l5             = parse_action(val);
-            else if (key == "r5")                  cfg.bind.r5             = parse_action(val);
-            else if (key == "menu")                cfg.bind.menu           = parse_action(val);
-            else if (key == "options")             cfg.bind.options        = parse_action(val);
-            else if (key == "quick_access")        cfg.bind.quick_access   = parse_action(val);
-            else if (key == "lpad_press")          cfg.bind.lpad_press     = parse_action(val);
-            else if (key == "rpad_press")          cfg.bind.rpad_press     = parse_action(val);
+            else if (key == "dpad_up") apply_binding(cfg.bind.dpad_up, prev.bind.dpad_up);
+            else if (key == "dpad_down") apply_binding(cfg.bind.dpad_down, prev.bind.dpad_down);
+            else if (key == "dpad_left") apply_binding(cfg.bind.dpad_left, prev.bind.dpad_left);
+            else if (key == "dpad_right") apply_binding(cfg.bind.dpad_right, prev.bind.dpad_right);
+            else if (key == "a") apply_binding(cfg.bind.a, prev.bind.a);
+            else if (key == "b") apply_binding(cfg.bind.b, prev.bind.b);
+            else if (key == "x") apply_binding(cfg.bind.x, prev.bind.x);
+            else if (key == "y") apply_binding(cfg.bind.y, prev.bind.y);
+            else if (key == "l1") apply_binding(cfg.bind.l1, prev.bind.l1);
+            else if (key == "r1") apply_binding(cfg.bind.r1, prev.bind.r1);
+            else if (key == "l2") apply_binding(cfg.bind.l2, prev.bind.l2);
+            else if (key == "r2") apply_binding(cfg.bind.r2, prev.bind.r2);
+            else if (key == "l3") apply_binding(cfg.bind.l3, prev.bind.l3);
+            else if (key == "r3") apply_binding(cfg.bind.r3, prev.bind.r3);
+            else if (key == "l4") apply_binding(cfg.bind.l4, prev.bind.l4);
+            else if (key == "r4") apply_binding(cfg.bind.r4, prev.bind.r4);
+            else if (key == "l5") apply_binding(cfg.bind.l5, prev.bind.l5);
+            else if (key == "r5") apply_binding(cfg.bind.r5, prev.bind.r5);
+            else if (key == "menu") apply_binding(cfg.bind.menu, prev.bind.menu);
+            else if (key == "options") apply_binding(cfg.bind.options, prev.bind.options);
+            else if (key == "quick_access") apply_binding(cfg.bind.quick_access, prev.bind.quick_access);
+            else if (key == "lpad_press") apply_binding(cfg.bind.lpad_press, prev.bind.lpad_press);
+            else if (key == "rpad_press") apply_binding(cfg.bind.rpad_press, prev.bind.rpad_press);
         } catch (...) {
             std::cerr << "[deckglide] ignoring invalid config value for " << key << "\n";
         }

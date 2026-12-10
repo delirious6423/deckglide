@@ -887,6 +887,64 @@ void test_hold_both_detector() {
     }
 }
 
+void test_config_hardening() {
+    const std::filesystem::path tmp_cfg =
+        "/tmp/deckglide_test_cfghard_" + std::to_string(::getpid()) + ".ini";
+    auto write = [&](const std::string& s) { std::ofstream o(tmp_cfg); o << s; };
+    using K = deckglide::ActionBinding::Kind;
+
+    // Trailing comment mentioning cmd:/osk_command must not poison a normal line.
+    write("[Bindings]\na = KEY_ENTER # see cmd: docs and osk_command\nb = KEY_ESC # cmd: nope\n");
+    auto c1 = deckglide::load_config(tmp_cfg);
+    check(c1.bind.a.kind == K::KEY && c1.bind.a.code == KEY_ENTER,
+          "CfgHard: trailing comment with cmd: stripped on normal key");
+    check(c1.bind.b.kind == K::KEY && c1.bind.b.code == KEY_ESC,
+          "CfgHard: trailing comment stripped (b)");
+
+    // cmd: value keeps '#' (shell comment is part of command), case-insensitive prefix.
+    write("[Bindings]\nx = Cmd:echo hi # there\n");
+    auto c2 = deckglide::load_config(tmp_cfg);
+    check(c2.bind.x.kind == K::CMD && c2.bind.x.cmd == "echo hi # there",
+          "CfgHard: Cmd: case-insensitive, # kept in cmd value");
+
+    // Osk case variant + trailing comment stripped.
+    write("[Bindings]\ny = Osk # toggle\n");
+    auto c3 = deckglide::load_config(tmp_cfg);
+    check(c3.bind.y.kind == K::OSK, "CfgHard: Osk case variant parses as OSK");
+
+    // osk_command value keeps '#'.
+    write("[General]\nosk_command = echo \"#x\"\n");
+    auto c4 = deckglide::load_config(tmp_cfg);
+    check(c4.osk_command.find("#x") != std::string::npos, "CfgHard: osk_command keeps # in value");
+
+    // Unknown binding: retain previous on reload, struct default on first load.
+    deckglide::Config prev_cfg;
+    prev_cfg.bind.a = deckglide::parse_action("KEY_SPACE");
+    write("[Bindings]\na = KEY_NOPE_NOT_A_KEY\n");
+    auto c5 = deckglide::load_config(tmp_cfg, &prev_cfg);
+    check(c5.bind.a.kind == K::KEY && c5.bind.a.code == KEY_SPACE,
+          "CfgHard: invalid binding retains previous on hot-reload");
+    auto c6 = deckglide::load_config(tmp_cfg);
+    check(c6.bind.a.kind == K::KEY && c6.bind.a.code == KEY_ENTER,
+          "CfgHard: invalid binding falls back to default on first load");
+
+    // Invalid enums retain previous.
+    deckglide::Config prev2;
+    prev2.osk_backend = "plasma";
+    prev2.lpad_scroll_mode = "linear";
+    write("[General]\nosk_backend = bogus\nlpad_scroll_mode = sideways\n");
+    auto c7 = deckglide::load_config(tmp_cfg, &prev2);
+    check(c7.osk_backend == "plasma", "CfgHard: invalid osk_backend retains previous");
+    check(c7.lpad_scroll_mode == "linear", "CfgHard: invalid lpad_scroll_mode retains previous");
+
+    // Duplicate keys: later wins.
+    write("[Bindings]\na = KEY_A\na = KEY_B\n");
+    auto c8 = deckglide::load_config(tmp_cfg);
+    check(c8.bind.a.code == KEY_B, "CfgHard: duplicate key, later value wins");
+
+    std::filesystem::remove(tmp_cfg);
+}
+
 } // namespace
 
 int main() {
@@ -906,6 +964,7 @@ int main() {
     test_brightness_tracker();
     test_double_tap_detector();
     test_hold_both_detector();
+    test_config_hardening();
 
     std::cout << "Tests passed: " << g_passed << ", failed: " << g_failed << "\n";
     return g_failed == 0 ? 0 : 1;

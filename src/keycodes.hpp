@@ -63,15 +63,23 @@ inline const std::unordered_map<std::string, uint16_t>& keycode_table() {
     return kMap;
 }
 
-inline ActionBinding parse_action(const std::string& raw) {
-    if (raw.empty() || raw == "none" || raw == "NONE") {
-        return {};
+inline ActionBinding parse_action(const std::string& raw);
+
+inline bool parse_action_strict(const std::string& raw, ActionBinding& out) {
+    std::string lower = raw;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (raw.empty() || lower == "none") {
+        out = {};
+        return true;
     }
-    if (raw == "osk" || raw == "OSK") {
-        return {ActionBinding::Kind::OSK, 0, {}};
+    if (lower == "osk") {
+        out = {ActionBinding::Kind::OSK, 0, {}};
+        return true;
     }
-    if (raw.rfind("cmd:", 0) == 0) {
-        return {ActionBinding::Kind::CMD, 0, raw.substr(4)};
+    if (lower.rfind("cmd:", 0) == 0) {
+        out = {ActionBinding::Kind::CMD, 0, raw.substr(4)};
+        return true;
     }
     std::string upper = raw;
     std::transform(upper.begin(), upper.end(), upper.begin(),
@@ -79,9 +87,16 @@ inline ActionBinding parse_action(const std::string& raw) {
     const auto& tbl = keycode_table();
     auto it = tbl.find(upper);
     if (it != tbl.end()) {
-        return {ActionBinding::Kind::KEY, it->second, {}};
+        out = {ActionBinding::Kind::KEY, it->second, {}};
+        return true;
     }
-    return {};
+    return false;
+}
+
+inline ActionBinding parse_action(const std::string& raw) {
+    ActionBinding out{};
+    if (!parse_action_strict(raw, out)) return {};
+    return out;
 }
 
 } // namespace deckglide

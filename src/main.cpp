@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
 
         if (g_reload.exchange(false) || (periodic_due && watcher.poll_changed())) {
             const bool was_brightness_remember = cfg.brightness_remember;
-            cfg = deckglide::load_config(cfg_path);
+            cfg = deckglide::load_config(cfg_path, &cfg);
             if (!was_brightness_remember && cfg.brightness_remember) {
                 startup_restore_done = false;
                 bright_saved_at_start.reset();

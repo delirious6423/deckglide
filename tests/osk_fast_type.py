@@ -51,6 +51,7 @@ for ln in _dump.strip().splitlines():
     parts=ln.split()
     if len(parts)==3: CENTERS[parts[0]]=(float(parts[1]),float(parts[2]))
 CENTERS[' ']=(710.8,240.8)
+CENTERS['bksp']=(1183.6,55.2)
 GRID_X,GW,OV,SPAN,H=20.5,1239.0,0.62,32767.0/1.85,268
 def raw_for(ch):
     cx,cy=CENTERS[ch.lower()]
@@ -106,6 +107,24 @@ class S:
         kw={'rx':rx,'ry':ry} if side=='R' else {'lx':rx,'ly':ry}
         for b,frc in [(T,0),(T,3000),(T,8000),(T|P,8000),(T|P,8000),(T,1000),(T,0),(0,0)]:
             self.srv.sendall(fr(b,force=frc,**kw))
+    def bksp_down(self):
+        side,rx,ry=raw_for('Bksp')
+        assert side=='R'
+        for b,frc in [(RT,0),(RT,3000),(RT|RP,8000)]:
+            self.srv.sendall(fr(b,rx=rx,ry=ry,force=frc))
+        return rx,ry
+    def bksp_hold_frames(self,rx,ry,seconds):
+        t_end=time.time()+seconds
+        while time.time()<t_end:
+            self.srv.sendall(fr(RT|RP,rx=rx,ry=ry,force=8000))
+            time.sleep(0.03)
+    def bksp_up(self,rx,ry):
+        for b,frc in [(RT,0),(0,0)]:
+            self.srv.sendall(fr(b,rx=rx,ry=ry,force=frc))
+    def hold_bksp(self, seconds):
+        rx,ry=self.bksp_down()
+        self.bksp_hold_frames(rx,ry,seconds)
+        self.bksp_up(rx,ry)
     def alive(self): return self.p.poll() is None
     def close(self):
         self.stop[0]=True
@@ -152,3 +171,44 @@ def run(label, delay):
 print(f"paragraph: {len(PARA)} chars")
 run("BURST (zero delay, all queued)", 0.0)
 run("FAST PACED (30ms/char ~ 33cps)", 0.030)
+
+def settle(s, quiet=1.2):
+    last=0; t_end=time.time()+20
+    while time.time()<t_end:
+        time.sleep(0.2)
+        if len(s.cmds)==last: break
+        last=len(s.cmds)
+    time.sleep(0.2)
+
+def keytap_count(s, code=None):
+    return sum(1 for t,f,c,v in s.cmds if t==1 and (code is None or c==code))
+
+print("== Bksp hold-to-repeat trials")
+s=S(""); t0_global=time.time()
+for ch in "abcdefghij": s.tap_char(ch)
+settle(s)
+n0=keytap_count(s,14)
+s.tap_char('Bksp'); settle(s)
+print(f"   single Bksp tap: decoded={decode(s.cmds)!r} backspaces={keytap_count(s,14)-n0} (expect 1, 'abcdefghi')")
+s.close()
+
+s=S("")
+for ch in "abcdefghijklmnopqrst": s.tap_char(ch)  # 20 chars
+settle(s)
+n0=keytap_count(s,14)
+rx,ry=s.bksp_down()
+s.bksp_hold_frames(rx,ry,1.0)
+time.sleep(0.25)  # still holding; repeats may add a couple more, snapshot below
+before_release=keytap_count(s,14)-n0
+s.bksp_up(rx,ry); settle(s)
+after_release=keytap_count(s,14)-n0
+print(f"   1.0s Bksp hold on 20 chars: decoded={decode(s.cmds)!r} backspaces_before_release={before_release} after_release={after_release} (expect equal: no extra delete on release)")
+s.close()
+
+s=S("")
+for ch in "hello world ": s.tap_char(ch)
+settle(s)
+s.hold_bksp(4.0); settle(s)
+wd=sum(1 for t,f,c,v in s.cmds if t==4)
+print(f"   4s Bksp hold (word-delete escalation): decoded={decode(s.cmds)!r} word_deletes={wd} (expect '' and >=1)")
+s.close()

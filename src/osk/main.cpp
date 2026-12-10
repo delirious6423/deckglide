@@ -262,6 +262,14 @@ struct OskApp {
     bool     nav_wait_release = false;
     Clock::time_point nav_next_repeat{};
     deckglide::osk::BackspaceRepeater bs_repeater;
+    // Hold-to-repeat for the on-screen Bksp key (touch/pad/pointer hold):
+    // a stationary hold past kTouchBsHoldMs feeds the same accelerated
+    // curve as gamepad X; shorter presses stay plain release-taps.
+    static constexpr int64_t kTouchBsHoldMs = 320;
+    int bksp_key_idx = -1;
+    deckglide::osk::BackspaceRepeater touch_bs_repeater;
+    int64_t touch_bs_since_ms = -1; // steady-clock ms when Bksp hold began (<0 = none)
+    bool touch_bs_fired = false;    // repeats emitted; suppresses release tap
 
     deckglide::OskClient ipc;
 
@@ -443,6 +451,14 @@ struct OskApp {
     void rebuild_layout() {
         keys = deckglide::osk::compute_layout(width, height, effective_split(), left_panel, right_panel,
                                               grid_x, grid_y, grid_w, grid_h);
+        bksp_key_idx = -1;
+        for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
+            if (keys[i].def && keys[i].def->code == KEY_BACKSPACE &&
+                keys[i].def->special == deckglide::osk::SpecialKey::NONE) {
+                bksp_key_idx = i;
+                break;
+            }
+        }
         glide_engine.update_key_centers(keys);
         refresh_smart_bar();
     }
@@ -614,6 +630,9 @@ struct OskApp {
         glide_active = true;
         glide_source = src;
         glide_last_key = deckglide::osk::hit_test(keys, x, y);
+        touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
+        touch_bs_since_ms = -1;
+        touch_bs_fired = false;
     }
 
     void update_glide(double x, double y, GlideSource src, uint8_t haptic_pad = 0) {
@@ -642,6 +661,9 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
+        touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
+        touch_bs_since_ms = -1;
+        touch_bs_fired = false;
         needs_redraw = true;
     }
 
@@ -660,7 +682,9 @@ struct OskApp {
                 activate_bar_item(bar_idx, haptic_pad, emit_haptic);
             } else {
                 int hit = deckglide::osk::resolve_key_hover(keys, x, y, -1, grid_y, 0.0);
-                if (hit >= 0) {
+                if (hit >= 0 && !(hit == bksp_key_idx && touch_bs_fired)) {
+                    // Bksp hold-repeats already deleted during this hold;
+                    // firing the release tap too would over-delete by one.
                     trigger_key(hit, haptic_pad, emit_haptic);
                 }
             }
@@ -682,6 +706,45 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
+        touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
+        touch_bs_since_ms = -1;
+        touch_bs_fired = false;
+        refresh_smart_bar();
+    }
+
+    // Main-loop tick for on-screen Bksp hold-to-repeat. Active only while a
+    // touch/pad/pointer glide sits stationary on Bksp (len < 28px, so glide
+    // swipes starting there are unaffected); after a 320ms hold delay it
+    // feeds the shared accelerated curve (char repeats, then WORD_DELETE).
+    void tick_touch_backspace() {
+        const bool on_bksp = glide_active && bksp_key_idx >= 0 &&
+                             glide_last_key == bksp_key_idx && glide_len < 28.0;
+        const int64_t now = now_ms_of(Clock::now());
+        if (!on_bksp) {
+            touch_bs_since_ms = -1;
+            if (touch_bs_repeater.holding)
+                touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
+            return;
+        }
+        if (touch_bs_since_ms < 0) {
+            touch_bs_since_ms = now;
+            return;
+        }
+        if (now - touch_bs_since_ms < kTouchBsHoldMs) return;
+        const auto step = touch_bs_repeater.update(true, now);
+        if (step.emit == deckglide::osk::RepeatEmit::NONE) return;
+        touch_bs_fired = true;
+        clear_suggestions();
+        double_space.reset();
+        correction_undo = {};
+        last_commit = {};
+        if (step.emit == deckglide::osk::RepeatEmit::CHAR_DELETE) {
+            send_key(KEY_BACKSPACE, false);
+        } else {
+            send_word_delete(); // history pop rides the delivery
+        }
+        send_haptic(glide_source == GlideSource::TRIG_L ? 1 : 0, step.haptic_us);
+        update_prefix_suggestions();
         refresh_smart_bar();
     }
 
@@ -732,6 +795,9 @@ struct OskApp {
         lpad_prev_force = rpad_prev_force = 0;
         lpad_had_press = rpad_had_press = false;
         bs_repeater = deckglide::osk::BackspaceRepeater{};
+        touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
+        touch_bs_since_ms = -1;
+        touch_bs_fired = false;
         shift_mod.reset();
         ctrl_mod.reset();
         alt_mod.reset();
@@ -2187,6 +2253,7 @@ int main(int argc, char** argv) {
             }
         }
         if (app.flush_cmd_queue() > 0) app.refresh_smart_bar();
+        app.tick_touch_backspace();
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
             app.needs_redraw = true;
@@ -2230,7 +2297,11 @@ int main(int argc, char** argv) {
             nfds = 2;
         }
 
-        const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_repeater.holding || app.nav_dir_x || app.nav_dir_y) ? 16 : 100;
+        const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_repeater.holding ||
+                                app.touch_bs_repeater.holding ||
+                                (app.glide_active && app.bksp_key_idx >= 0 &&
+                                 app.glide_last_key == app.bksp_key_idx) ||
+                                app.nav_dir_x || app.nav_dir_y) ? 16 : 100;
         int pr = ::poll(pfds, nfds, timeout_ms);
         if (app.use_x11) {
             if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) {

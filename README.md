@@ -71,9 +71,16 @@ Using any container with `g++` (C++20), `make`, `wayland-scanner`, `cairo`, and 
 git clone https://github.com/delirious6423/deckglide.git
 cd deckglide
 make          # builds build/deckglide, build/deckglide-osk, and build/words.bin
-make test     # runs 326 unit & regression assertions
+make test     # runs 352 unit & regression assertions (header-level, in tests/)
 make memcheck # verifies daemon RssAnon <= 1,024 kB and VmRSS <= 4,096 kB
 ./scripts/install.sh
+```
+
+On-device OSK harnesses (fake-daemon SEQPACKET drivers against the real
+`deckglide-osk`; need a running Wayland session):
+```bash
+python3 tests/osk_verify.py     # gate trials, burst taps, paced pad, one-hand paths
+python3 tests/osk_fast_type.py  # full paragraph at burst speed + 30ms/char, text-diffed
 ```
 
 ---

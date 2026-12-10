@@ -172,14 +172,14 @@ void test_typed_history_and_smart_bar() {
     auto empty_bar = compute_smart_bar(empty_h, {}, no_commit);
     check(empty_bar.empty(), "SmartBar: empty when no words or actions");
 
-    // SmartBar: ranking order correction-undo > delete-word > undo-commit > language
+    // SmartBar: ranking order correction-undo > delete-word > undo-commit (no dead LANGUAGE pill)
     TypedHistory non_empty;
     non_empty.push_char('h');
     non_empty.push_char('i');
     LastCommit commit{true, 3, ""};
     CorrectionUndo corr{true, "teh", 4};
     auto items = compute_smart_bar(non_empty, {"hello", "help"}, commit, corr, "EN");
-    check(items.size() == 6, "SmartBar: 2 WORD + 4 ACTION items");
+    check(items.size() == 5, "SmartBar: 2 WORD + 3 ACTION items (LANGUAGE pill removed)");
     check(items[0].kind == BarKind::WORD && items[0].label == "hello", "SmartBar: word 0");
     check(items[1].kind == BarKind::WORD && items[1].label == "help", "SmartBar: word 1");
     check(items[2].kind == BarKind::ACTION && items[2].action == BarAction::KEEP_ORIGINAL && items[2].label == "keep teh",
@@ -188,8 +188,6 @@ void test_typed_history_and_smart_bar() {
           "SmartBar: rank 2 action is delete-word");
     check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::UNDO_COMMIT && items[4].label == "undo",
           "SmartBar: rank 3 action is undo-commit");
-    check(items[5].kind == BarKind::ACTION && items[5].action == BarAction::LANGUAGE && items[5].label == "EN",
-          "SmartBar: rank 4 action is language");
 
     auto rects = compute_bar_rects(items, 1280);
     check(rects.size() == items.size(), "SmartBar: rect count matches item count");

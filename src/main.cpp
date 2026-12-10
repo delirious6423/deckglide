@@ -744,7 +744,7 @@ int main(int argc, char** argv) {
 
         auto drain_osk_commands = [&]() {
             deckglide::OskCommand cmd{};
-            while (osk_server.recv_cmd(cmd)) {
+            for (int i = 0; i < 64 && osk_server.recv_cmd(cmd); ++i) { // capped per loop
                 if (cmd.type == deckglide::OskCmdType::KEY_TAP) {
                     const bool meta    = (cmd.flags & deckglide::OSK_MOD_META)  != 0;
                     const bool ctrl    = (cmd.flags & deckglide::OSK_MOD_CTRL)  != 0;
@@ -785,6 +785,31 @@ int main(int argc, char** argv) {
                 }
             }
         };
+
+        if (osk_server.is_connected()) drain_osk_commands(); // even if HID unavailable below
+
+        // Ensure HID is open (required); uinput retries are throttled and must NOT
+        // block hid.poll_state below, so Menu-hold escape stays reachable.
+        // Downstream uinput calls no-op while a device is closed.
+        if (!hid.is_open()) {
+            if (!hid.open_device()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+            last_lizard_keep = Clock::now();
+            std::cout << "[deckglide] acquired Steam Deck controller\n" << std::flush;
+        }
+        if ((!desktop_dev.is_open() || (gamepad_mode && !gamepad_dev.is_open())) &&
+            (now - last_dev_retry) >= std::chrono::milliseconds(500)) {
+            last_dev_retry = now;
+            if (!desktop_dev.is_open()) desktop_dev.open_device();
+            if (gamepad_mode && !gamepad_dev.is_open()) gamepad_dev.open_device();
+        }
+
+        if ((now - last_lizard_keep) >= std::chrono::seconds(2)) {
+            hid.keep_lizard_disabled();
+            last_lizard_keep = now;
+        }
 
         bool payload_changed = true;
         bool osk_accept_ready = false;
@@ -894,7 +919,8 @@ int main(int argc, char** argv) {
 
         // Opening window: OSK spawned but not yet connected. Buffer frames (no desktop
         // leak) and replay on connect; give up after 2s so a failed spawn cannot wedge.
-        if (osk_maybe_open && !opening_buffer && !osk_server.is_connected()) {
+        if (osk_maybe_open && !opening_buffer && !osk_server.is_connected() &&
+            (cfg.osk_backend == "builtin" || cfg.osk_backend == "custom")) {
             opening_buffer = true;
             opening_since = now;
             opening_ring.clear();
@@ -1053,6 +1079,10 @@ int main(int argc, char** argv) {
                 hold_both.reset();
                 rpad.dx = rpad.dy = 0.0;
                 rpad.prev_touch = false;
+                lpad.dx = lpad.dy = 0.0;
+                lpad.prev_touch = false;
+                lpad.has_angle = false;
+                lpad.ang_vel = 0.0;
                 // Seed chord prevs from held state: holding X/R1/D-pad/B then tapping
                 // Steam must not fire OSK/screenshot/brightness/Alt+F4.
                 seed_chord_prev();
@@ -1156,6 +1186,10 @@ int main(int argc, char** argv) {
             hold_both.reset();
             rpad.prev_touch = false;
             rpad.dx = rpad.dy = 0.0;
+            lpad.prev_touch = false;
+            lpad.dx = lpad.dy = 0.0;
+            lpad.has_angle = false;
+            lpad.ang_vel = 0.0;
             steam_held = false;
             seed_chord_prev();
         }
@@ -1165,8 +1199,8 @@ int main(int argc, char** argv) {
             auto clamp_stick = [](int32_t v) { return std::clamp(v, -32767, 32767); };
             auto clamp_trigg = [](int32_t v) { return std::clamp(v, 0, 32767); };
 
-            gamepad_dev.set_btn(BTN_SOUTH,  st.a);
-            gamepad_dev.set_btn(BTN_EAST,   st.b);
+            gamepad_dev.set_btn(BTN_SOUTH,  st.a && !suppress_a_after_osk);
+            gamepad_dev.set_btn(BTN_EAST,   st.b && !suppress_b_after_osk);
             gamepad_dev.set_btn(BTN_WEST,   st.x);
             gamepad_dev.set_btn(BTN_NORTH,  st.y);
             gamepad_dev.set_btn(BTN_TL,     st.l1);

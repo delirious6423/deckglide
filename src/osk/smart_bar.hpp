@@ -277,6 +277,7 @@ inline std::vector<BarItem> compute_smart_bar(
     const CorrectionUndo& correction = {},
     const std::string& lang_label = {}) {
 
+    (void)lang_label;
     std::vector<BarItem> items;
     items.reserve(6);
 
@@ -289,7 +290,7 @@ inline std::vector<BarItem> compute_smart_bar(
     }
 
     // 2. Contextual action pills in strict priority order:
-    //    correction-undo > delete-word > undo-commit > language
+    //    correction-undo > delete-word > undo-commit
     if (correction.active && !correction.original.empty()) {
         items.push_back({BarKind::ACTION, BarAction::KEEP_ORIGINAL,
                          "keep " + correction.original, correction.original});
@@ -300,9 +301,7 @@ inline std::vector<BarItem> compute_smart_bar(
     if (last_commit.active && last_commit.committed_len > 0) {
         items.push_back({BarKind::ACTION, BarAction::UNDO_COMMIT, "undo", last_commit.previous_text});
     }
-    if (!lang_label.empty()) {
-        items.push_back({BarKind::ACTION, BarAction::LANGUAGE, lang_label, lang_label});
-    }
+    // (lang_label parameter retained for call compatibility; dead LANGUAGE pill removed.)
 
     return items;
 }

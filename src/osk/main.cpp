@@ -1903,7 +1903,22 @@ int main(int argc, char** argv) {
     const int disp_fd = app.use_x11 ? app.x11_backend.fd() : wl_display_get_fd(app.display);
     std::vector<deckglide::osk::GamescopeX11Backend::PointerEvent> x11_evs;
     int last_overflow_logged = 0;
+    auto last_ipc_retry = Clock::now();
+    bool ipc_unavailable_logged = !app.ipc.is_connected();
     while (g_running) {
+        // Reconnect to daemon with 1s backoff instead of touch-only-forever.
+        if (!app.ipc.is_connected() &&
+            (Clock::now() - last_ipc_retry) >= std::chrono::seconds(1)) {
+            last_ipc_retry = Clock::now();
+            if (app.ipc.connect_daemon()) {
+                std::cerr << "[deckglide-osk] reconnected to daemon\n";
+                app.first_frame = true;
+                ipc_unavailable_logged = false;
+            } else if (!ipc_unavailable_logged) {
+                ipc_unavailable_logged = true;
+                std::cerr << "[deckglide-osk] daemon unavailable (touch/mouse only, retrying)\n";
+            }
+        }
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
             app.needs_redraw = true;
@@ -2006,7 +2021,12 @@ int main(int argc, char** argv) {
                               << last_overflow_logged << ")\n";
                 }
             } else if (rc < 0) {
-                g_running = false;
+                // Daemon went away: stay alive (touch/mouse), reconnect loop above retries.
+                if (!ipc_unavailable_logged) {
+                    ipc_unavailable_logged = true;
+                    std::cerr << "[deckglide-osk] daemon unavailable (touch/mouse only, retrying)\n";
+                }
+                last_ipc_retry = Clock::now();
             }
         }
     }

@@ -775,14 +775,21 @@ struct OskApp {
         suggestions_from_prefix = false;
         const bool had_chord = has_chord_mods();
         if (symbols) {
-            const uint8_t flags = consume_chord_mod_flags(k->sym_shift || shift_mod.is_active(), false);
+            // Shift transform only for printable sym keys (never Bksp/Enter/Home/F-keys).
+            const bool printable = deckglide::osk::is_printable_key(k->sym_code);
+            const uint8_t flags = consume_chord_mod_flags(
+                printable && (k->sym_shift || shift_mod.is_active()), false);
             send_key_flags(k->sym_code, flags);
+            if (printable) auto_shift_override = false;
         } else {
+            // Shift transform only for printable keys; Tab/arrows/Backspace/Enter/Delete
+            // are never Shift-variants (latch consumption itself is ModLatch semantics).
             const bool is_let = is_ascii_letter_key(k);
-            const bool upper = is_let ? effective_upper() : shift_mod.is_active();
+            const bool printable = deckglide::osk::is_printable_key(k->code);
+            const bool upper = printable ? (is_let ? effective_upper() : shift_mod.is_active()) : false;
             const uint8_t flags = consume_chord_mod_flags(upper, is_let);
             send_key_flags(k->code, flags);
-            auto_shift_override = false;
+            if (printable) auto_shift_override = false;
         }
         if (!had_chord) update_prefix_suggestions();
         refresh_smart_bar();

@@ -266,8 +266,10 @@ void test_auto_shift() {
         for (char c : s) h.push_char(c);
     };
 
-    // Empty -> upper
-    check(auto_shift(h), "AutoShift: empty history -> upper");
+    // Fresh/unknown context (reopen mid-text) -> no auto upper; known-empty -> upper.
+    check(!auto_shift(h), "AutoShift: fresh unknown context -> lower");
+    h.note_field_empty();
+    check(auto_shift(h), "AutoShift: known-empty history -> upper");
 
     // "hello " -> lower
     push_str("hello ");
@@ -303,9 +305,36 @@ void test_auto_shift() {
     // Caps lock overrides; one-key override suppresses auto-shift
     push_str("hello ");
     check(is_effective_upper(false, true, true, false, h), "AutoShift: caps lock overrides lower");
-    h.clear();
+    h.note_field_empty();
     check(!is_effective_upper(false, false, true, true, h), "AutoShift: one-key override suppresses auto-shift");
     check(is_effective_upper(false, false, true, false, h), "AutoShift: active when not overridden");
+
+    // Regression: non-empty then cleared (reopen-mid-text) -> unknown -> lower
+    push_str("hello");
+    h.clear();
+    check(!auto_shift(h), "AutoShiftReg: non-empty-then-cleared -> lower");
+    // Arrow-then-letter: cursor movement makes context unknown
+    push_str("hi");
+    h.record_key(KEY_LEFT, false);
+    check(!auto_shift(h), "AutoShiftReg: after cursor arrow -> lower");
+    h.record_key(KEY_A, false);
+    check(!auto_shift(h), "AutoShiftReg: arrow-then-letter known tail 'a' -> lower");
+    // Backspace to empty from non-empty -> unknown -> lower
+    push_str("a");
+    h.record_key(KEY_BACKSPACE, false);
+    check(h.empty() && !auto_shift(h), "AutoShiftReg: backspace-to-empty -> lower");
+    // KEY_DELETE clears/invalidates like cursor keys
+    push_str("hi. ");
+    check(auto_shift(h), "AutoShiftReg: known sentence end -> upper (pre-delete)");
+    h.record_key(KEY_DELETE, false);
+    check(h.empty() && !auto_shift(h), "AutoShiftReg: KEY_DELETE clears history/context");
+
+    // Caps/Shift scoping helper: only printable keys transform.
+    check(is_printable_key(KEY_A) && is_printable_key(KEY_1) && is_printable_key(KEY_MINUS),
+          "ShiftScope: letters/digits/punct are printable");
+    check(!is_printable_key(KEY_TAB) && !is_printable_key(KEY_LEFT) && !is_printable_key(KEY_BACKSPACE) &&
+          !is_printable_key(KEY_ENTER) && !is_printable_key(KEY_DELETE) && !is_printable_key(KEY_SPACE),
+          "ShiftScope: Tab/arrows/Backspace/Enter/Delete/Space not printable");
 }
 
 

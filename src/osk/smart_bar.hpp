@@ -147,8 +147,15 @@ class TypedHistory {
 public:
     static constexpr size_t kMaxChars = 32;
 
+    // Context: whether our tail is known to reflect the field at the cursor.
+    // Starts unknown (reopen mid-text in an existing field is indistinguishable
+    // from a fresh empty field, so we must not assume sentence-start).
+    bool context_known() const { return context_known_; }
+    void note_field_empty() { len_ = 0; context_known_ = true; }
+
     void push_char(char c) {
         if (c == '\0') return;
+        context_known_ = true;
         if (len_ == kMaxChars) {
             for (size_t i = 1; i < kMaxChars; ++i) buf_[i - 1] = buf_[i];
             buf_[kMaxChars - 1] = c;
@@ -159,15 +166,17 @@ public:
 
     void pop() {
         if (len_ > 0) --len_;
+        if (len_ == 0) context_known_ = false; // backspace-to-empty: preceding context unknown
     }
 
     // Approximate local sync after sending Ctrl+Backspace (WORD_DELETE) to the target app.
     void pop_word() {
         while (len_ > 0 && std::isspace(static_cast<unsigned char>(buf_[len_ - 1]))) --len_;
         while (len_ > 0 && !std::isspace(static_cast<unsigned char>(buf_[len_ - 1]))) --len_;
+        if (len_ == 0) context_known_ = false;
     }
 
-    void clear() { len_ = 0; }
+    void clear() { len_ = 0; context_known_ = false; }
 
     void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false) {
         if (has_non_shift_mod) {
@@ -179,9 +188,10 @@ public:
             pop();
             return;
         }
-        // Cursor navigation invalidates our local tail assumption
+        // Cursor navigation / Delete invalidates our local tail assumption.
         if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN ||
-            code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN) {
+            code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
+            code == KEY_DELETE) {
             clear();
             return;
         }
@@ -206,7 +216,17 @@ public:
 private:
     std::array<char, kMaxChars> buf_{};
     size_t len_ = 0;
+    bool context_known_ = false;
 };
+
+// Printable character keys whose output changes under Shift (letters/digits/punct).
+// Navigation/editing keys (Tab, arrows, Backspace, Enter, Delete, Space) are excluded:
+// Caps/Shift must never transform them into Shift-variants. One-shot Shift is also
+// not consumed by arrows (Shift+Arrow = selection, decided behaviour).
+inline bool is_printable_key(uint16_t code) {
+    const char c = keycode_to_ascii(code, false);
+    return c != '\0' && c != '\n' && c != '\t' && c != ' ';
+}
 
 // SmartBar item model
 enum class BarKind : uint8_t {
@@ -422,8 +442,11 @@ inline size_t emit_word_with_space(const std::string& word, bool capitalize_firs
 
 
 // Phone-style auto-capitalization from TypedHistory tail:
-// true if empty, or last non-space char is '.', '!', '?', or '\n'; otherwise false.
+// true only on known sentence-start (known-empty, or last non-space char is
+// '.', '!', '?', or '\n'); false on unknown context (fresh/reopened field,
+// after cursor movement, or backspace-to-empty-from-nonempty).
 inline bool auto_shift(const TypedHistory& history) {
+    if (!history.context_known()) return false;
     if (history.empty()) return true;
     const std::string_view v = history.view();
     size_t i = v.size();

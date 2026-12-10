@@ -122,6 +122,11 @@ public:
             return;
         }
         std::string bin = deckglide::builtin_osk_binary_path();
+        if (::access(bin.c_str(), X_OK) != 0) {
+            std::cerr << "[deckglide] builtin OSK binary not found/executable: " << bin
+                      << " — skipping spawn (reinstall or fix DECKGLIDE_OSK_BIN)\n";
+            return;
+        }
         std::string top_arg = "--top";
         char* argv_exec[3] = { bin.data(), dock_top ? top_arg.data() : nullptr, nullptr };
         posix_spawnattr_t attr{};
@@ -526,6 +531,9 @@ int main(int argc, char** argv) {
     std::optional<long long> bright_initial_current = backlight.read_current(); // startup baseline for user-won detection
     int bright_restore_tries = 0;
     Clock::time_point last_bright_try{};
+    Clock::time_point bright_grace_since = loop_start; // (re)starts on brightness_remember enable
+    bool bright_resume_pending = false; // resume restore failed; poll-save must not overwrite saved value
+    bool need_hid_frame_sync = true;    // resync edges/chords from first frame after HID (re)open
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_pause;
     auto last_bright_poll_tick = loop_start;
     auto fire_desktop_switch = [](bool next) {
@@ -596,7 +604,7 @@ int main(int argc, char** argv) {
         chord_bright_up_prev = st.dpad_up || lsy_c > 0.0;
         chord_bright_dn_prev = st.dpad_down || lsy_c < 0.0;
         chord_b_prev = st.b;
-        coexist_chord_prev = st.quick_access;
+        coexist_chord_prev = (st.quick_access && st.x) || (st.steam && st.l5);
         chord_b_holding = chord_b_fired = false;
         chord_bright_fired = false;
     };
@@ -648,7 +656,11 @@ int main(int argc, char** argv) {
                     last_lizard_keep = now;
                 }
                 reset_all_inputs();
-                if (!paused_for_steam && cfg.brightness_remember && startup_restore_done) do_brightness_restore();
+                need_hid_frame_sync = true; // resync from first post-resume frame, not stale pre-suspend st
+                if (!paused_for_steam && cfg.brightness_remember && startup_restore_done) {
+                    last_bright_try = now;
+                    if (!do_brightness_restore()) bright_resume_pending = true;
+                }
             }
             last_boot_ms = boot_now;
             if (cfg.brightness_remember) {
@@ -673,14 +685,23 @@ int main(int argc, char** argv) {
                             backlight.poll_and_save(); // missing state: adopt current
                             bright_saved_at_start = backlight.load_saved();
                         }
-                    } else if (backlight.poll_and_save() && paused_for_steam) {
+                    } else if (!bright_resume_pending && backlight.poll_and_save() && paused_for_steam) {
                         bright_saved_during_pause = true;
                     }
                 }
+                if (bright_resume_pending && !paused_for_steam &&
+                    (now - last_bright_try) >= std::chrono::seconds(30)) {
+                    last_bright_try = now;
+                    if (do_brightness_restore()) {
+                        bright_resume_pending = false;
+                        backlight.poll_and_save();
+                        last_bright_poll_tick = now;
+                    }
+                }
                 if (!startup_restore_done && !paused_for_steam &&
-                    (now - loop_start) >= std::chrono::seconds(3) &&
-                    (bright_restore_tries < 3 ||
-                     (now - last_bright_try) >= std::chrono::seconds(30))) {
+                    (now - bright_grace_since) >= std::chrono::seconds(3) &&
+                    bright_restore_tries < 3 &&
+                    (now - last_bright_try) >= std::chrono::seconds(30)) {
                     ++bright_restore_tries;
                     last_bright_try = now;
                     // Re-check right before restoring: a change in the poll gap is user-won.
@@ -709,6 +730,10 @@ int main(int argc, char** argv) {
                 bright_saved_at_start.reset();
                 bright_saved_during_pause = false;
                 bright_initial_current = backlight.read_current();
+                bright_restore_tries = 0;
+                last_bright_try = now;
+                bright_grace_since = now;
+                bright_resume_pending = false;
             }
             if (!cfg.auto_pause_steam && paused_for_steam) {
                 paused_for_steam = false;
@@ -767,7 +792,8 @@ int main(int argc, char** argv) {
                         if (cfg.brightness_remember && do_brightness_restore())
                             startup_restore_done = true;
                     } else if (cfg.brightness_remember) {
-                        do_brightness_restore();
+                        last_bright_try = now;
+                        if (!do_brightness_restore()) bright_resume_pending = true;
                     }
                     bright_saved_during_pause = false;
                 }
@@ -849,6 +875,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             last_lizard_keep = Clock::now();
+            need_hid_frame_sync = true; // first polled frame seeds edges/chords (no phantom first-frame edges)
             std::cout << "[deckglide] acquired Steam Deck controller\n" << std::flush;
         }
         if ((!desktop_dev.is_open() || (gamepad_mode && !gamepad_dev.is_open() && !steam_osk_coexist)) &&
@@ -910,6 +937,13 @@ int main(int argc, char** argv) {
             continue;
         }
         if (rc == 0) continue;
+        if (need_hid_frame_sync) {
+            // Seed all edge/chord/suppression state from this fresh frame so
+            // buttons held across (re)open/resume need a release + fresh press
+            // instead of firing phantom actions/double-taps on frame one.
+            need_hid_frame_sync = false;
+            reset_all_inputs();
+        }
 
         // Idle fast-path: skip all math & key-loop work when the 250Hz HID frame is identical
         // and no inertia, stick motion, holds, or OSK session are active.
@@ -997,7 +1031,13 @@ int main(int argc, char** argv) {
                 dt_l1.reset();
                 dt_r1.reset();
                 hold_both.reset();
+                suppress_lpad_after_osk = lpad.soft_pressed || st.lpad_press;
+                suppress_rpad_after_osk = rpad.soft_pressed || st.rpad_press;
                 suppress_held_mask = held_buttons_mask(l2_pulled, r2_pulled);
+                // Pad trackers froze during the buffering window; reset so the
+                // first resumed delta cannot teleport the cursor/scroll.
+                lpad.reset();
+                rpad.reset();
             } else {
                 const bool rp = rpad.update_press(st.rpad_press, st.rpad_touch, st.rpad_force, cfg.rpad_click_force, now);
                 const bool lp = lpad.update_press(st.lpad_press, st.lpad_touch, st.lpad_force, cfg.lpad_click_force, now);

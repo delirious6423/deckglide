@@ -88,7 +88,7 @@ dist: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 TEST_BIN  := build/test_deckglide
 TEST_SRCS := tests/test_deckglide.cpp
 
-test: $(TEST_BIN) $(WORDS_BIN)
+test: $(TEST_BIN)
 	./$(TEST_BIN)
 	@grep -q "deckglide-v$(VERSION)-linux-x86_64.tar.gz" README.md || { echo "test: README tarball name does not match kDeckGlideVersion ($(VERSION))" >&2; exit 1; }
 	@head_v=$$(sed -n 's/^## \[v\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1); \

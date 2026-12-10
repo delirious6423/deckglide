@@ -644,10 +644,14 @@ int main(int argc, char** argv) {
                     // Panel changed since boot while baseline was unreadable:
                     // this is a user change, not the firmware default. Adopt it.
                     const bool saved = backlight.poll_and_save();
-                    bright_resume_pending = false; // panel protection first; poll retries persistence
-                    bright_resume_tries = 0;
-                    bright_pending_baseline.reset();
-                    return saved || (backlight.load_saved() && backlight.load_saved()->raw == *cur);
+                    const bool persisted =
+                        saved || (backlight.load_saved() && backlight.load_saved()->raw == *cur);
+                    if (persisted) {
+                        bright_resume_pending = false;
+                        bright_resume_tries = 0;
+                        bright_pending_baseline.reset();
+                    }
+                    return persisted;
                 }
                 bright_pending_baseline = cur; // seed-and-defer
                 bright_seeded_this_tick_ = true;
@@ -655,10 +659,14 @@ int main(int argc, char** argv) {
             }
             if (bright_pending_baseline && cur && *cur != *bright_pending_baseline) {
                 const bool saved = backlight.poll_and_save();
-                bright_resume_pending = false;
-                bright_resume_tries = 0;
-                bright_pending_baseline.reset();
-                return saved || (backlight.load_saved() && backlight.load_saved()->raw == *cur);
+                const bool persisted =
+                    saved || (backlight.load_saved() && backlight.load_saved()->raw == *cur);
+                if (persisted) {
+                    bright_resume_pending = false;
+                    bright_resume_tries = 0;
+                    bright_pending_baseline.reset();
+                }
+                return persisted;
             }
             return false;
         }
@@ -1181,10 +1189,24 @@ int main(int argc, char** argv) {
             bool peer_ok = true;
             if (tracked_pre > 0) {
                 peer_ok = tracked_alive && peer == tracked_pre; // fail-closed, generation-checked
-            } else if (osk_launcher.spawned_canon().empty() && cfg.osk_backend == "builtin") {
+            } else if (!osk_launcher.spawned_canon().empty()) {
+                peer_ok = false; // known canon: unknown/readlink-failed peers rejected
+                if (peer > 0) {
+                    char exe_buf[4096];
+                    const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
+                                                  exe_buf, sizeof(exe_buf) - 1);
+                    if (en > 0) {
+                        std::string exe(exe_buf, static_cast<size_t>(en));
+                        const std::string deleted_suffix = " (deleted)";
+                        if (exe.size() > deleted_suffix.size() &&
+                            exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
+                                        deleted_suffix) == 0)
+                            exe.resize(exe.size() - deleted_suffix.size());
+                        peer_ok = (exe == osk_launcher.spawned_canon());
+                    }
+                }
+            } else if (cfg.osk_backend == "builtin") {
                 // Untracked builtin spawn: require the genuine binary basename.
-                // (Custom-backend peers are accepted in the expected window;
-                // their command is user-configured by definition.)
                 peer_ok = false;
                 if (peer > 0) {
                     char exe_buf[4096];
@@ -1202,23 +1224,8 @@ int main(int argc, char** argv) {
                         peer_ok = (base == "deckglide-osk");
                     }
                 }
-            } else {
-                peer_ok = false; // known canon: unknown/readlink-failed peers rejected
-                if (peer > 0) {
-                    char exe_buf[4096];
-                    const ssize_t en = ::readlink(("/proc/" + std::to_string(peer) + "/exe").c_str(),
-                                                  exe_buf, sizeof(exe_buf) - 1);
-                    if (en > 0) {
-                        std::string exe(exe_buf, static_cast<size_t>(en));
-                        const std::string deleted_suffix = " (deleted)";
-                        if (exe.size() > deleted_suffix.size() &&
-                            exe.compare(exe.size() - deleted_suffix.size(), deleted_suffix.size(),
-                                        deleted_suffix) == 0)
-                            exe.resize(exe.size() - deleted_suffix.size());
-                        peer_ok = (exe == osk_launcher.spawned_canon());
-                    }
-                }
             }
+            // custom backend + empty canon: accepted (user-configured command)
             if (!peer_ok) {
                 std::cerr << "[deckglide] rejecting OSK client pid " << peer
                           << " (tracked spawn pid " << tracked_pre << ")\n";

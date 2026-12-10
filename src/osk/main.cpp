@@ -1695,24 +1695,32 @@ struct OskApp {
                     needs_redraw = true;
                 } else {
                     const uint8_t side = static_cast<uint8_t>(pad_glide_side);
+                    const bool split_before_lift = effective_split();
+                    const OneHandSide oh_before_lift = one_hand;
                     end_glide(pad_glide_cx, pad_glide_cy, GlideSource::PAD, side, pad_glide_locked);
+                    const bool lift_mode_changed =
+                        !g_running || effective_split() != split_before_lift || one_hand != oh_before_lift;
                     // Deferred other-pad press (recorded on rising incl. this lift
                     // frame) fires now that the glide has ended, before expiry.
                     if (side == 0 && pending_lpad_press) {
                         pending_lpad_press = false;
                         pending_lpad_since_ms_ = -1;
-                        snap_pad(true);
-                        if (const int bi = hit_bar(lpad_cx, lpad_cy); bi >= 0)
-                            activate_bar_item(bi, 1, true);
-                        else if (lpad_key >= 0) trigger_key(lpad_key, 1);
+                        if (!lift_mode_changed) {
+                            snap_pad(true);
+                            if (const int bi = hit_bar(lpad_cx, lpad_cy); bi >= 0)
+                                activate_bar_item(bi, 1, true);
+                            else if (lpad_key >= 0) trigger_key(lpad_key, 1);
+                        }
                     }
                     if (side == 1 && pending_rpad_press) {
                         pending_rpad_press = false;
                         pending_rpad_since_ms_ = -1;
-                        snap_pad(false);
-                        if (const int bi = hit_bar(rpad_cx, rpad_cy); bi >= 0)
-                            activate_bar_item(bi, 0, true);
-                        else if (rpad_key >= 0) trigger_key(rpad_key, 0);
+                        if (!lift_mode_changed) {
+                            snap_pad(false);
+                            if (const int bi = hit_bar(rpad_cx, rpad_cy); bi >= 0)
+                                activate_bar_item(bi, 0, true);
+                            else if (rpad_key >= 0) trigger_key(rpad_key, 0);
+                        }
                     }
                     // Record lift-off timestamp and current raw coords so the 110ms settle window works in Full Mode too
                     if (side == 0) {
@@ -1873,6 +1881,7 @@ struct OskApp {
             pending_rpad_press =
                 (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active && rp;
         }
+        if (!g_running) { prev_btns = b; return; } // CLOSE from rollover/touch-loss end_glide above
         if (rising(deckglide::OSK_BTN_LPAD_PRESS) && lpad_active && glide_active && pad_glide_side < 0)
             pending_lpad_press = true; // trig/touch glide owns the frame; defer to its end
         if (rising(deckglide::OSK_BTN_RPAD_PRESS) && rpad_active && glide_active && pad_glide_side < 0)
@@ -1908,6 +1917,7 @@ struct OskApp {
         if (!was_split && !mode_changed_frame &&
             (rising(deckglide::OSK_BTN_LPAD_PRESS) || pending_lpad_press) &&
             lpad_active && !glide_active) {
+            if (!rising(deckglide::OSK_BTN_LPAD_PRESS)) snap_pad(true);
             pending_lpad_press = false;
             if (pad_glide_side >= 0) {
                 pending_lpad_press = true; // rollover consumes it next frame (bar taps defer too)
@@ -1928,6 +1938,7 @@ struct OskApp {
         if (!was_split && !mode_changed_frame &&
             (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
             rpad_active && !glide_active) {
+            if (!rising(deckglide::OSK_BTN_RPAD_PRESS)) snap_pad(false);
             pending_rpad_press = false;
             if (pad_glide_side >= 0) {
                 pending_rpad_press = true; // left pad began this same frame; rollover next frame
@@ -1945,6 +1956,7 @@ struct OskApp {
             }
         }
 
+        if (!g_running) { prev_btns = b; return; } // CLOSE from click sections above
         // Decoupled L2 / R2 Trigger Actuation & Friction-Free 1:1 Trigger Hold-and-Glide:
         // - When pad is touched: press trigger to tap key/SmartBar OR hold trigger while gliding
         //   across keys with zero thumb downward press friction (works in Full & Split modes, with
@@ -1999,6 +2011,7 @@ struct OskApp {
             if (!g_running) { prev_btns = b; return; }
         }
 
+        if (!g_running) { prev_btns = b; return; } // CLOSE from L2 section (incl. its rollover end_glide)
         if (rising(deckglide::OSK_BTN_R2)) {
             trig_r_armed = true;
             if (rpad_active) {

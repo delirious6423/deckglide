@@ -21,6 +21,8 @@ struct PendingCmd {
     PendingHistory history = PendingHistory::None;
     bool shifted   = false; // RecordKey only: OSK_MOD_SHIFT was set
     bool non_shift = false; // RecordKey only: Ctrl/Alt/Meta/RAlt was set
+    bool ctrl      = false; // RecordKey only: Ctrl specifically (ASCII-equivalent chords)
+    int64_t enqueued_ms = 0; // steady-clock stamp set at enqueue (0 = unstamped)
 };
 
 // Bounded FIFO for OSK->daemon commands that could not be sent immediately
@@ -47,6 +49,7 @@ public:
     }
 
     const PendingCmd& front() const { return buf_[head_]; }
+    const PendingCmd& at(size_t i) const { return buf_[(head_ + i) % kCapacity]; }
 
     void pop_front() {
         if (count_ == 0) return;
@@ -82,6 +85,20 @@ int flush_pending_cmds(CmdRetryQueue& q, SendFn&& send_fn, ApplyFn&& apply_fn,
         ++delivered;
     }
     return delivered;
+}
+
+// Drop front entries older than max_age_ms (never delivered, history effects
+// discarded with them). on_drop runs per dropped entry. Returns count dropped.
+template <typename Fn>
+int drop_stale_cmds(CmdRetryQueue& q, int64_t now_ms, int64_t max_age_ms, Fn&& on_drop) {
+    int dropped = 0;
+    while (!q.empty() && q.front().enqueued_ms > 0 &&
+           now_ms - q.front().enqueued_ms > max_age_ms) {
+        on_drop(q.front());
+        q.pop_front();
+        ++dropped;
+    }
+    return dropped;
 }
 
 } // namespace deckglide::osk

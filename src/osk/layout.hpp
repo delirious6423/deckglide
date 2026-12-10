@@ -137,32 +137,33 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     const double pad_top = compact ? 34.0 : 58.0; // Room for top SmartBar strip (40px pills at y=6..46 + gap)
     const double pad_bot = compact ? 6.0  : 14.0;
     const double gap     = compact ? 4.0  : 6.0;
-    grid_x = pad_x;
-    grid_y = pad_top;
-    grid_w = width - 2.0 * pad_x;
-    grid_h = height - pad_top - pad_bot;
+    grid_x = std::min(pad_x, std::max(0.0, static_cast<double>(width)));
+    grid_y = std::min(pad_top, std::max(0.0, static_cast<double>(height)));
+    grid_w = std::max(0.0, width - 2.0 * pad_x);
+    grid_h = std::max(0.0, height - pad_top - pad_bot);
 
     const int nrows = static_cast<int>(rows.size());
-    const double row_h = (grid_h - gap * (nrows - 1)) / nrows;
+    const double row_h = std::max(0.0, (grid_h - gap * (nrows - 1)) / nrows);
 
     std::vector<KeyRect> rects;
     rects.reserve(64);
 
     if (!split_mode || width < 500) {
-        left_panel  = {0, 0, static_cast<double>(width), static_cast<double>(height)};
+        left_panel  = {0, 0, std::max(0.0, static_cast<double>(width)),
+                       std::max(0.0, static_cast<double>(height))};
         right_panel = {0, 0, 0, 0};
 
         for (int r = 0; r < nrows; ++r) {
             const auto& row = rows[r];
             double total_w = 0.0;
             for (const auto& k : row) total_w += k.weight;
-            const double usable_w = grid_w - gap * (row.size() - 1);
+            const double usable_w = std::max(0.0, grid_w - gap * (row.size() - 1));
             double cx = grid_x;
-            const double cy = grid_y + r * (row_h + gap);
+            const double cy = std::min(grid_y + r * (row_h + gap), grid_y + grid_h);
 
             for (int c = 0; c < static_cast<int>(row.size()); ++c) {
                 const double kw = usable_w * (row[c].weight / total_w);
-                rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+                rects.push_back({r, c, std::min(cx, grid_x + grid_w), cy, kw, row_h, &row[c]});
                 cx += kw + gap;
             }
         }
@@ -171,9 +172,11 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
 
     // iPad-style Split Mode: two thumb-friendly side panels with a transparent center gap
     const double center_gap = std::max(140.0, width * 0.16);
-    const double side_panel_w = (width - center_gap - 2.0 * 10.0) * 0.5;
-    left_panel  = {10.0, 4.0, side_panel_w, static_cast<double>(height) - 8.0};
-    right_panel = {width - 10.0 - side_panel_w, 4.0, side_panel_w, static_cast<double>(height) - 8.0};
+    const double side_panel_w = std::max(0.0, (width - center_gap - 2.0 * 10.0) * 0.5);
+    const double panel_h = std::max(0.0, height - 8.0);
+    const double panel_y = std::min(4.0, std::max(0.0, static_cast<double>(height)));
+    left_panel  = {10.0, panel_y, side_panel_w, panel_h};
+    right_panel = {width - 10.0 - side_panel_w, panel_y, side_panel_w, panel_h};
 
     const double inner_pad = 10.0;
     const double lx0 = left_panel.x + inner_pad;
@@ -187,16 +190,16 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
     for (int r = 0; r < nrows; ++r) {
         const auto& row = rows[r];
         const int split_c = std::min(kSplitCol[r], static_cast<int>(row.size()));
-        const double cy = grid_y + r * (row_h + gap);
+        const double cy = std::min(grid_y + r * (row_h + gap), grid_y + grid_h);
 
         // Left half
         double l_total = 0.0;
         for (int c = 0; c < split_c; ++c) l_total += row[c].weight;
-        double l_usable = lw - gap * std::max(0, split_c - 1);
+        double l_usable = std::max(0.0, lw - gap * std::max(0, split_c - 1));
         double cx = lx0;
         for (int c = 0; c < split_c; ++c) {
             double kw = l_usable * (row[c].weight / l_total);
-            rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+            rects.push_back({r, c, std::min(cx, lx0 + lw), cy, kw, row_h, &row[c]});
             cx += kw + gap;
         }
 
@@ -204,11 +207,11 @@ inline std::vector<KeyRect> compute_layout(int width, int height, bool split_mod
         const int r_count = static_cast<int>(row.size()) - split_c;
         double r_total = 0.0;
         for (int c = split_c; c < static_cast<int>(row.size()); ++c) r_total += row[c].weight;
-        double r_usable = rw - gap * std::max(0, r_count - 1);
+        double r_usable = std::max(0.0, rw - gap * std::max(0, r_count - 1));
         cx = rx0;
         for (int c = split_c; c < static_cast<int>(row.size()); ++c) {
             double kw = r_usable * (row[c].weight / r_total);
-            rects.push_back({r, c, cx, cy, kw, row_h, &row[c]});
+            rects.push_back({r, c, std::min(cx, rx0 + rw), cy, kw, row_h, &row[c]});
             cx += kw + gap;
         }
     }
@@ -235,6 +238,7 @@ inline int hit_test(const std::vector<KeyRect>& rects, double x, double y) {
 // 3) Exact hit_test match, or nearest key within 8px inter-key trench (eliminates dead gap clicks).
 inline int resolve_key_hover(const std::vector<KeyRect>& rects, double x, double y,
                              int prev_key, double grid_y, double hysteresis_px = 3.5) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return -1;
     if (y < grid_y - 2.0 || rects.empty()) return -1;
 
     if (prev_key >= 0 && prev_key < static_cast<int>(rects.size())) {

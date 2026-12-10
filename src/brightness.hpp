@@ -63,7 +63,9 @@ public:
         std::ifstream in(state_path_);
         if (!in) return std::nullopt;
         long long raw = 0, mx = 0;
-        if (!(in >> raw >> mx) || raw < 0 || mx <= 0) return std::nullopt;
+        // Bound like read_long: absurd values would overflow the scaling cast in restore_outcome.
+        if (!(in >> raw >> mx) || raw < 0 || mx <= 0 || raw > 100000000LL || mx > 100000000LL)
+            return std::nullopt;
         return Saved{raw, mx};
     }
 
@@ -92,9 +94,14 @@ public:
             return out;
         }
         long long target = saved->raw;
-        if (saved->max > 0 && saved->max != *cur_max)
-            target = static_cast<long long>(
-                (static_cast<double>(saved->raw) * static_cast<double>(*cur_max) / static_cast<double>(saved->max)) + 0.5);
+        if (saved->max > 0 && saved->max != *cur_max) {
+            const double scaled =
+                static_cast<double>(saved->raw) * static_cast<double>(*cur_max) /
+                    static_cast<double>(saved->max) +
+                0.5;
+            const double clamped = std::clamp(scaled, 0.0, static_cast<double>(*cur_max));
+            target = static_cast<long long>(clamped);
+        }
         const long long lo = std::max<long long>(1, *cur_max / 100);
         target = std::clamp(target, lo, *cur_max);
         if (!write_brightness(target)) return out;
@@ -102,7 +109,7 @@ public:
         info.device = device_name_;
         info.raw = target;
         info.max = *cur_max;
-        info.percent = static_cast<int>(target * 100 / *cur_max);
+        info.percent = static_cast<int>((target * 100 + *cur_max / 2) / *cur_max);
         out.status = RestoreOutcome::Status::Restored;
         out.info = info;
         return out;

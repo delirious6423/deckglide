@@ -26,6 +26,8 @@ public:
 
     bool open_device() {
         if (fd_ >= 0) return true;
+        batch_n_ = 0;
+        dirty_ = false;
 
         fd_ = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd_ < 0) return false;
@@ -77,6 +79,10 @@ public:
         ioctl(fd_, UI_DEV_DESTROY);
         ::close(fd_);
         fd_ = -1;
+        // Drop any unsynced batch (release_all_keys only syncs when a key was
+        // pressed): a stale REL event must not flush into the next device.
+        batch_n_ = 0;
+        dirty_ = false;
         rel_accum_.fill(0.0);
         wheel_detent_v_ = 0;
         wheel_detent_h_ = 0;

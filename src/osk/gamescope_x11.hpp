@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <vector>
 
 namespace deckglide::osk {
@@ -19,7 +20,7 @@ namespace deckglide::osk {
 class GamescopeX11Backend {
 public:
     struct PointerEvent {
-        enum Type : uint8_t { MOTION, PRESS, RELEASE } type = MOTION;
+        enum Type : uint8_t { MOTION, PRESS, RELEASE, LEAVE } type = MOTION;
         double x = 0.0;
         double y = 0.0;
     };
@@ -59,24 +60,25 @@ public:
         screen_w_ = scr->width_in_pixels > 0 ? scr->width_in_pixels : 1280;
         screen_h_ = scr->height_in_pixels > 0 ? scr->height_in_pixels : 800;
         width_    = screen_w_;
-        height_   = std::clamp(desired_h, 180, screen_h_);
+        height_   = std::clamp(desired_h, std::min(180, screen_h_), screen_h_);
         top_      = top_anchored;
 
         // Locate 32-bit TrueColor ARGB visual if available; fall back to screen root_visual
         uint8_t depth = scr->root_depth;
         uint32_t visual = scr->root_visual;
+        bool found_truecolor = false;
         xcb_depth_iterator_t dit = api_.screen_allowed_depths_iterator(scr);
-        for (; dit.rem > 0; api_.depth_next(&dit)) {
+        for (; dit.rem > 0 && !found_truecolor; api_.depth_next(&dit)) {
             if (dit.data && dit.data->depth == 32) {
                 xcb_visualtype_iterator_t vit = api_.depth_visuals_iterator(dit.data);
                 for (; vit.rem > 0; api_.visualtype_next(&vit)) {
                     if (vit.data && vit.data->_class == 4 /* XCB_VISUAL_CLASS_TRUE_COLOR */) {
                         depth = 32;
                         visual = vit.data->visual_id;
+                        found_truecolor = true;
                         break;
                     }
                 }
-                if (depth == 32) break;
             }
         }
         depth_ = depth;
@@ -89,8 +91,9 @@ public:
         // BACK_PIXEL(2) | BORDER_PIXEL(8) | OVERRIDE_REDIRECT(512) | EVENT_MASK(2048) | COLORMAP(8192)
         constexpr uint32_t kMask = 2u | 8u | 512u | 2048u | 8192u;
         constexpr uint32_t kEvMask =
-            4u /* BUTTON_PRESS */ | 8u /* BUTTON_RELEASE */ |
-            64u /* POINTER_MOTION */ | 256u /* BUTTON1_MOTION */ | 32768u /* EXPOSURE */;
+            4u /* BUTTON_PRESS */ | 8u /* BUTTON_RELEASE */ | 16u /* ENTER_WINDOW */ |
+            32u /* LEAVE_WINDOW */ | 64u /* POINTER_MOTION */ | 256u /* BUTTON1_MOTION */ |
+            32768u /* EXPOSURE */;
         const uint32_t vals[5] = {
             0u,      // back_pixel (transparent black)
             0u,      // border_pixel
@@ -99,9 +102,9 @@ public:
             cmap_    // colormap
         };
 
-        const int16_t wy = static_cast<int16_t>(top_ ? 0 : (screen_h_ - height_));
+        const int16_t wy = clamp_coord(top_ ? 0 : (screen_h_ - height_));
         api_.create_window(conn_, depth_, win_, scr->root,
-                           0, wy, static_cast<uint16_t>(width_), static_cast<uint16_t>(height_),
+                           0, wy, clamp_size(width_), clamp_size(height_),
                            0, 1 /* INPUT_OUTPUT */, visual, kMask, vals);
 
         // Set Gamescope & EWMH non-focus overlay atoms
@@ -178,16 +181,27 @@ public:
         return true;
     }
 
+    // Range-clamped double->int conversions for X11 rects (NaN/out-of-range safe).
+    static int16_t clamp_coord(double v) {
+        if (std::isnan(v)) return 0;
+        if (v == std::numeric_limits<double>::infinity()) return 32767;
+        if (v == -std::numeric_limits<double>::infinity()) return -32768;
+        return static_cast<int16_t>(std::clamp(v, -32768.0, 32767.0));
+    }
+    static uint16_t clamp_size(double v) {
+        if (std::isnan(v)) return 0;
+        if (v == std::numeric_limits<double>::infinity()) return 65535;
+        return static_cast<uint16_t>(std::clamp(v, 0.0, 65535.0));
+    }
+
     void update_input_region(bool split_mode, const PanelRect& left_p, const PanelRect& right_p) {
         if (!is_active() || !api_.shape_rectangles) return;
         if (split_mode) {
             xcb_rectangle_t rects[2]{};
-            rects[0] = {static_cast<int16_t>(left_p.x), static_cast<int16_t>(left_p.y),
-                        static_cast<uint16_t>(std::max(0.0, left_p.w)),
-                        static_cast<uint16_t>(std::max(0.0, left_p.h))};
-            rects[1] = {static_cast<int16_t>(right_p.x), static_cast<int16_t>(right_p.y),
-                        static_cast<uint16_t>(std::max(0.0, right_p.w)),
-                        static_cast<uint16_t>(std::max(0.0, right_p.h))};
+            rects[0] = {clamp_coord(left_p.x), clamp_coord(left_p.y),
+                        clamp_size(left_p.w), clamp_size(left_p.h)};
+            rects[1] = {clamp_coord(right_p.x), clamp_coord(right_p.y),
+                        clamp_size(right_p.w), clamp_size(right_p.h)};
             api_.shape_rectangles(conn_, 0 /* SET */, 2 /* SK_INPUT */, 0, win_, 0, 0, 2, rects);
         } else {
             xcb_rectangle_t full{0, 0, static_cast<uint16_t>(width_), static_cast<uint16_t>(height_)};
@@ -199,19 +213,19 @@ public:
     // Uploads dirty scanline band in <= 64-row chunks (zero SysV shm segment leak risk on SIGKILL).
     void present_damage(int dx, int dy, int dw, int dh) {
         if (!is_active() || pixel_buf_.empty()) return;
-        const int x0 = std::clamp(dx, 0, width_);
-        const int y0 = std::clamp(dy, 0, height_);
-        const int x1 = std::clamp(dx + dw, 0, width_);
-        const int y1 = std::clamp(dy + dh, 0, height_);
+        const int64_t x0 = std::clamp<int64_t>(dx, 0, width_);
+        const int64_t y0 = std::clamp<int64_t>(dy, 0, height_);
+        const int64_t x1 = std::clamp<int64_t>(static_cast<int64_t>(dx) + dw, 0, width_);
+        const int64_t y1 = std::clamp<int64_t>(static_cast<int64_t>(dy) + dh, 0, height_);
         if (x1 <= x0 || y1 <= y0) return;
 
-        const int sub_w = x1 - x0;
-        constexpr int kChunkRows = 64;
+        const int sub_w = static_cast<int>(x1 - x0);
+        constexpr int64_t kChunkRows = 64;
         std::vector<uint8_t> strip;
         strip.resize(static_cast<size_t>(sub_w) * static_cast<size_t>(std::min(kChunkRows, y1 - y0)) * 4u);
 
-        for (int row = y0; row < y1; row += kChunkRows) {
-            const int rows = std::min(kChunkRows, y1 - row);
+        for (int64_t row = y0; row < y1; row += kChunkRows) {
+            const int rows = static_cast<int>(std::min(kChunkRows, y1 - row));
             for (int r = 0; r < rows; ++r) {
                 const uint8_t* src = pixel_buf_.data() +
                     (static_cast<size_t>(row + r) * static_cast<size_t>(width_) + static_cast<size_t>(x0)) * 4u;
@@ -219,8 +233,8 @@ public:
                             src, static_cast<size_t>(sub_w) * 4u);
             }
             api_.put_image(conn_, 2 /* Z_PIXMAP */, win_, gc_,
-                           static_cast<uint16_t>(sub_w), static_cast<uint16_t>(rows),
-                           static_cast<int16_t>(x0), static_cast<int16_t>(row),
+                           clamp_size(sub_w), clamp_size(rows),
+                           clamp_coord(static_cast<double>(x0)), clamp_coord(static_cast<double>(row)),
                            0, depth_,
                            static_cast<uint32_t>(sub_w * rows * 4), strip.data());
         }
@@ -246,6 +260,11 @@ public:
                         static_cast<double>(bev->event_y)
                     });
                 }
+            } else if (rt == 8 /* XCB_LEAVE_NOTIFY */) {
+                auto* lev = reinterpret_cast<xcb_button_press_event_t*>(ev);
+                out_events.push_back({PointerEvent::LEAVE,
+                                      static_cast<double>(lev->event_x),
+                                      static_cast<double>(lev->event_y)});
             } else if (rt == 6 /* XCB_MOTION_NOTIFY */) {
                 auto* mev = reinterpret_cast<xcb_motion_notify_event_t*>(ev);
                 out_events.push_back({

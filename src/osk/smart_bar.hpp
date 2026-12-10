@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "cmd_queue.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -181,10 +183,35 @@ public:
 
     void clear() { len_ = 0; context_known_ = false; }
 
-    void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false) {
+    // ctrl: the Ctrl bit specifically. ASCII-equivalent chords (H/M/J/I)
+    // only apply under Ctrl; under Alt/Meta they fall to the clear list
+    // below (unknown-context, conservative) rather than typing history.
+    void record_key(uint16_t code, bool shifted, bool has_non_shift_mod = false, bool ctrl = false) {
         if (has_non_shift_mod) {
             // Chords like Ctrl+C, Ctrl+W, Alt+B alter cursor/app state without typing literal letters
-            if (code == KEY_W || code == KEY_U || code == KEY_C) clear();
+            if (code == KEY_BACKSPACE) {
+                pop_word(); // Ctrl/Alt+Bksp deletes a word in the field
+                return;
+            }
+            if (code == KEY_ENTER || code == KEY_TAB) { clear(); return; }
+            if (ctrl && code == KEY_H) { pop(); return; }        // Ctrl+H = Backspace
+            if (ctrl && (code == KEY_M || code == KEY_J)) {      // Ctrl+M/J = Enter
+                push_char('\n');
+                return;
+            }
+            if (ctrl && (code == KEY_I || code == KEY_MINUS)) { clear(); return; } // Ctrl+I = Tab, Ctrl+_ = undo
+            // Cursor-motion/edit chords invalidate the tail unless already cleared above.
+            if (code == KEY_W || code == KEY_U || code == KEY_C ||
+                code == KEY_Y || code == KEY_D || code == KEY_T ||
+                code == KEY_Z || code == KEY_R ||
+                code == KEY_H || code == KEY_M || code == KEY_J || code == KEY_I ||
+                code == KEY_N || code == KEY_P ||
+                code == KEY_A || code == KEY_B || code == KEY_E || code == KEY_F ||
+                code == KEY_K || code == KEY_LEFT || code == KEY_RIGHT ||
+                code == KEY_UP || code == KEY_DOWN || code == KEY_HOME ||
+                code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
+                code == KEY_DELETE)
+                clear();
             return;
         }
         if (code == KEY_BACKSPACE) {
@@ -281,12 +308,13 @@ inline std::vector<BarItem> compute_smart_bar(
     std::vector<BarItem> items;
     items.reserve(6);
 
-    // 1. Word suggestions (glide candidates or prefix completions, up to 3)
-    const size_t word_limit = std::min<size_t>(suggestions.size(), 3);
-    for (size_t i = 0; i < word_limit; ++i) {
-        if (!suggestions[i].empty()) {
-            items.push_back({BarKind::WORD, BarAction::NONE, suggestions[i], suggestions[i]});
-        }
+    // 1. Word suggestions (glide candidates or prefix completions, up to 3;
+    //    empty entries don't consume a slot)
+    for (const auto& sug : suggestions) {
+        size_t word_count = 0;
+        for (const auto& it : items) if (it.kind == BarKind::WORD) ++word_count;
+        if (word_count >= 3) break;
+        if (!sug.empty()) items.push_back({BarKind::WORD, BarAction::NONE, sug, sug});
     }
 
     // 2. Contextual action pills in strict priority order:
@@ -340,7 +368,7 @@ inline std::vector<BarRect> compute_bar_rects(
     const double py     = compact ? 5.0  : 6.0;
     auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         if (idxs.empty() || box_w <= 0.0) return;
-        const double max_total_w = std::max(60.0, box_w);
+        const double max_total_w = box_w;
         std::vector<double> widths;
         widths.reserve(idxs.size());
         double sum_w = 0.0;
@@ -399,17 +427,21 @@ inline std::vector<BarRect> compute_bar_rects(
     } else {
         std::vector<size_t> all_idxs(items.size());
         for (size_t i = 0; i < items.size(); ++i) all_idxs[i] = i;
-        layout_group(all_idxs, 14.0, std::max(100.0, static_cast<double>(width) - 28.0), 10.0);
+        layout_group(all_idxs, 14.0, std::max(0.0, static_cast<double>(width) - 28.0), 10.0);
     }
     return rects;
 }
 
-inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y) {
+inline int hit_bar_rects(const std::vector<BarRect>& rects, double x, double y,
+                         double grid_y = 1e9) {
     for (int i = 0; i < static_cast<int>(rects.size()); ++i) {
         const auto& r = rects[i];
-        // Vertical tolerance: generous below into the gap before the number row
-        // (grid starts at y=58; pill bottom is 46, +6 -> 52, still above keys).
-        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 4.0) && y <= (r.y + r.h + 6.0)) {
+        if (r.w <= 0.0 || r.h <= 0.0) continue; // degenerate empty rects never hit
+        // Vertical tolerance below the pill reaches into the gap before the
+        // number row but never into it: compact pills end at 29 with grid_y
+        // 34 (tolerance 4), non-compact pills end at 46 with grid_y 58 (6).
+        const double below = std::min(6.0, std::max(0.0, grid_y - (r.y + r.h) - 1.0));
+        if (x >= r.x && x <= r.x + r.w && y >= (r.y - 4.0) && y <= (r.y + r.h + below)) {
             return i;
         }
     }
@@ -423,15 +455,27 @@ template <typename EmitFn>
 inline size_t emit_word_with_space(const std::string& word, bool capitalize_first, bool all_caps,
                                    const TypedHistory& history, EmitFn&& emit_fn) {
     size_t emitted = 0;
+    char last_emitted = '\0';
+    bool first_letter_done = false;
     for (size_t i = 0; i < word.size(); ++i) {
         uint16_t code = 0;
         bool shifted = false;
         if (!ascii_to_key(word[i], code, shifted) || code == 0) continue;
-        bool upper = all_caps || (capitalize_first && i == 0) || shifted;
+        const bool is_letter =
+            (word[i] >= 'a' && word[i] <= 'z') || (word[i] >= 'A' && word[i] <= 'Z');
+        const bool is_digit = word[i] >= '0' && word[i] <= '9';
+        bool upper = shifted || (all_caps && is_letter) ||
+                     (capitalize_first && is_letter && !first_letter_done);
+        if (is_letter || is_digit) first_letter_done = true;
         emit_fn(code, upper);
         ++emitted;
+        last_emitted = word[i];
     }
-    if (history.empty() || history.back() != ' ') {
+    // Decide from what was actually emitted, not the (possibly snapshot)
+    // history: a snapshot ending in ' ' must not swallow the separator.
+    const bool need_space = emitted > 0 ? (last_emitted != ' ')
+                                        : (history.empty() || history.back() != ' ');
+    if (need_space) {
         emit_fn(KEY_SPACE, false);
         ++emitted;
     }
@@ -449,7 +493,7 @@ inline bool auto_shift(const TypedHistory& history) {
     const std::string_view v = history.view();
     size_t i = v.size();
     while (i > 0 && v[i - 1] == ' ') --i;
-    if (i == 0) return true;
+    if (i == 0) return false; // all-spaces tail: no preceding-char evidence (len==0 handled above)
     const char c = v[i - 1];
     return c == '.' || c == '!' || c == '?' || c == '\n';
 }
@@ -521,17 +565,39 @@ private:
 template <typename EmitFn>
 inline void apply_commit_undo(LastCommit& commit, EmitFn&& emit_fn) {
     if (!commit.active) return;
-    for (size_t i = 0; i < commit.committed_len; ++i) {
-        emit_fn(KEY_BACKSPACE, false);
+    // emit_fn returns false to abort (queue dropped mid-composite); the
+    // commit is cleared either way (enqueue-side drop already cleared it).
+    bool ok = true;
+    for (size_t i = 0; i < commit.committed_len && ok; ++i) {
+        ok = emit_fn(KEY_BACKSPACE, false);
     }
     for (char ch : commit.previous_text) {
+        if (!ok) break;
         uint16_t code = 0;
         bool shifted = false;
         if (ascii_to_key(ch, code, shifted) && code != 0) {
-            emit_fn(code, shifted);
+            ok = emit_fn(code, shifted);
         }
     }
     commit = {};
+}
+
+// Delivered history plus every queued command's history effect, in queue
+// order. History-dependent transforms (auto-correct, double-space, prefix
+// replacement, trailing-space checks) must read this snapshot while the
+// retry queue is non-empty: the queued letters are already on their way to
+// the field, so decisions made from delivered-only history corrupt text
+// (e.g. correcting "te" + queued "h" would emit "tthe").
+inline TypedHistory history_with_pending(const TypedHistory& base, const CmdRetryQueue& q) {
+    TypedHistory h = base;
+    for (size_t i = 0; i < q.size(); ++i) {
+        const PendingCmd& p = q.at(i);
+        if (p.history == PendingHistory::RecordKey)
+            h.record_key(p.cmd.code, p.shifted, p.non_shift, p.ctrl);
+        else if (p.history == PendingHistory::PopWord)
+            h.pop_word();
+    }
+    return h;
 }
 
 } // namespace deckglide::osk

@@ -23,14 +23,19 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+mkdir -p "$HOME/.local/bin" "$CONFIG_HOME/systemd/user"
 
 # Locate binaries (works both from release tarball and git repo).
 # Prefer release-sibling binaries next to this script over a possibly stale ../build.
 BIN_DIR="$SCRIPT_DIR/../build"
-if [ -x "$SCRIPT_DIR/deckglide" ] && { [ "$INSTALL_OSK" -eq 0 ] || [ -x "$SCRIPT_DIR/deckglide-osk" ]; }; then
+if [ -x "$SCRIPT_DIR/deckglide" ]; then
     BIN_DIR="$SCRIPT_DIR"
 fi
+[ -x "$BIN_DIR/deckglide" ] || { echo "Error: deckglide binary not found/executable in $BIN_DIR (run 'make' first, or the release tarball is incomplete)" >&2; exit 1; }
 DATA_DIR="$SCRIPT_DIR"
 [ -f "$SCRIPT_DIR/../data/words.txt" ] && DATA_DIR="$SCRIPT_DIR/../data"
 SVC_FILE="$SCRIPT_DIR/deckglide.service"
@@ -44,28 +49,31 @@ mv -f "$HOME/.local/bin/deckglide.new" "$HOME/.local/bin/deckglide"
 
 if [ "$INSTALL_OSK" -eq 1 ]; then
     if [ -x "$BIN_DIR/deckglide-osk" ]; then
-        mkdir -p "$HOME/.local/share/deckglide"
+        mkdir -p "$DATA_HOME/deckglide"
         cp "$BIN_DIR/deckglide-osk" "$HOME/.local/bin/deckglide-osk.new"
         chmod 755 "$HOME/.local/bin/deckglide-osk.new"
         mv -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
-        [ -f "$DATA_DIR/words.txt" ] && cp "$DATA_DIR/words.txt" "$HOME/.local/share/deckglide/words.txt"
+        [ -f "$DATA_DIR/words.txt" ] && cp "$DATA_DIR/words.txt" "$DATA_HOME/deckglide/words.txt"
         if [ -f "$BIN_DIR/words.bin" ]; then
-            cp "$BIN_DIR/words.bin" "$HOME/.local/share/deckglide/words.bin"
+            cp "$BIN_DIR/words.bin" "$DATA_HOME/deckglide/words.bin"
         elif [ -f "$DATA_DIR/words.bin" ]; then
-            cp "$DATA_DIR/words.bin" "$HOME/.local/share/deckglide/words.bin"
-        elif [ -f "$HOME/.local/share/deckglide/words.txt" ]; then
+            cp "$DATA_DIR/words.bin" "$DATA_HOME/deckglide/words.bin"
+        elif [ -f "$DATA_HOME/deckglide/words.txt" ]; then
             "$HOME/.local/bin/deckglide-osk" --compile-dict \
-                "$HOME/.local/share/deckglide/words.txt" \
-                "$HOME/.local/share/deckglide/words.bin" || true
+                "$DATA_HOME/deckglide/words.txt" \
+                "$DATA_HOME/deckglide/words.bin" || true
         fi
     else
-        echo "Warning: deckglide-osk not found or not executable in $BIN_DIR; skipping OSK install." >&2
+        echo "Warning: deckglide-osk not found or not executable in $BIN_DIR; removing any previously installed OSK to avoid version skew." >&2
+        rm -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
+        rm -f "$DATA_HOME/deckglide/words.txt" "$DATA_HOME/deckglide/words.bin"
+        rm -f "$CACHE_HOME/deckglide/words.bin"
     fi
 else
     # Mirror --no-vd-script: remove stale OSK binary/wordlist on reinstall.
     rm -f "$HOME/.local/bin/deckglide-osk.new" "$HOME/.local/bin/deckglide-osk"
-    rm -f "$HOME/.local/share/deckglide/words.txt" "$HOME/.local/share/deckglide/words.bin"
-    rm -f "$HOME/.cache/deckglide/words.bin"
+    rm -f "$DATA_HOME/deckglide/words.txt" "$DATA_HOME/deckglide/words.bin"
+    rm -f "$CACHE_HOME/deckglide/words.bin"
 fi
 
 VD_SRC=""
@@ -74,11 +82,11 @@ VD_SRC=""
 
 if [ "$INSTALL_VD" -eq 1 ]; then
     if [ -n "$VD_SRC" ]; then
-        mkdir -p "$HOME/.local/share/kwin/scripts"
-        rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
-        cp -r "$VD_SRC" "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
-        rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
-        mv "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new" "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
+        mkdir -p "$DATA_HOME/kwin/scripts"
+        rm -rf "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops.new"
+        cp -r "$VD_SRC" "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops.new"
+        rm -rf "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops"
+        mv "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops.new" "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops"
         if command -v kwriteconfig6 >/dev/null && command -v qdbus6 >/dev/null; then
             # Toggle off/on: reconfigure alone does not reload an already-loaded script.
             kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true
@@ -99,23 +107,27 @@ if [ "$INSTALL_VD" -eq 1 ]; then
             echo "Warning: kwriteconfig6/qdbus6 not found; KWin script copied but not enabled." >&2
         fi
     else
-        echo "Warning: KWin script package not found; skipping (double-tap falls back to plain prev/next)." >&2
+        echo "Warning: KWin script package not found; disabling/removing any previously installed script (double-tap falls back to plain prev/next)." >&2
+        kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true
+        rm -rf "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops"
+        rm -rf "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops.new"
+        qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
     fi
 else
     kwriteconfig6 --file kwinrc --group Plugins --key deckglide-virtual-desktopsEnabled false 2>/dev/null || true
-    rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops"
-    rm -rf "$HOME/.local/share/kwin/scripts/deckglide-virtual-desktops.new"
+    rm -rf "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops"
+    rm -rf "$DATA_HOME/kwin/scripts/deckglide-virtual-desktops.new"
     qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
 fi
 
-cp "$SVC_FILE" "$HOME/.config/systemd/user/deckglide.service.new"
-mv -f "$HOME/.config/systemd/user/deckglide.service.new" "$HOME/.config/systemd/user/deckglide.service"
-systemctl --user daemon-reload
-systemctl --user enable deckglide.service
-systemctl --user restart deckglide.service
+cp "$SVC_FILE" "$CONFIG_HOME/systemd/user/deckglide.service.new"
+mv -f "$CONFIG_HOME/systemd/user/deckglide.service.new" "$CONFIG_HOME/systemd/user/deckglide.service"
+systemctl --user daemon-reload || echo "Warning: 'systemctl --user daemon-reload' failed (no user session?); start the service manually with: systemctl --user restart deckglide" >&2
+systemctl --user enable deckglide.service || echo "Warning: 'systemctl --user enable deckglide.service' failed; enable it manually if needed." >&2
+systemctl --user restart deckglide.service || echo "Warning: 'systemctl --user restart deckglide.service' failed; start it manually with: systemctl --user start deckglide" >&2
 
 echo "DeckGlide installed and running!"
-echo "Config: $HOME/.config/deckglide/config.ini"
+echo "Config: $CONFIG_HOME/deckglide/config.ini"
 if [ "$INSTALL_OSK" -eq 0 ]; then
     echo "Tip: Set 'osk_backend = plasma' or 'osk_backend = none' in config.ini."
 fi

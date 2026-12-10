@@ -288,6 +288,10 @@ public:
             if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
                 try_stem(std::string(b) + "e"))
                 return true;
+            // -ie verbs: dying -> die (stem regains the i dropped before -ing)
+            if (!b.empty() && b.back() == 'y' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "ie"))
+                return true;
         }
         if (ends("ed")) {
             const std::string_view b = w.substr(0, w.size() - 2);
@@ -295,17 +299,30 @@ public:
                 try_stem(std::string(b) + "e"))
                 return true;
         }
-        if (ends("ly") && try_stem(std::string(w.substr(0, w.size() - 2)))) return true;
+        if (ends("ly")) {
+            const std::string_view b = w.substr(0, w.size() - 2);
+            if (try_stem(std::string(b))) return true;
+            // -ily from -y stems: happily -> happy
+            if (!b.empty() && b.back() == 'i' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
+                return true;
+        }
         if (ends("est")) {
             const std::string_view b = w.substr(0, w.size() - 3);
             if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
                 try_stem(std::string(b) + "e"))
+                return true;
+            if (!b.empty() && b.back() == 'i' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
                 return true;
         }
         if (ends("er")) {
             const std::string_view b = w.substr(0, w.size() - 2);
             if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
                 try_stem(std::string(b) + "e"))
+                return true;
+            if (!b.empty() && b.back() == 'i' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
                 return true;
         }
         if (ends("es") && try_stem(std::string(w.substr(0, w.size() - 2)))) return true;
@@ -508,6 +525,9 @@ public:
 
         // 1. Fast zero-RssAnon mmap path over precompiled words.bin
         std::vector<std::filesystem::path> bin_candidates;
+        if (const char* xdg_data = std::getenv("XDG_DATA_HOME"); xdg_data && *xdg_data) {
+            bin_candidates.push_back(std::filesystem::path(xdg_data) / "deckglide" / "words.bin");
+        }
         if (const char* home = std::getenv("HOME"); home && *home) {
             bin_candidates.push_back(std::filesystem::path(home) / ".local/share/deckglide/words.bin");
         }
@@ -532,6 +552,9 @@ public:
 
         // 2. Fallback: compile words.txt once into cache_bin and mmap it (or hold blob if uncached)
         std::vector<std::filesystem::path> txt_candidates;
+        if (const char* xdg_data = std::getenv("XDG_DATA_HOME"); xdg_data && *xdg_data) {
+            txt_candidates.push_back(std::filesystem::path(xdg_data) / "deckglide" / "words.txt");
+        }
         if (const char* home = std::getenv("HOME"); home && *home) {
             txt_candidates.push_back(std::filesystem::path(home) / ".local/share/deckglide/words.txt");
         }
@@ -710,6 +733,24 @@ private:
             }
             const char fc = arena[ents[i].str_off];
             if (fc < 'a' || fc > 'z') return false; // first char indexes alpha buckets downstream
+            for (uint16_t ci = 0; ci < ents[i].len; ++ci) {
+                const char ch = arena[ents[i].str_off + ci];
+                if (ch < 'a' || ch > 'z') return false; // mask/last_char checks assume a-z
+            }
+            // Bucket invariant: entry i must lie in its first letter's bucket,
+            // entries must be strictly ascending, and cached fields must match
+            // the arena text (contains/prefix/match rely on all three).
+            const uint32_t c0 = static_cast<uint32_t>(fc - 'a');
+            if (i < h->alpha_offsets[c0] || i >= h->alpha_offsets[c0 + 1]) return false;
+            const std::string_view word{arena + ents[i].str_off, ents[i].len};
+            if (ents[i].last_char != static_cast<uint8_t>(word.back() - 'a') ||
+                ents[i].char_mask != compute_char_mask(word))
+                return false;
+            if (i > 0) {
+                const auto& prev_e = ents[i - 1];
+                const std::string_view prev_word{arena + prev_e.str_off, prev_e.len};
+                if (!(prev_word < word)) return false;
+            }
         }
         hdr_      = h;
         entries_  = ents;

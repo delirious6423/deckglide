@@ -305,6 +305,7 @@ inline std::vector<BarItem> compute_smart_bar(
     const std::vector<std::string>& suggestions,
     const LastCommit& last_commit,
     const CorrectionUndo& correction = {}) {
+    (void)history; // WORD_DELETE visibility is history-independent (see below)
 
     std::vector<BarItem> items;
     items.reserve(6);
@@ -318,23 +319,30 @@ inline std::vector<BarItem> compute_smart_bar(
         if (!sug.empty()) items.push_back({BarKind::WORD, BarAction::NONE, sug, sug});
     }
 
-    // 2. Contextual action pills in strict priority order:
-    //    correction-undo > delete-word > undo-commit
+    // 2. Contextual action pills: correction-undo > undo-commit, then the
+    //    persistent delete-word pill last (compute_bar_rects pins it to the
+    //    right edge, beside Backspace, for thumb reach).
     if (correction.active && !correction.original.empty()) {
         items.push_back({BarKind::ACTION, BarAction::KEEP_ORIGINAL,
                          "keep " + correction.original, correction.original});
     }
-    if (!history.empty()) {
-        items.push_back({BarKind::ACTION, BarAction::WORD_DELETE, "word", {}});
-    }
     if (last_commit.active && last_commit.committed_len > 0) {
         items.push_back({BarKind::ACTION, BarAction::UNDO_COMMIT, "undo", last_commit.previous_text});
     }
+    // WORD_DELETE is persistent: always present regardless of TypedHistory.
+    // It sends Ctrl+Backspace, so the target app deletes its own last word --
+    // including text inserted externally (dictation, paste) that never passed
+    // through send_key() and therefore never entered TypedHistory.
+    items.push_back({BarKind::ACTION, BarAction::WORD_DELETE, "word", {}});
 
     return items;
 }
 
 // Clickable terminal & shell quick-pills rendered in the SmartBar whenever no typing suggestions are active.
+// WORD_DELETE trails the bar (pinned to the right edge by compute_bar_rects,
+// beside Backspace) so the persistent delete-word pill (red, like in the typing
+// SmartBar) is present even with empty OSK history: fresh open, >2s idle, or
+// after dictating text externally.
 inline std::vector<BarItem> compute_idle_macro_bar() {
     return {
         {BarKind::ACTION, BarAction::MACRO_TAB,    "Tab",    {}},
@@ -343,6 +351,7 @@ inline std::vector<BarItem> compute_idle_macro_bar() {
         {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",  {}},
         {BarKind::ACTION, BarAction::MACRO_SLASH,  "/",      {}},
         {BarKind::ACTION, BarAction::TOGGLE_GHOST, "Ghost",  {}},
+        {BarKind::ACTION, BarAction::WORD_DELETE,  "word",   {}},
     };
 }
 
@@ -367,6 +376,12 @@ inline std::vector<BarRect> compute_bar_rects(
     const bool compact = (surface_h <= 300);
     const double pill_h = compact ? 24.0 : 40.0; // phone-sized touch target when not compact
     const double py     = compact ? 5.0  : 6.0;
+    auto pill_w_for = [&](size_t idx) {
+        const auto& it = items[idx];
+        return (it.kind == BarKind::WORD)
+            ? std::clamp(static_cast<double>(it.label.size()) * 11.0 + 44.0, 110.0, 170.0)
+            : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 62.0, 170.0);
+    };
     auto layout_group = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         if (idxs.empty() || box_w <= 0.0) return;
         const double max_total_w = box_w;
@@ -374,10 +389,7 @@ inline std::vector<BarRect> compute_bar_rects(
         widths.reserve(idxs.size());
         double sum_w = 0.0;
         for (size_t idx : idxs) {
-            const auto& it = items[idx];
-            double w = (it.kind == BarKind::WORD)
-                ? std::clamp(static_cast<double>(it.label.size()) * 11.0 + 44.0, 110.0, 170.0)
-                : std::clamp(static_cast<double>(it.label.size()) * 10.0 + 34.0, 62.0, 170.0);
+            double w = pill_w_for(idx);
             widths.push_back(w);
             sum_w += w;
         }
@@ -406,6 +418,26 @@ inline std::vector<BarRect> compute_bar_rects(
             cx += widths[k] + gap;
         }
     };
+    // WORD_DELETE is pinned to the right edge of its box (right panel in split
+    // mode), beside Backspace at the top-right of the grid, so the thumb that
+    // reaches Bksp reaches it too. Falls back to the centered group when the
+    // box is too narrow to reserve a slot (tiny surfaces).
+    auto layout_with_pin = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
+        int wd = -1;
+        for (size_t idx : idxs) {
+            if (items[idx].kind == BarKind::ACTION && items[idx].action == BarAction::WORD_DELETE) {
+                wd = static_cast<int>(idx);
+                break;
+            }
+        }
+        if (wd < 0) { layout_group(idxs, box_x, box_w, gap); return; }
+        const double pw = pill_w_for(static_cast<size_t>(wd));
+        if (box_w < pw + gap + 80.0) { layout_group(idxs, box_x, box_w, gap); return; }
+        std::vector<size_t> rest;
+        for (size_t idx : idxs) if (static_cast<int>(idx) != wd) rest.push_back(idx);
+        layout_group(rest, box_x, box_w - pw - gap, gap);
+        rects[static_cast<size_t>(wd)] = {box_x + box_w - pw, py, pw, pill_h};
+    };
 
     rects.resize(items.size());
     if (split_mode && left_w > 0.0 && right_w > 0.0) {
@@ -416,19 +448,32 @@ inline std::vector<BarRect> compute_bar_rects(
         }
         const double pad = 10.0;
         if (word_idxs.empty() && action_idxs.size() >= 4) {
-            const size_t half = action_idxs.size() / 2;
-            std::vector<size_t> l_grp(action_idxs.begin(), action_idxs.begin() + static_cast<ptrdiff_t>(half));
-            std::vector<size_t> r_grp(action_idxs.begin() + static_cast<ptrdiff_t>(half), action_idxs.end());
+            // Idle split: halve the macro pills across panels, but keep
+            // WORD_DELETE out of the halving so it pins to the right panel's
+            // far edge (beside Backspace) instead of landing mid-row.
+            std::vector<size_t> acts = action_idxs;
+            int wd = -1;
+            for (size_t k = 0; k < acts.size(); ++k) {
+                if (items[acts[k]].action == BarAction::WORD_DELETE) {
+                    wd = static_cast<int>(acts[k]);
+                    acts.erase(acts.begin() + static_cast<ptrdiff_t>(k));
+                    break;
+                }
+            }
+            const size_t half = acts.size() / 2;
+            std::vector<size_t> l_grp(acts.begin(), acts.begin() + static_cast<ptrdiff_t>(half));
+            std::vector<size_t> r_grp(acts.begin() + static_cast<ptrdiff_t>(half), acts.end());
+            if (wd >= 0) r_grp.push_back(static_cast<size_t>(wd));
             layout_group(l_grp, left_x + pad,  std::max(0.0, left_w - 2.0 * pad),  8.0);
-            layout_group(r_grp, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
+            layout_with_pin(r_grp, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
         } else {
             layout_group(word_idxs,   left_x + pad,  std::max(0.0, left_w - 2.0 * pad),  8.0);
-            layout_group(action_idxs, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
+            layout_with_pin(action_idxs, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
         }
     } else {
         std::vector<size_t> all_idxs(items.size());
         for (size_t i = 0; i < items.size(); ++i) all_idxs[i] = i;
-        layout_group(all_idxs, 14.0, std::max(0.0, static_cast<double>(width) - 28.0), 10.0);
+        layout_with_pin(all_idxs, 14.0, std::max(0.0, static_cast<double>(width) - 28.0), 10.0);
     }
     return rects;
 }

@@ -483,7 +483,10 @@ struct OskApp {
 
     void refresh_smart_bar() {
         bar_items = deckglide::osk::compute_smart_bar(shadow_history(), suggestions, last_commit, correction_undo);
-        if (bar_items.empty()) {
+        // compute_smart_bar always yields at least the persistent WORD_DELETE
+        // pill; a lone "word" means no typing context, so fall back to the idle
+        // macro bar (which leads with the same red WORD_DELETE pill).
+        if (bar_items.size() == 1 && bar_items[0].action == deckglide::osk::BarAction::WORD_DELETE) {
             bar_items = deckglide::osk::compute_idle_macro_bar();
         }
         bar_rects = deckglide::osk::compute_bar_rects(
@@ -2304,7 +2307,8 @@ struct OskApp {
             }
         }
 
-        // Draw top SmartBar (WORD suggestions in blue, contextual ACTION pills with amber outline)
+        // Draw top SmartBar (WORD suggestions in blue, contextual ACTION pills with amber outline;
+        // the persistent WORD_DELETE pill is reserved red in every bar)
         if (!bar_items.empty() && bar_items.size() == bar_rects.size()) {
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
             cairo_set_font_size(cr, 16.0);
@@ -2313,7 +2317,18 @@ struct OskApp {
                 const auto& r = bar_rects[i];
                 const bool bar_hovered = (static_cast<int>(i) == lpad_bar || static_cast<int>(i) == rpad_bar);
                 draw_rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0);
-                if (item.kind == deckglide::osk::BarKind::ACTION) {
+                if (item.kind == deckglide::osk::BarKind::ACTION &&
+                    item.action == deckglide::osk::BarAction::WORD_DELETE) {
+                    // Reserved red: only the persistent delete-word pill uses it,
+                    // in both the typing SmartBar and the idle macro bar.
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.55, 0.11, 0.12, 0.98);
+                    else             cairo_set_source_rgba(cr, 0.38, 0.07, 0.08, 0.95);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, 1.0, 0.25, 0.25, 0.90);
+                    cairo_set_line_width(cr, 1.5);
+                    cairo_stroke(cr);
+                    cairo_set_source_rgb(cr, 1.0, 0.82, 0.80);
+                } else if (item.kind == deckglide::osk::BarKind::ACTION) {
                     if (bar_hovered) cairo_set_source_rgba(cr, 0.36, 0.26, 0.12, 0.98);
                     else             cairo_set_source_rgba(cr, 0.22, 0.16, 0.08, 0.94);
                     cairo_fill_preserve(cr);

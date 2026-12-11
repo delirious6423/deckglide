@@ -23,6 +23,62 @@ inline bool brightness_user_won(const std::optional<long long>& initial,
     return initial && current && *current != *initial;
 }
 
+// Settle gate for Steam/Gaming Mode entry. Steam reapplies its own stored
+// brightness shortly after a Gamescope session (or the Steam client) starts;
+// from sysfs alone that automatic apply is indistinguishable from a deliberate
+// Quick Access brightness change, and adopting it overwrites the memorised
+// Desktop value (observed: literal 231940/600000, a Steam-side quantum, being
+// restored over the Desktop setting on every return from Game Mode). While
+// the gate is active (Steam paused/coexisting), changes observed during the
+// settle window are NOT adopted; at settle end the then-current panel value
+// is seeded as the baseline (without saving it), so only later deliberate
+// changes count as user-won. Times are caller-supplied monotonic ms.
+class BrightnessSettleGate {
+public:
+    static constexpr long long kSettleMs = 12000;
+
+    void enter_pause(long long now_ms) {
+        active_ = true;
+        entered_ms_ = now_ms;
+        baseline_.reset();
+    }
+    void exit_pause() {
+        active_ = false;
+        baseline_.reset();
+    }
+    bool active() const { return active_; }
+    bool elapsed(long long now_ms) const {
+        return !active_ || now_ms - entered_ms_ >= kSettleMs;
+    }
+    // Seed the post-settle baseline from the current panel value. Returns
+    // true only on the call that actually seeds (settle just ended).
+    bool seed_baseline(long long now_ms, const std::optional<long long>& current) {
+        if (!active_ || baseline_ || !current || now_ms - entered_ms_ < kSettleMs)
+            return false;
+        baseline_ = current;
+        return true;
+    }
+    // Replace the seeded baseline (used after the saved value has been
+    // applied to the panel at settle end, so later changes are measured
+    // against the applied value, not Steam's entry value).
+    void reseed_baseline(const std::optional<long long>& current) {
+        if (active_) baseline_ = current;
+    }
+    // May a change to `current` be adopted (saved) right now? Outside a pause
+    // always; inside, only after settle and only vs the seeded baseline, so
+    // Steam's own entry value never counts as a user change.
+    bool adoptable(long long now_ms, const std::optional<long long>& current) const {
+        if (!active_) return true;
+        if (now_ms - entered_ms_ < kSettleMs) return false;
+        return brightness_user_won(baseline_, current);
+    }
+
+private:
+    bool active_ = false;
+    long long entered_ms_ = 0;
+    std::optional<long long> baseline_;
+};
+
 inline std::filesystem::path default_brightness_state_path() {
     const char* xdg = std::getenv("XDG_STATE_HOME");
     if (xdg && *xdg) return std::filesystem::path(xdg) / "deckglide" / "brightness";

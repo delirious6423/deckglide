@@ -886,6 +886,70 @@ void test_brightness_tracker() {
         check(infog && infog->raw == 200000 && read_file(dev / "brightness") == "200000",
               "BrightnessGate: restore after user-won change does not clobber user value");
     }
+
+    // Steam-entry settle gate (the Game Mode regression): Desktop value A is
+    // saved, Steam auto-applies its own entry value (231940, the observed
+    // 39%-raw quantum) shortly after entering Game Mode. That apply must NOT
+    // be adopted over A; a deliberate Quick Access change after the settle
+    // window MUST be adopted (last-change-wins across modes).
+    {
+        write_file(dev / "max_brightness", "600000\n");
+        write_file(state, "480000 600000\n");       // Desktop A = 80% saved
+        write_file(dev / "brightness", "480000\n"); // panel still at A
+        deckglide::BacklightTracker ts(root / "sys", state);
+        deckglide::BrightnessSettleGate gate;
+        const long long t0 = 100000; // pause entry (monotonic ms)
+        gate.enter_pause(t0);
+        check(gate.active(), "SettleGate: active after pause entry");
+        write_file(dev / "brightness", "231940\n"); // Steam entry auto-apply
+        check(!gate.adoptable(t0 + 3000, ts.read_current()),
+              "SettleGate: Steam entry apply during settle is not adoptable");
+        check(!gate.seed_baseline(t0 + 3000, ts.read_current()),
+              "SettleGate: no baseline seeding during settle");
+        check(ts.load_saved() && ts.load_saved()->raw == 480000,
+              "SettleGate: saved Desktop value untouched during settle");
+        const long long t_settled = t0 + deckglide::BrightnessSettleGate::kSettleMs;
+        check(gate.seed_baseline(t_settled, ts.read_current()),
+              "SettleGate: baseline seeded from entry value at settle end");
+        check(!gate.seed_baseline(t_settled + 1000, ts.read_current()),
+              "SettleGate: baseline seeds only once");
+        check(!gate.adoptable(t_settled + 1000, ts.read_current()),
+              "SettleGate: seeded entry value itself is not a user change");
+        check(ts.load_saved() && ts.load_saved()->raw == 480000,
+              "SettleGate: saved Desktop value still intact after seeding");
+        write_file(dev / "brightness", "300000\n"); // deliberate QAM change, post-settle
+        check(gate.adoptable(t_settled + 2000, ts.read_current()),
+              "SettleGate: deliberate post-settle change is adoptable");
+        check(ts.poll_and_save() && read_file(state) == "300000 600000",
+              "SettleGate: post-settle deliberate change is saved");
+        gate.exit_pause();
+        check(!gate.active() && gate.adoptable(t_settled + 3000, ts.read_current()),
+              "SettleGate: inactive gate never blocks adoption");
+        // Entry-apply reseed: at settle end the memorised value is written to
+        // the panel and becomes the baseline, so Steam's entry value no
+        // longer counts and a later deliberate change is measured vs applied.
+        {
+            deckglide::BrightnessSettleGate g2;
+            const long long u0 = 500000;
+            g2.enter_pause(u0);
+            check(g2.seed_baseline(u0 + deckglide::BrightnessSettleGate::kSettleMs,
+                                   std::optional<long long>(231940)),
+                  "SettleGate: entry value seeded before apply");
+            g2.reseed_baseline(std::optional<long long>(480000)); // saved value applied
+            const long long u1 = u0 + deckglide::BrightnessSettleGate::kSettleMs + 1000;
+            check(!g2.adoptable(u1, std::optional<long long>(480000)),
+                  "SettleGate: applied saved value is not itself a change");
+            check(g2.adoptable(u1, std::optional<long long>(231940)),
+                  "SettleGate: change away from applied value is adoptable");
+            g2.exit_pause();
+        }
+        // Short pause (< settle) followed by exit: entry apply never adoptable.
+        gate.enter_pause(t_settled + 10000);
+        check(!gate.elapsed(t_settled + 11000) &&
+                  !gate.adoptable(t_settled + 11000, std::optional<long long>(231940)),
+              "SettleGate: short-pause exit cannot claim the entry value");
+        gate.exit_pause();
+    }
     std::filesystem::remove_all(root, ec);
 }
 

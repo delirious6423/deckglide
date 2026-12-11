@@ -612,6 +612,17 @@ int main(int argc, char** argv) {
     bool need_hid_frame_sync = true;    // resync edges/chords from first frame after HID (re)open
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_pause;
     auto last_bright_poll_tick = loop_start;
+    // Steam-entry settle gate (see BrightnessSettleGate): active whenever
+    // paused_for_steam or steam_osk_coexist, so Steam's auto-applied entry
+    // brightness is never adopted over the memorised Desktop value.
+    deckglide::BrightnessSettleGate bright_gate;
+    const bool debug_bright = (std::getenv("DECKGLIDE_DEBUG_BRIGHTNESS") != nullptr &&
+                               std::string(std::getenv("DECKGLIDE_DEBUG_BRIGHTNESS")) == "1");
+    auto bright_now_ms = [&]() {
+        return static_cast<long long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+                .count());
+    };
     auto fire_desktop_switch = [](bool next) {
         const char* name = next ? "DeckGlide: Next Desktop" : "DeckGlide: Previous Desktop";
         const char* fb = next ? "nextDesktop" : "previousDesktop";
@@ -636,6 +647,16 @@ int main(int argc, char** argv) {
     // window must never overwrite the remembered brightness.
     auto capture_brightness_if_user_won = [&]() {
         if (!cfg.brightness_remember) return false;
+        // Inside the Steam-entry settle window any observed change is Steam's
+        // auto-applied entry value, not a user change: never adopt it here.
+        // (Pause-entry ordering in the Steam check arms the gate first, so a
+        // fresh Gamescope-session daemon cannot capture before the gate.)
+        if (bright_gate.active() && !bright_gate.elapsed(bright_now_ms())) {
+            if (debug_bright)
+                std::cout << "[deckglide] brightness: capture skipped (Steam-entry settle)\n"
+                          << std::flush;
+            return false;
+        }
         if (bright_resume_pending) {
             // A failed resume restore is awaiting retry: only a genuine user
             // change since the pending baseline may be captured (and clears
@@ -711,6 +732,25 @@ int main(int argc, char** argv) {
             bright_pending_baseline = backlight.read_current();
         }
         bright_resume_pending = true; // preserve tries/baseline across repeated marks (suspend cycles)
+    };
+    // Settle-end entry apply (unified last-change-wins): once Steam's entry
+    // value has been seeded (and thereby neutralised), write the memorised
+    // value to the panel so Game Mode carries the Desktop brightness, then
+    // re-seed the adoption baseline to the applied value so a later deliberate
+    // Quick Access change is detected against it. Returns the new panel
+    // value when an apply happened, std::nullopt otherwise.
+    auto apply_saved_after_settle = [&](const std::optional<long long>& cur)
+        -> std::optional<long long> {
+        if (!cfg.brightness_remember || !cur || !bright_gate.active()) return std::nullopt;
+        auto saved = backlight.load_saved();
+        if (!saved || saved->raw == *cur) return std::nullopt;
+        if (debug_bright)
+            std::cout << "[deckglide] brightness: applying saved " << saved->raw
+                      << " over Steam entry value " << *cur << "\n" << std::flush;
+        if (!do_brightness_restore()) return std::nullopt;
+        auto now_cur = backlight.read_current();
+        if (now_cur) bright_gate.reseed_baseline(now_cur);
+        return now_cur;
     };
 
     bool gamepad_mode = false;
@@ -884,18 +924,58 @@ int main(int argc, char** argv) {
                     if (!startup_restore_done) {
                         auto cur = backlight.read_current();
                         if (!bright_initial_current && cur) bright_initial_current = cur;
-                        const bool user_won = deckglide::brightness_user_won(bright_initial_current, cur);
+                        // Paused/coexisting: during the Steam-entry settle window
+                        // a changed panel value is Steam's auto-applied entry
+                        // brightness — seed it as the adoption baseline (never
+                        // save it) and skip adoption until it settles. After
+                        // seeding, only changes vs that baseline are user-won.
+                        bool settle_blocked = false;
+                        if (bright_gate.active()) {
+                            if (bright_gate.seed_baseline(bright_now_ms(), cur)) {
+                                bright_initial_current = cur;
+                                if (debug_bright)
+                                    std::cout << "[deckglide] brightness: settle baseline seeded at "
+                                              << (cur ? *cur : -1) << "\n" << std::flush;
+                                // Carry the memorised value into Game Mode:
+                                // overwrite Steam's entry value on the panel and
+                                // adopt against the applied value from here on.
+                                if (auto applied = apply_saved_after_settle(cur)) {
+                                    cur = applied;
+                                    bright_initial_current = applied;
+                                }
+                            }
+                            settle_blocked = !bright_gate.elapsed(bright_now_ms());
+                        }
+                        const bool user_won = !settle_blocked &&
+                                              deckglide::brightness_user_won(bright_initial_current, cur);
                         if (user_won) {
                             backlight.poll_and_save();
                             startup_restore_done = true; // skip pending restore
                             bright_saved_at_start = backlight.load_saved();
                             if (paused_for_steam) bright_saved_during_pause = true;
-                        } else if (!bright_saved_at_start) {
+                        } else if (!bright_saved_at_start && !settle_blocked) {
                             backlight.poll_and_save(); // missing state: adopt current
                             bright_saved_at_start = backlight.load_saved();
                         }
-                    } else if (!bright_resume_pending && backlight.poll_and_save() && paused_for_steam) {
-                        bright_saved_during_pause = true;
+                    } else if (!bright_resume_pending) {
+                        if (bright_gate.active() && !bright_gate.elapsed(bright_now_ms())) {
+                            if (debug_bright)
+                                std::cout << "[deckglide] brightness: poll adoption skipped (Steam-entry settle)\n"
+                                          << std::flush;
+                        } else {
+                            // Paused/coexisting after settle: seed the baseline
+                            // on the first post-settle poll, then adopt only
+                            // changes vs that baseline — the seeded entry value
+                            // itself must not be saved over the Desktop value.
+                            auto cur = backlight.read_current();
+                            if (bright_gate.seed_baseline(bright_now_ms(), cur)) {
+                                if (auto applied = apply_saved_after_settle(cur)) cur = applied;
+                            }
+                            const bool adopt = !bright_gate.active() ||
+                                               bright_gate.adoptable(bright_now_ms(), cur);
+                            if (adopt && backlight.poll_and_save() && paused_for_steam)
+                                bright_saved_during_pause = true;
+                        }
                     }
                 }
                 if (bright_resume_pending && !paused_for_steam) {
@@ -985,9 +1065,11 @@ int main(int argc, char** argv) {
                 last_bright_try = now - std::chrono::seconds(30); // grace governs first try
                 bright_grace_since = now;
                 bright_resume_pending = false;
+                bright_gate.exit_pause();
             }
             if (!cfg.auto_pause_steam && paused_for_steam) {
                 paused_for_steam = false;
+                bright_gate.exit_pause();
             }
             reset_all_inputs();
             std::cout << "[deckglide] reloaded config (scroll=" << cfg.lpad_scroll_mode
@@ -1003,6 +1085,13 @@ int main(int argc, char** argv) {
                 steam_osk_coexist = false;
                 if (steam_up && !paused_for_steam) {
                     std::cout << "[deckglide] Steam detected — pausing and yielding controller\n" << std::flush;
+                    // Arm the settle gate BEFORE the entry capture: in a fresh
+                    // Gamescope session Steam may already have applied its
+                    // entry brightness, and capturing it here would overwrite
+                    // the memorised Desktop value before the gate ever sees it.
+                    // (Desktop changes are saved by the 1s poll while unpaused;
+                    // a sub-second poll-gap change is the only casualty.)
+                    bright_gate.enter_pause(bright_now_ms());
                     if (!bright_resume_pending) capture_brightness_if_user_won();
                     bright_saved_during_pause = false;
                     bright_saved_at_pause = backlight.load_saved();
@@ -1051,8 +1140,11 @@ int main(int argc, char** argv) {
                             bright_resume_pending && bright_pending_baseline
                                 ? (cur && *cur != *bright_pending_baseline)
                                 : deckglide::brightness_user_won(bright_initial_current, cur);
+                        // Short pause still inside the settle window: the
+                        // differing value is Steam's entry apply, not a user
+                        // change — do not let the rescue claim it as saved.
                         if (bright_saved_at_pause && cur && *cur != bright_saved_at_pause->raw &&
-                            rescue_user_won)
+                            rescue_user_won && bright_gate.elapsed(bright_now_ms()))
                             bright_saved_during_pause = true;
                     }
                     // Never overwrite a value saved during the pause (Gaming Mode change wins).
@@ -1068,6 +1160,7 @@ int main(int argc, char** argv) {
                         if (!do_brightness_restore()) mark_bright_resume_pending();
                     }
                     bright_saved_during_pause = false;
+                    bright_gate.exit_pause();
                 }
             } else if (cfg.steam_mode == "osk_only") {
                 paused_for_steam = false;
@@ -1076,15 +1169,18 @@ int main(int argc, char** argv) {
                     reset_all_inputs();
                     gamepad_dev.close_device();
                     steam_osk_coexist = true;
+                    bright_gate.enter_pause(bright_now_ms());
                 } else if (!steam_up && steam_osk_coexist) {
                     std::cout << "[deckglide] Steam exited — restoring full Desktop Mode controls\n" << std::flush;
                     steam_osk_coexist = false;
+                    bright_gate.exit_pause();
                     if (hid.is_open()) hid.set_lizard_mode(false);
                 }
             }
         } else if (cfg.steam_mode == "ignore") {
             paused_for_steam = false;
             steam_osk_coexist = false;
+            bright_gate.exit_pause();
         }
 
         if (paused_for_steam) {

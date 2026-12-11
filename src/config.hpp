@@ -15,7 +15,7 @@
 
 namespace deckglide {
 
-inline constexpr const char* kDeckGlideVersion = "0.6.4";
+inline constexpr const char* kDeckGlideVersion = "0.6.5";
 
 struct ButtonBindings {
     ActionBinding dpad_up      = parse_action("KEY_UP");
@@ -212,7 +212,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "\n"
         << "[General]\n"
         << "config_version = 2\n"
-        << "brightness_remember = true\n"
+        << "brightness_remember = true   # memorised brightness across reboots & Desktop/Game Mode switches (12s Steam-entry settle; see README)\n"
         << "desktop_double_tap = true\n"
         << "desktop_double_tap_ms = " << def.desktop_double_tap_ms << "\n"
         << "auto_pause_steam = true\n"

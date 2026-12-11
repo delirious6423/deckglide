@@ -2,6 +2,30 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [v0.6.5] - Unreleased
+
+### Fixed
+- **Brightness memory across Game Mode switches**: Steam reapplies its own
+  stored brightness shortly after a Gamescope session starts; the paused
+  daemon's poll adopted that automatic apply as a user change, overwriting
+  the memorised Desktop value (visible as always returning to ~39% /
+  raw 231940 after Game Mode). A 12s settle gate (`BrightnessSettleGate`)
+  now arms on Steam pause/coexist entry — before the pause-entry capture —
+  ignores panel changes during the window, and seeds the then-current
+  value as the adoption baseline without saving it. At settle end the
+  memorised value is then written to the panel (so Game Mode carries the
+  Desktop brightness) and becomes the new baseline. Deliberate Quick Access
+  changes after the settle window still win and carry back to Desktop
+  (last-change-wins); changes made inside the window are ignored. Set
+  `DECKGLIDE_DEBUG_BRIGHTNESS=1` for adopt/skip/settle-seed diagnostics.
+  Known cosmetic limitation: the settle-end apply writes sysfs directly
+  (no KDE in Game Mode), so Steam's Quick Access slider may display a
+  stale percentage until it is next moved — the actual panel brightness
+  is the applied value, and dragging the slider re-syncs it (see README
+  Troubleshooting, "Brightness jumps or a slider disagrees…").
+
+---
+
 ## [v0.6.4] - 2026-12-10
 
 ### Fixed

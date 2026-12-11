@@ -4,6 +4,16 @@ All notable changes to **DeckGlide** are documented in this file.
 
 ## [v0.6.5] - Unreleased
 
+### Changed
+- **Persistent red word-delete pill.** The SmartBar `word` pill (Ctrl+Backspace)
+  is now always visible — on fresh open, after the 2s idle history clear, and
+  after externally inserted text such as dictation or paste, which never
+  entered OSK typed-history — and is rendered in reserved red (amber remains
+  for transient actions, blue for suggestions). It is pinned to the right edge
+  of the bar (right panel in Split Mode), beside `Bksp`, for thumb reach;
+  repeated taps delete successive words. The idle macro bar carries the same
+  red pill at its right end.
+
 ### Fixed
 - **Brightness memory across Game Mode switches**: Steam reapplies its own
   stored brightness shortly after a Gamescope session starts; the paused

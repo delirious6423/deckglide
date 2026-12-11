@@ -212,7 +212,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "\n"
         << "[General]\n"
         << "config_version = 2\n"
-        << "brightness_remember = true\n"
+        << "brightness_remember = true   # memorised brightness across reboots & Desktop/Game Mode switches (12s Steam-entry settle; see README)\n"
         << "desktop_double_tap = true\n"
         << "desktop_double_tap_ms = " << def.desktop_double_tap_ms << "\n"
         << "auto_pause_steam = true\n"

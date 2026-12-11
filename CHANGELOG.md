@@ -21,7 +21,8 @@ All notable changes to **DeckGlide** are documented in this file.
   Known cosmetic limitation: the settle-end apply writes sysfs directly
   (no KDE in Game Mode), so Steam's Quick Access slider may display a
   stale percentage until it is next moved — the actual panel brightness
-  is the applied value, and dragging the slider re-syncs it.
+  is the applied value, and dragging the slider re-syncs it (see README
+  Troubleshooting, "Brightness jumps or a slider disagrees…").
 
 ---
 

@@ -169,13 +169,15 @@ void test_typed_history_and_smart_bar() {
     for (int i = 0; i < 40; ++i) h.push_char('a');
     check(h.size() == TypedHistory::kMaxChars, "TypedHistory: bounded to 32 chars");
 
-    // SmartBar: empty history, no suggestions, no commits -> empty bar
+    // SmartBar: empty history, no suggestions, no commits -> only the persistent
+    // WORD_DELETE pill (present for externally inserted text: dictation/paste)
     TypedHistory empty_h;
     LastCommit no_commit;
     auto empty_bar = compute_smart_bar(empty_h, {}, no_commit);
-    check(empty_bar.empty(), "SmartBar: empty when no words or actions");
+    check(empty_bar.size() == 1 && empty_bar[0].action == BarAction::WORD_DELETE && empty_bar[0].label == "word",
+          "SmartBar: persistent word-delete pill present even with empty history");
 
-    // SmartBar: ranking order correction-undo > delete-word > undo-commit (no dead LANGUAGE pill)
+    // SmartBar: ranking order correction-undo > undo-commit > delete-word (trailing, pinned right)
     TypedHistory non_empty;
     non_empty.push_char('h');
     non_empty.push_char('i');
@@ -187,13 +189,15 @@ void test_typed_history_and_smart_bar() {
     check(items[1].kind == BarKind::WORD && items[1].label == "help", "SmartBar: word 1");
     check(items[2].kind == BarKind::ACTION && items[2].action == BarAction::KEEP_ORIGINAL && items[2].label == "keep teh",
           "SmartBar: rank 1 action is correction-undo");
-    check(items[3].kind == BarKind::ACTION && items[3].action == BarAction::WORD_DELETE && items[3].label == "word",
-          "SmartBar: rank 2 action is delete-word");
-    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::UNDO_COMMIT && items[4].label == "undo",
-          "SmartBar: rank 3 action is undo-commit");
+    check(items[3].kind == BarKind::ACTION && items[3].action == BarAction::UNDO_COMMIT && items[3].label == "undo",
+          "SmartBar: rank 2 action is undo-commit");
+    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::WORD_DELETE && items[4].label == "word",
+          "SmartBar: delete-word pill trails (pinned right, beside Backspace)");
 
     auto rects = compute_bar_rects(items, 1280);
     check(rects.size() == items.size(), "SmartBar: rect count matches item count");
+    check(rects[4].x + rects[4].w >= 1280.0 - 15.0 && rects[4].x > rects[3].x + rects[3].w,
+          "SmartBar: word-delete pill pinned to right edge, clear of the centered group");
     check(hit_bar_rects(rects, rects[2].x + 10.0, rects[2].y + 10.0) == 2, "SmartBar: hit_bar_rects hits action pill");
     check(rects[0].h >= 40.0, "SmartBar: pill height is a phone-sized touch target");
     check(hit_bar_rects(rects, rects[0].x + 10.0, rects[0].y + rects[0].h + 5.0) == 0,
@@ -567,10 +571,12 @@ void test_undo_commit_pill() {
 
 void test_word_delete_and_config() {
     using namespace deckglide::osk;
-    // WORD_DELETE pill appears only when history is non-empty
+    // WORD_DELETE pill is persistent: shown regardless of TypedHistory, so it
+    // can delete externally inserted (dictated/pasted) text too.
     TypedHistory h;
     auto empty_items = compute_smart_bar(h, {}, LastCommit{});
-    check(empty_items.empty(), "WordDelete: hidden when history is empty");
+    check(empty_items.size() == 1 && empty_items[0].action == BarAction::WORD_DELETE && empty_items[0].label == "word",
+          "WordDelete: shown even when history is empty (dictation-safe)");
 
     for (char c : std::string("hello world ")) h.push_char(c);
     auto items = compute_smart_bar(h, {}, LastCommit{});
@@ -1688,16 +1694,18 @@ void test_pr2_mod_latch_and_terminal_chords() {
     check(h.empty(), "PR2: Alt+D clears history");
 
     auto idle_bar = compute_idle_macro_bar();
-    check(idle_bar.size() == 6 && idle_bar[1].action == BarAction::MACRO_CTRL_C,
-          "PR2: idle macro bar exposes 6 symmetric terminal quick-pills");
+    check(idle_bar.size() == 7 && idle_bar[6].action == BarAction::WORD_DELETE && idle_bar[1].action == BarAction::MACRO_CTRL_C,
+          "PR2: idle macro bar trails with persistent word-delete (pinned right) + 6 terminal quick-pills");
     PanelRect lp{}, rp{};
     double gx = 0, gy = 0, gw = 0, gh = 0;
     compute_layout(1280, 360, true, lp, rp, gx, gy, gw, gh);
     auto split_idle = compute_bar_rects(idle_bar, 1280, true, lp.x, lp.w, rp.x, rp.w);
-    check(split_idle.size() == 6 &&
+    check(split_idle.size() == 7 &&
           split_idle[0].x >= lp.x && (split_idle[2].x + split_idle[2].w) <= (lp.x + lp.w) &&
-          split_idle[3].x >= rp.x && (split_idle[5].x + split_idle[5].w) <= (rp.x + rp.w),
-          "PR2: Split Mode distributes idle terminal pills across left and right panels");
+          split_idle[3].x >= rp.x && (split_idle[5].x + split_idle[5].w) <= (rp.x + rp.w) &&
+          split_idle[6].x > split_idle[5].x && split_idle[6].x + split_idle[6].w >= rp.x + rp.w - 11.0 &&
+          split_idle[6].x + split_idle[6].w <= rp.x + rp.w + 1.0,
+          "PR2: Split Mode distributes idle pills; word-delete pinned to right panel far edge");
 }
 
 

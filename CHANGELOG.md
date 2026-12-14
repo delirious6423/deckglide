@@ -2,7 +2,7 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
-## [v0.6.5] - Unreleased
+## [v0.6.5] - 2026-12-15
 
 ### Changed
 - **Persistent red word-delete pill.** The SmartBar `word` pill (Ctrl+Backspace)

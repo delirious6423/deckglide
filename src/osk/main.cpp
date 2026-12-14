@@ -294,6 +294,12 @@ struct OskApp {
     deckglide::osk::BackspaceRepeater touch_bs_repeater;
     int64_t touch_bs_since_ms = -1; // steady-clock ms when Bksp hold began (<0 = none)
     bool touch_bs_fired = false;    // repeats emitted; suppresses release tap
+    // Hold-to-repeat for the SmartBar word-delete pill (touch/pointer
+    // only): a stationary hold past WordDeleteRepeater's delay keeps
+    // deleting words; shorter presses stay plain release-taps handled by
+    // activate_bar_item. Mirrors touch_bs_* above.
+    deckglide::osk::WordDeleteRepeater touch_word_repeater;
+    bool touch_word_fired = false; // repeats emitted; suppresses release tap
 
     deckglide::OskClient ipc;
 
@@ -749,6 +755,8 @@ struct OskApp {
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
+        touch_word_repeater.reset();
+        touch_word_fired = false;
         return true;
     }
 
@@ -788,6 +796,8 @@ struct OskApp {
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
+        touch_word_repeater.reset();
+        touch_word_fired = false;
         pending_lpad_press = pending_rpad_press = false;
         pending_lpad_since_ms_ = pending_rpad_since_ms_ = -1;
         needs_redraw = true;
@@ -804,9 +814,14 @@ struct OskApp {
         if (glide_len < 28.0) {
             // Normal tap: check SmartBar pills first, then Voronoi-snapped keys
             int bar_idx = hit_bar(x, y);
-            if (bar_idx >= 0) {
+            // Word-pill hold-repeats already deleted during this hold;
+            // firing the release tap too would over-delete by one word.
+            const bool word_repeat_fired = touch_word_fired && bar_idx >= 0 &&
+                bar_idx < static_cast<int>(bar_items.size()) &&
+                bar_items[bar_idx].action == deckglide::osk::BarAction::WORD_DELETE;
+            if (bar_idx >= 0 && !word_repeat_fired) {
                 activate_bar_item(bar_idx, haptic_pad, emit_haptic);
-            } else {
+            } else if (bar_idx < 0) {
                 int hit = deckglide::osk::resolve_key_hover(keys, x, y, -1, grid_y, 0.0);
                 if (hit >= 0 && !(hit == bksp_key_idx && touch_bs_fired)) {
                     // Bksp hold-repeats already deleted during this hold;
@@ -843,6 +858,8 @@ struct OskApp {
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
+        touch_word_repeater.reset();
+        touch_word_fired = false;
         refresh_smart_bar();
     }
 
@@ -886,6 +903,43 @@ struct OskApp {
                      (glide_source == GlideSource::PAD && pad_glide_side == 1))
                         ? 1 : 0,
                     step.haptic_us);
+        update_prefix_suggestions();
+        refresh_smart_bar();
+    }
+
+    // True while a touch/pointer glide sits stationary on the SmartBar
+    // word-delete pill. Matched by action, not index: refresh_smart_bar()
+    // rebuilds items after every delete, so the pill's index can shift
+    // while its pinned rect (and the finger) stay put.
+    bool on_word_pill() const {
+        if (!glide_active || glide_trail.empty() || glide_len >= 28.0) return false;
+        if (glide_source != GlideSource::TOUCH && glide_source != GlideSource::POINTER)
+            return false;
+        const auto& pt = glide_trail.back();
+        const int idx = hit_bar(pt.x, pt.y);
+        return idx >= 0 && idx < static_cast<int>(bar_items.size()) &&
+               bar_items[idx].action == deckglide::osk::BarAction::WORD_DELETE;
+    }
+
+    // Main-loop tick for word-pill hold-to-repeat (touch/pointer only, so
+    // pad/trigger pill taps stay single-shot). Mirrors tick_touch_backspace:
+    // stationary hold past the repeater's 320ms gate deletes one word, then
+    // repeats every 180ms; shorter presses delete once on release and
+    // sliding off (or accumulating glide) cancels the hold.
+    void tick_touch_word_delete() {
+        if (!on_word_pill()) {
+            touch_word_repeater.reset();
+            return;
+        }
+        if (!touch_word_repeater.update(true, now_ms_of(Clock::now()))) return;
+        if (!touch_word_fired) consume_all_latches();
+        touch_word_fired = true;
+        clear_suggestions();
+        double_space.reset();
+        correction_undo = {};
+        last_commit = {};
+        send_word_delete(); // history pop rides the delivery
+        send_haptic(0, 300);
         update_prefix_suggestions();
         refresh_smart_bar();
     }
@@ -956,6 +1010,8 @@ struct OskApp {
         lpad_bar = rpad_bar = -1;
         lpad_key = rpad_key = -1;
         bs_repeater = deckglide::osk::BackspaceRepeater{};
+        touch_word_repeater.reset();
+        touch_word_fired = false;
         nav_dir_x = nav_dir_y = 0;
         nav_wait_release = false;
         nav_next_repeat_ms = 0;
@@ -985,6 +1041,8 @@ struct OskApp {
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
+        touch_word_repeater.reset();
+        touch_word_fired = false;
         shift_mod.reset();
         ctrl_mod.reset();
         alt_mod.reset();
@@ -2749,6 +2807,7 @@ int main(int argc, char** argv) {
         }
         if (app.cmd_queue.empty()) app.cmd_drop_happened_ = false;
         app.tick_touch_backspace();
+        app.tick_touch_word_delete();
         app.tick_idle_invalidation();
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
@@ -2794,7 +2853,7 @@ int main(int argc, char** argv) {
         }
 
         const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_repeater.holding ||
-                                app.touch_bs_repeater.holding ||
+                                app.touch_bs_repeater.holding || app.touch_word_repeater.holding ||
                                 (app.glide_active && app.bksp_key_idx >= 0 &&
                                  app.glide_last_key == app.bksp_key_idx) ||
                                 app.nav_dir_x || app.nav_dir_y) ? 16 : 100;

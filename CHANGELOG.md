@@ -12,7 +12,10 @@ All notable changes to **DeckGlide** are documented in this file.
   for transient actions, blue for suggestions). It is pinned to the right edge
   of the bar (right panel in Split Mode), beside `Bksp`, for thumb reach;
   repeated taps delete successive words. The idle macro bar carries the same
-  red pill at its right end.
+  red pill at its right end. Holding the pill on the touchscreen (past the
+  same 320ms delay as `Bksp` hold-repeat) now keeps deleting words every
+  180ms until release, with no extra delete on release; trackpad taps on
+  the pill stay single-shot.
 
 ### Fixed
 - **Brightness memory across Game Mode switches**: Steam reapplies its own

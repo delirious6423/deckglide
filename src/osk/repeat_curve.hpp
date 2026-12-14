@@ -67,4 +67,38 @@ struct BackspaceRepeater {
     }
 };
 
+// Hold-to-repeat for the SmartBar word-delete pill (touch/pointer hold):
+// a short tap (<320ms) emits nothing here and still deletes one word on
+// release; a hold past the 320ms gate emits one WORD_DELETE, then repeats
+// every 180ms while held. Slower than Backspace stage 3 (95ms) so a hold
+// does not wipe a whole paragraph before the user can react.
+struct WordDeleteRepeater {
+    static constexpr int64_t kHoldDelayMs = 320;
+    static constexpr int64_t kRepeatMs    = 180;
+
+    bool    holding = false;
+    int64_t next_ms = 0;
+
+    void reset() {
+        holding = false;
+        next_ms = 0;
+    }
+
+    // Returns true exactly on ticks that should emit a word delete.
+    bool update(bool down, int64_t now_ms) {
+        if (!down) {
+            reset();
+            return false;
+        }
+        if (!holding) {
+            holding = true;
+            next_ms = now_ms + kHoldDelayMs;
+            return false;
+        }
+        if (now_ms < next_ms) return false;
+        next_ms = now_ms + kRepeatMs;
+        return true;
+    }
+};
+
 } // namespace deckglide::osk

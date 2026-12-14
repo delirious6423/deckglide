@@ -1869,6 +1869,24 @@ void test_pr5_backspace_curve_and_grip_ipc() {
     }
     check(stage2_seen == 14, "PR5: stage 2 emits 14 fast 36ms CHAR_DELETE ticks (steps 9..22)");
     check(stage3_words >= 3, "PR5: stage 3 escalates long holds (>22 steps) to WORD_DELETE");
+
+    // 4. WordDeleteRepeater (SmartBar word-pill touch hold): silent through
+    //    the 320ms gate, then one word delete every 180ms while held.
+    WordDeleteRepeater wrep;
+    check(!wrep.update(true, 1000), "PR5: word-pill hold silent on press (arm only)");
+    check(!wrep.update(true, 1319), "PR5: word-pill hold silent before 320ms gate");
+    check(wrep.update(true, 1320), "PR5: word-pill first repeat fires at 320ms");
+    check(!wrep.update(true, 1499), "PR5: word-pill next repeat not before 180ms interval");
+    check(wrep.update(true, 1500), "PR5: word-pill second repeat fires at +180ms");
+    check(wrep.update(true, 2000), "PR5: word-pill hold keeps repeating while held");
+    check(!wrep.update(false, 2100), "PR5: word-pill release emits nothing and resets");
+    check(!wrep.holding, "PR5: word-pill repeater cleared on release");
+    check(!wrep.update(true, 3000), "PR5: word-pill re-press re-arms (silent)");
+    check(!wrep.update(true, 3319), "PR5: word-pill re-press pays full 320ms gate again");
+    check(wrep.update(true, 3320), "PR5: word-pill re-press fires after the gate");
+    wrep.reset();
+    check(!wrep.update(true, 5000) && !wrep.update(true, 5319),
+          "PR5: word-pill reset() re-arms the full delay");
 }
 
 

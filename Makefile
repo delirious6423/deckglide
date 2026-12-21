@@ -94,7 +94,7 @@ test: $(TEST_BIN)
 	@head_v=$$(sed -n 's/^## \[v\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1); \
 	if [ "$$head_v" != "$(VERSION)" ]; then echo "test: CHANGELOG top version ($$head_v) != kDeckGlideVersion ($(VERSION))" >&2; exit 1; fi
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk/cmd_queue.hpp src/brightness.hpp src/double_tap.hpp src/uinput_device.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk/cmd_queue.hpp src/brightness.hpp src/double_tap.hpp src/steam_watch.hpp src/uinput_device.hpp
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -ldl -o $(TEST_BIN)
 

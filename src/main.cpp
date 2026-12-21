@@ -653,8 +653,9 @@ int main(int argc, char** argv) {
         // fresh Gamescope-session daemon cannot capture before the gate.)
         if (bright_gate.active() && !bright_gate.elapsed(bright_now_ms())) {
             if (debug_bright)
-                std::cout << "[deckglide] brightness: capture skipped (Steam-entry settle)\n"
-                          << std::flush;
+                std::cout << "[deckglide] brightness: capture skipped ("
+                          << (bright_gate.ui_ready() ? "Steam-entry settle" : "waiting for Steam UI")
+                          << ")\n" << std::flush;
             return false;
         }
         if (bright_resume_pending) {
@@ -960,8 +961,9 @@ int main(int argc, char** argv) {
                     } else if (!bright_resume_pending) {
                         if (bright_gate.active() && !bright_gate.elapsed(bright_now_ms())) {
                             if (debug_bright)
-                                std::cout << "[deckglide] brightness: poll adoption skipped (Steam-entry settle)\n"
-                                          << std::flush;
+                                std::cout << "[deckglide] brightness: poll adoption skipped ("
+                                          << (bright_gate.ui_ready() ? "Steam-entry settle" : "waiting for Steam UI")
+                                          << ")\n" << std::flush;
                         } else {
                             // Paused/coexisting after settle: seed the baseline
                             // on the first post-settle poll, then adopt only
@@ -1089,9 +1091,15 @@ int main(int argc, char** argv) {
                     // Gamescope session Steam may already have applied its
                     // entry brightness, and capturing it here would overwrite
                     // the memorised Desktop value before the gate ever sees it.
+                    // Wait for steamwebhelper before counting down 12s so a
+                    // slow Steam self-update cannot expire the gate early.
                     // (Desktop changes are saved by the 1s poll while unpaused;
                     // a sub-second poll-gap change is the only casualty.)
-                    bright_gate.enter_pause(bright_now_ms());
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    bright_gate.enter_pause(bright_now_ms(), wh_up);
+                    if (debug_bright && !wh_up)
+                        std::cout << "[deckglide] brightness: waiting for Steam UI (steamwebhelper) before settle\n"
+                                  << std::flush;
                     if (!bright_resume_pending) capture_brightness_if_user_won();
                     bright_saved_during_pause = false;
                     bright_saved_at_pause = backlight.load_saved();
@@ -1104,6 +1112,11 @@ int main(int argc, char** argv) {
                     gamepad_dev.close_device();
                     hid.close_device(false);
                     paused_for_steam = true;
+                } else if (steam_up && paused_for_steam) {
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    if (bright_gate.update_ui_ready(wh_up, bright_now_ms()) && debug_bright)
+                        std::cout << "[deckglide] brightness: Steam UI detected — starting settle window\n"
+                                  << std::flush;
                 } else if (!steam_up && paused_for_steam) {
                     std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
                     paused_for_steam = false;
@@ -1169,7 +1182,16 @@ int main(int argc, char** argv) {
                     reset_all_inputs();
                     gamepad_dev.close_device();
                     steam_osk_coexist = true;
-                    bright_gate.enter_pause(bright_now_ms());
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    bright_gate.enter_pause(bright_now_ms(), wh_up);
+                    if (debug_bright && !wh_up)
+                        std::cout << "[deckglide] brightness: waiting for Steam UI (steamwebhelper) before settle\n"
+                                  << std::flush;
+                } else if (steam_up && steam_osk_coexist) {
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    if (bright_gate.update_ui_ready(wh_up, bright_now_ms()) && debug_bright)
+                        std::cout << "[deckglide] brightness: Steam UI detected — starting settle window\n"
+                                  << std::flush;
                 } else if (!steam_up && steam_osk_coexist) {
                     std::cout << "[deckglide] Steam exited — restoring full Desktop Mode controls\n" << std::flush;
                     steam_osk_coexist = false;
@@ -2028,16 +2050,16 @@ int main(int argc, char** argv) {
                 apply_deadzone(st.lstick_y, cfg.stick_deadzone) != 0.0 ||
                 rsx != 0.0 || rsy != 0.0 ||
                 lsx != 0.0 || lsy != 0.0;
-            const bool rpad_motion = std::hypot(rpad.dx, rpad.dy) > 0.01;
-            const bool lpad_scroll_activity = scroll_ticks > 0 ||
-                std::abs(lpad.ang_vel) > 0.001 || std::abs(lpad.dx) > 0.01 || std::abs(lpad.dy) > 0.01;
+            // Trackpad motion/scroll is intentionally excluded so users can
+            // double-tap L1/R1 while positioning the cursor or scrolling.
+            // Button chords, trackpad clicks, and stick arrows still dirty taps.
             const bool other_input =
                 st.a || st.b || st.x || st.y ||
                 st.dpad_up || st.dpad_down || st.dpad_left || st.dpad_right ||
                 l2_pulled || r2_pulled || st.l3 || st.r3 || st.l4 || st.r4 || st.l5 || st.r5 ||
                 st.menu || st.options || st.quick_access ||
                 lpad_clicked || rpad_clicked || st.lpad_press || st.rpad_press ||
-                rpad_motion || lpad_scroll_activity || stick_deflected;
+                stick_deflected;
             const int64_t now_ms = boottime_ms();
             const bool l1_guard = cfg.bind.l1.kind == deckglide::ActionBinding::Kind::KEY &&
                                   cfg.bind.l1.code == KEY_LEFTCTRL;

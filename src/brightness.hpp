@@ -24,36 +24,65 @@ inline bool brightness_user_won(const std::optional<long long>& initial,
 }
 
 // Settle gate for Steam/Gaming Mode entry. Steam reapplies its own stored
-// brightness shortly after a Gamescope session (or the Steam client) starts;
-// from sysfs alone that automatic apply is indistinguishable from a deliberate
+// brightness shortly after the real Steam UI (steamwebhelper) starts; from
+// sysfs alone that automatic apply is indistinguishable from a deliberate
 // Quick Access brightness change, and adopting it overwrites the memorised
 // Desktop value (observed: literal 231940/600000, a Steam-side quantum, being
-// restored over the Desktop setting on every return from Game Mode). While
-// the gate is active (Steam paused/coexisting), changes observed during the
-// settle window are NOT adopted; at settle end the then-current panel value
-// is seeded as the baseline (without saving it), so only later deliberate
-// changes count as user-won. Times are caller-supplied monotonic ms.
+// restored over the Desktop setting on every return from Game Mode).
+//
+// While the gate is active (Steam paused/coexisting):
+// - If `ui_ready` is false (e.g. only gamescope-session or Steam's self-updater
+//   is running), adoption remains blocked and the 12s countdown waits until
+//   `update_ui_ready(true, now_ms)` observes steamwebhelper. That prevents a
+//   slow Steam update (>12s) from expiring the settle gate before Steam ever
+//   touches the backlight.
+// - Once `ui_ready` becomes true (including after a Steam restart/re-exec),
+//   the 12s countdown starts (or restarts) and any prior baseline is cleared.
+// - At settle end the then-current panel value is seeded as the baseline
+//   (without saving it), so only later deliberate changes count as user-won.
+// Times are caller-supplied monotonic ms.
 class BrightnessSettleGate {
 public:
     static constexpr long long kSettleMs = 12000;
 
-    void enter_pause(long long now_ms) {
+    void enter_pause(long long now_ms, bool ui_ready = true) {
         active_ = true;
-        entered_ms_ = now_ms;
+        ui_ready_ = ui_ready;
+        ui_ready_ms_ = ui_ready ? now_ms : 0;
         baseline_.reset();
     }
     void exit_pause() {
         active_ = false;
+        ui_ready_ = false;
+        ui_ready_ms_ = 0;
         baseline_.reset();
     }
+    // Update whether Steam's UI (steamwebhelper) is alive while paused.
+    // On false -> true, starts/restarts the settle window and clears baseline_.
+    // Returns true only on the transition that armed the countdown.
+    bool update_ui_ready(bool ui_ready, long long now_ms) {
+        if (!active_) return false;
+        const bool became_ready = ui_ready && !ui_ready_;
+        ui_ready_ = ui_ready;
+        if (became_ready) {
+            ui_ready_ms_ = now_ms;
+            baseline_.reset();
+            return true;
+        }
+        return false;
+    }
     bool active() const { return active_; }
+    bool ui_ready() const { return ui_ready_; }
     bool elapsed(long long now_ms) const {
-        return !active_ || now_ms - entered_ms_ >= kSettleMs;
+        if (!active_) return true;
+        if (!ui_ready_) return false;
+        return now_ms - ui_ready_ms_ >= kSettleMs;
     }
     // Seed the post-settle baseline from the current panel value. Returns
     // true only on the call that actually seeds (settle just ended).
     bool seed_baseline(long long now_ms, const std::optional<long long>& current) {
-        if (!active_ || baseline_ || !current || now_ms - entered_ms_ < kSettleMs)
+        if (!active_ || !ui_ready_ || baseline_ || !current ||
+            now_ms - ui_ready_ms_ < kSettleMs)
             return false;
         baseline_ = current;
         return true;
@@ -69,13 +98,14 @@ public:
     // Steam's own entry value never counts as a user change.
     bool adoptable(long long now_ms, const std::optional<long long>& current) const {
         if (!active_) return true;
-        if (now_ms - entered_ms_ < kSettleMs) return false;
+        if (!ui_ready_ || now_ms - ui_ready_ms_ < kSettleMs) return false;
         return brightness_user_won(baseline_, current);
     }
 
 private:
     bool active_ = false;
-    long long entered_ms_ = 0;
+    bool ui_ready_ = false;
+    long long ui_ready_ms_ = 0;
     std::optional<long long> baseline_;
 };
 

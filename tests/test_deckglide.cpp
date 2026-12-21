@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/brightness.hpp"
+#include "../src/steam_watch.hpp"
 #include "../src/double_tap.hpp"
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/cmd_queue.hpp"
@@ -955,8 +956,108 @@ void test_brightness_tracker() {
                   !gate.adoptable(t_settled + 11000, std::optional<long long>(231940)),
               "SettleGate: short-pause exit cannot claim the entry value");
         gate.exit_pause();
+
+        // Delayed Steam UI launch (e.g. Steam self-update taking 51s before
+        // steamwebhelper starts): gate stays blocked while ui_ready == false,
+        // then runs the full 12s countdown from when steamwebhelper appears so
+        // Steam's late brightness apply cannot expire past the gate.
+        {
+            write_file(state, "72001 600000\n");       // Desktop 12% saved
+            write_file(dev / "brightness", "72001\n"); // panel still at 12%
+            deckglide::BacklightTracker tu(root / "sys", state);
+            deckglide::BrightnessSettleGate g3;
+            const long long u0 = 200000;
+            g3.enter_pause(u0, false); // only steam updater / gamescope up
+            check(g3.active() && !g3.ui_ready(),
+                  "SettleGate: delayed UI starts inactive-countdown");
+            check(!g3.elapsed(u0 + 50000),
+                  "SettleGate: stays blocked past 12s while waiting for steamwebhelper");
+            check(!g3.seed_baseline(u0 + 50000, tu.read_current()),
+                  "SettleGate: never seeds baseline while waiting for steamwebhelper");
+            check(!g3.adoptable(u0 + 50000, std::optional<long long>(600000)),
+                  "SettleGate: never adopts while waiting for steamwebhelper");
+            check(!g3.update_ui_ready(false, u0 + 50000),
+                  "SettleGate: false->false does not arm countdown");
+            const long long t_ui = u0 + 51000;
+            check(g3.update_ui_ready(true, t_ui),
+                  "SettleGate: steamwebhelper appearance arms countdown");
+            check(!g3.update_ui_ready(true, t_ui + 5000),
+                  "SettleGate: true->true does not reset countdown");
+            write_file(dev / "brightness", "600000\n"); // Steam applies 100% after update
+            check(!g3.elapsed(t_ui + 5000) && !g3.adoptable(t_ui + 5000, tu.read_current()),
+                  "SettleGate: Steam 100% apply after update is blocked during settle");
+            check(g3.seed_baseline(t_ui + deckglide::BrightnessSettleGate::kSettleMs,
+                                   tu.read_current()),
+                  "SettleGate: seeds 100% at settle end after delayed UI");
+            g3.reseed_baseline(std::optional<long long>(72001));
+            const long long t_post = t_ui + deckglide::BrightnessSettleGate::kSettleMs + 1000;
+            check(!g3.adoptable(t_post, std::optional<long long>(72001)),
+                  "SettleGate: applied Desktop value is not treated as user change");
+            check(g3.adoptable(t_post, std::optional<long long>(300000)),
+                  "SettleGate: post-settle QAM drag is adoptable after delayed UI");
+            check(tu.load_saved() && tu.load_saved()->raw == 72001,
+                  "SettleGate: saved Desktop value preserved across Steam update");
+            // Steam restart mid-pause: true -> false -> true re-arms cleanly
+            check(!g3.update_ui_ready(false, t_post + 1000),
+                  "SettleGate: UI drop clears ui_ready without arming");
+            check(!g3.elapsed(t_post + 2000),
+                  "SettleGate: elapsed false while Steam UI restarting");
+            const long long t_re = t_post + 3000;
+            check(g3.update_ui_ready(true, t_re),
+                  "SettleGate: Steam UI restart re-arms settle window");
+            check(!g3.elapsed(t_re + 5000),
+                  "SettleGate: settle active again after Steam UI restart");
+            check(g3.seed_baseline(t_re + deckglide::BrightnessSettleGate::kSettleMs,
+                                   std::optional<long long>(600000)),
+                  "SettleGate: restart clears prior baseline so new settle seeds cleanly");
+            g3.exit_pause();
+            check(!g3.update_ui_ready(true, t_re + 20000),
+                  "SettleGate: update_ui_ready is a no-op while inactive");
+        }
     }
     std::filesystem::remove_all(root, ec);
+}
+
+void test_steam_watcher() {
+    const std::filesystem::path proc_root =
+        "/tmp/deckglide_test_proc_" + std::to_string(::getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(proc_root, ec);
+    auto set_proc = [&](int pid, const std::string& comm) {
+        std::filesystem::create_directories(proc_root / std::to_string(pid), ec);
+        std::ofstream(proc_root / std::to_string(pid) / "comm") << comm << "\n";
+    };
+    auto rm_proc = [&](int pid) {
+        std::filesystem::remove_all(proc_root / std::to_string(pid), ec);
+    };
+
+    deckglide::SteamWatcher w(proc_root);
+    std::filesystem::create_directories(proc_root, ec);
+    check(!w.is_running(), "SteamWatcher: empty proc -> not running");
+    check(!w.is_webhelper_running(), "SteamWatcher: empty proc -> no webhelper");
+
+    // Updater-only phase (matches Dec 21 Steam self-update)
+    set_proc(100, "steam");
+    deckglide::SteamWatcher w2(proc_root);
+    check(w2.is_running(), "SteamWatcher: updater steam comm -> running");
+    check(!w2.is_webhelper_running(), "SteamWatcher: updater steam comm -> no webhelper yet");
+
+    // Real Steam UI spawns multiple steamwebhelper processes (unthrottled)
+    set_proc(201, "steamwebhelper");
+    set_proc(202, "steamwebhelper");
+    check(w2.is_webhelper_running(), "SteamWatcher: steamwebhelper detected");
+
+    // Cached PID exits while sibling survives -> stays true
+    rm_proc(201);
+    rm_proc(202);
+    set_proc(203, "steamwebhelper");
+    check(w2.is_webhelper_running(), "SteamWatcher: surviving sibling keeps webhelper true");
+
+    // All webhelpers exit (restart/shutdown) -> false
+    rm_proc(203);
+    check(!w2.is_webhelper_running(), "SteamWatcher: all webhelpers gone -> false");
+
+    std::filesystem::remove_all(proc_root, ec);
 }
 
 void test_double_tap_detector() {
@@ -2128,6 +2229,7 @@ int main() {
     test_word_delete_and_config();
     test_regression_fixes();
     test_brightness_tracker();
+    test_steam_watcher();
     test_double_tap_detector();
     test_hold_both_detector();
     test_config_hardening();

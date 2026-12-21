@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/brightness.hpp"
+#include "../src/steam_watch.hpp"
 #include "../src/double_tap.hpp"
 #include "../src/pad_tracker.hpp"
 #include "../src/osk/cmd_queue.hpp"
@@ -174,7 +175,7 @@ void test_typed_history_and_smart_bar() {
     TypedHistory empty_h;
     LastCommit no_commit;
     auto empty_bar = compute_smart_bar(empty_h, {}, no_commit);
-    check(empty_bar.size() == 1 && empty_bar[0].action == BarAction::WORD_DELETE && empty_bar[0].label == "word",
+    check(empty_bar.size() == 1 && empty_bar[0].action == BarAction::WORD_DELETE && empty_bar[0].label == "del word",
           "SmartBar: persistent word-delete pill present even with empty history");
 
     // SmartBar: ranking order correction-undo > undo-commit > delete-word (trailing, pinned right)
@@ -191,7 +192,7 @@ void test_typed_history_and_smart_bar() {
           "SmartBar: rank 1 action is correction-undo");
     check(items[3].kind == BarKind::ACTION && items[3].action == BarAction::UNDO_COMMIT && items[3].label == "undo",
           "SmartBar: rank 2 action is undo-commit");
-    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::WORD_DELETE && items[4].label == "word",
+    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::WORD_DELETE && items[4].label == "del word",
           "SmartBar: delete-word pill trails (pinned right, beside Backspace)");
 
     auto rects = compute_bar_rects(items, 1280);
@@ -230,16 +231,73 @@ void test_typed_history_and_smart_bar() {
     check(actions_in_right, "SmartBar split: all ACTION pills stay inside right panel");
     check(rects[0].y + rects[0].h + 6.0 < gy, "SmartBar: pill hit area ends above number row (grid_y)");
 
-    // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key.
+    // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key (PgDn on Full v5).
     {
         PanelRect lp2{}, rp2{};
         double gx2 = 0, gy2 = 0, gw2 = 0, gh2 = 0;
         auto lrects = compute_layout(1280, 360, false, lp2, rp2, gx2, gy2, gw2, gh2);
         const double ymid = lrects[0].y + lrects[0].h * 0.5;
-        check(hit_test(lrects, gx2 + gw2, ymid) == 11,
-              "HitTest: exact right grid edge hits last key in row");
+        const int edge_idx = hit_test(lrects, gx2 + gw2, ymid);
+        check(edge_idx >= 0 && lrects[edge_idx].def && lrects[edge_idx].def->code == KEY_PAGEDOWN,
+              "HitTest: exact right grid edge hits last key in row (PgDn)");
         check(hit_test(lrects, gx2 + gw2 + 5.0, ymid) == -1,
               "HitTest: beyond right edge (outside tolerance) misses");
+
+        // Verify v5 Full asymmetric rails, ANSI uniform pitch, arrows, TKL nav cluster, Super, Close, and Macro slots
+        double q_w = 0, a_w = 0, z_w = 0, left_arrow_w = 0, pgup_w = 0, home_w = 0;
+        bool has_home = false, has_end = false, has_del = false, has_pgup = false, has_pgdn = false, has_super = false;
+        int close_row = -1, bksp_row = -1;
+        int macro_count = 0;
+        for (const auto& kr : lrects) {
+            if (!kr.def) continue;
+            if (kr.def->code == KEY_Q) q_w = kr.w;
+            if (kr.def->code == KEY_A) a_w = kr.w;
+            if (kr.def->code == KEY_Z) z_w = kr.w;
+            if (kr.def->code == KEY_LEFT) left_arrow_w = kr.w;
+            if (kr.def->code == KEY_PAGEUP) { has_pgup = true; pgup_w = kr.w; }
+            if (kr.def->code == KEY_PAGEDOWN) has_pgdn = true;
+            if (kr.def->code == KEY_HOME) { has_home = true; home_w = kr.w; }
+            if (kr.def->code == KEY_END) has_end = true;
+            if (kr.def->code == KEY_DELETE) has_del = true;
+            if (kr.def->code == KEY_BACKSPACE) bksp_row = kr.row;
+            if (kr.def->special == SpecialKey::SUPER) has_super = true;
+            if (kr.def->special == SpecialKey::CLOSE) close_row = kr.row;
+            if (kr.def->special == SpecialKey::MACRO_1 ||
+                kr.def->special == SpecialKey::MACRO_2 ||
+                kr.def->special == SpecialKey::MACRO_3) ++macro_count;
+        }
+        check(std::abs(q_w - a_w) < 0.05 && std::abs(a_w - z_w) < 0.05 && q_w > 65.0 && q_w < 68.0,
+              "FullV5: uniform ANSI 1u key width across q/a/z rows (~66.7px)");
+        check(left_arrow_w >= 46.5, "FullV5: right-rail arrow width widened to >= 46.5px");
+        check(has_pgup && has_pgdn && std::abs(pgup_w - home_w) < 0.05 &&
+              has_home && has_end && has_del && has_super && close_row == 4 && bksp_row == 0 && macro_count == 3,
+              "FullV5: PgUp/PgDn match Home/End on nav rail; Super + Close sit on Row 4 away from Bksp");
+        auto slots = parse_macro_slots("copy, refresh, bogus");
+        check(slots[0] == "copy" && slots[1] == "refresh" && slots[2] == "copy",
+              "FullV5: parse_macro_slots trims whitespace and falls back cleanly");
+
+        // Verify persist_config_key replaces key even if placed outside [General]
+        const std::filesystem::path pcfg =
+            "/tmp/deckglide_persist_test_" + std::to_string(::getpid()) + ".ini";
+        {
+            std::ofstream out(pcfg);
+            out << "[General]\nosk_height = 360\n[Bindings]\nosk_macros = copy,undo,paste\n";
+        }
+        check(deckglide::persist_config_key(pcfg, "osk_macros", "copy,sel_all,paste"),
+              "PersistConfig: updates existing key atomically");
+        check(deckglide::load_config(pcfg).osk_macros == "copy,sel_all,paste",
+              "PersistConfig: updated key outside [General] wins on reload");
+        check(deckglide::load_config(pcfg).osk_height == 360,
+              "PersistConfig: preserves unrelated keys");
+        std::error_code ec_rm;
+        std::filesystem::remove(pcfg, ec_rm);
+
+        // Verify KEY_ESC clears TypedHistory
+        TypedHistory eh;
+        eh.push_char('h');
+        eh.push_char('i');
+        eh.record_key(KEY_ESC, false);
+        check(eh.empty(), "TypedHistory: KEY_ESC clears typed history");
     }
 }
 
@@ -519,6 +577,57 @@ void test_auto_correct_and_keep() {
     auto items = compute_smart_bar(h, {}, LastCommit{}, cu);
     check(!items.empty() && items[0].action == BarAction::KEEP_ORIGINAL && items[0].label == "keep teh",
           "AutoCorrect: SmartBar surfaces 'keep teh' first");
+
+    // Contraction expansion + standalone "i" -> "I" + user-learned override
+    GlideEngine eng_c;
+    eng_c.load_words({"dont", "cant", "im", "the", "happy", "move", "use", "help", "create", "fear"});
+    check(eng_c.auto_correct("dont") == "don't", "AutoCorrect: 'dont' -> \"don't\"");
+    check(eng_c.auto_correct("cant") == "can't", "AutoCorrect: 'cant' -> \"can't\"");
+    check(eng_c.auto_correct("im") == "I'm", "AutoCorrect: 'im' -> \"I'm\"");
+    check(eng_c.auto_correct("i") == "I", "AutoCorrect: standalone 'i' -> \"I\"");
+    check(eng_c.learn_word("dont"), "AutoCorrect: learn_word('dont') accepts new word");
+    check(eng_c.auto_correct("dont").empty(), "AutoCorrect: learned word overrides contraction");
+
+    // Extended suffix stems in contains()
+    check(eng_c.contains("happiness"), "Contains: -ness suffix (happiness->happy)");
+    check(eng_c.contains("movement"), "Contains: -ment suffix (movement->move)");
+    check(eng_c.contains("usable"), "Contains: -able suffix (usable->use)");
+    check(eng_c.contains("helpful"), "Contains: -ful suffix (helpful->help)");
+    check(eng_c.contains("creation"), "Contains: -tion suffix (creation->create)");
+    check(eng_c.contains("fearless"), "Contains: -less suffix (fearless->fear)");
+
+    // Shell / path / URL suppression
+    check(GlideEngine::should_suppress_autocorrect("/usr/bin/gti"), "Suppress: path component");
+    check(GlideEngine::should_suppress_autocorrect("ls --hel"), "Suppress: CLI flag");
+    check(GlideEngine::should_suppress_autocorrect("sudo sytemctl"), "Suppress: shell command arg");
+    check(GlideEngine::should_suppress_autocorrect("https://exmple"), "Suppress: URL");
+    check(!GlideEngine::should_suppress_autocorrect("hello teh"), "Suppress: normal prose allowed");
+
+    // Bigram next-word suggestions
+    auto b_thank = GlideEngine::next_word_suggestions("thank", 3);
+    check(b_thank.size() == 1 && b_thank[0] == "you", "Bigram: 'thank' -> {'you'}");
+    auto b_going = GlideEngine::next_word_suggestions("going", 3);
+    check(b_going.size() == 3 && b_going[0] == "to", "Bigram: 'going' -> starts with 'to'");
+    check(GlideEngine::next_word_suggestions("zzzzz", 3).empty(), "Bigram: unknown -> empty");
+
+    // Pinned left macro pills + centered suggestions + pinned right word-delete
+    {
+        std::vector<BarItem> pinned = {
+            {BarKind::ACTION, BarAction::MACRO_CTRL_C, "Ctrl+C", {}},
+            {BarKind::ACTION, BarAction::MACRO_CTRL_R, "Ctrl+R", {}},
+            {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",  {}},
+            {BarKind::WORD,   BarAction::NONE,         "hello",  "hello"},
+            {BarKind::WORD,   BarAction::NONE,         "help",   "help"},
+            {BarKind::ACTION, BarAction::WORD_DELETE,  "word",   {}},
+        };
+        auto pr = compute_bar_rects(pinned, 1280, false, 0, 0, 0, 0, 360, true);
+        check(pr[0].x == 14.0 && pr[1].x > pr[0].x && pr[2].x > pr[1].x,
+              "SmartBar: pinned macros sit left-to-right at left edge");
+        check(pr[3].x > pr[2].x + pr[2].w && pr[4].x + pr[4].w < pr[5].x,
+              "SmartBar: word suggestions stay centered between left and right pins");
+        check(std::abs((pr[5].x + pr[5].w) - (1280.0 - 14.0)) < 0.5,
+              "SmartBar: WORD_DELETE stays pinned to right edge");
+    }
 }
 
 
@@ -575,12 +684,12 @@ void test_word_delete_and_config() {
     // can delete externally inserted (dictated/pasted) text too.
     TypedHistory h;
     auto empty_items = compute_smart_bar(h, {}, LastCommit{});
-    check(empty_items.size() == 1 && empty_items[0].action == BarAction::WORD_DELETE && empty_items[0].label == "word",
+    check(empty_items.size() == 1 && empty_items[0].action == BarAction::WORD_DELETE && empty_items[0].label == "del word",
           "WordDelete: shown even when history is empty (dictation-safe)");
 
     for (char c : std::string("hello world ")) h.push_char(c);
     auto items = compute_smart_bar(h, {}, LastCommit{});
-    check(items.size() == 1 && items[0].action == BarAction::WORD_DELETE && items[0].label == "word",
+    check(items.size() == 1 && items[0].action == BarAction::WORD_DELETE && items[0].label == "del word",
           "WordDelete: shown when history is non-empty");
     h.pop_word();
     check(h.view() == "hello ", "WordDelete: pop_word trims trailing spaces and last word");
@@ -955,8 +1064,108 @@ void test_brightness_tracker() {
                   !gate.adoptable(t_settled + 11000, std::optional<long long>(231940)),
               "SettleGate: short-pause exit cannot claim the entry value");
         gate.exit_pause();
+
+        // Delayed Steam UI launch (e.g. Steam self-update taking 51s before
+        // steamwebhelper starts): gate stays blocked while ui_ready == false,
+        // then runs the full 12s countdown from when steamwebhelper appears so
+        // Steam's late brightness apply cannot expire past the gate.
+        {
+            write_file(state, "72001 600000\n");       // Desktop 12% saved
+            write_file(dev / "brightness", "72001\n"); // panel still at 12%
+            deckglide::BacklightTracker tu(root / "sys", state);
+            deckglide::BrightnessSettleGate g3;
+            const long long u0 = 200000;
+            g3.enter_pause(u0, false); // only steam updater / gamescope up
+            check(g3.active() && !g3.ui_ready(),
+                  "SettleGate: delayed UI starts inactive-countdown");
+            check(!g3.elapsed(u0 + 50000),
+                  "SettleGate: stays blocked past 12s while waiting for steamwebhelper");
+            check(!g3.seed_baseline(u0 + 50000, tu.read_current()),
+                  "SettleGate: never seeds baseline while waiting for steamwebhelper");
+            check(!g3.adoptable(u0 + 50000, std::optional<long long>(600000)),
+                  "SettleGate: never adopts while waiting for steamwebhelper");
+            check(!g3.update_ui_ready(false, u0 + 50000),
+                  "SettleGate: false->false does not arm countdown");
+            const long long t_ui = u0 + 51000;
+            check(g3.update_ui_ready(true, t_ui),
+                  "SettleGate: steamwebhelper appearance arms countdown");
+            check(!g3.update_ui_ready(true, t_ui + 5000),
+                  "SettleGate: true->true does not reset countdown");
+            write_file(dev / "brightness", "600000\n"); // Steam applies 100% after update
+            check(!g3.elapsed(t_ui + 5000) && !g3.adoptable(t_ui + 5000, tu.read_current()),
+                  "SettleGate: Steam 100% apply after update is blocked during settle");
+            check(g3.seed_baseline(t_ui + deckglide::BrightnessSettleGate::kSettleMs,
+                                   tu.read_current()),
+                  "SettleGate: seeds 100% at settle end after delayed UI");
+            g3.reseed_baseline(std::optional<long long>(72001));
+            const long long t_post = t_ui + deckglide::BrightnessSettleGate::kSettleMs + 1000;
+            check(!g3.adoptable(t_post, std::optional<long long>(72001)),
+                  "SettleGate: applied Desktop value is not treated as user change");
+            check(g3.adoptable(t_post, std::optional<long long>(300000)),
+                  "SettleGate: post-settle QAM drag is adoptable after delayed UI");
+            check(tu.load_saved() && tu.load_saved()->raw == 72001,
+                  "SettleGate: saved Desktop value preserved across Steam update");
+            // Steam restart mid-pause: true -> false -> true re-arms cleanly
+            check(!g3.update_ui_ready(false, t_post + 1000),
+                  "SettleGate: UI drop clears ui_ready without arming");
+            check(!g3.elapsed(t_post + 2000),
+                  "SettleGate: elapsed false while Steam UI restarting");
+            const long long t_re = t_post + 3000;
+            check(g3.update_ui_ready(true, t_re),
+                  "SettleGate: Steam UI restart re-arms settle window");
+            check(!g3.elapsed(t_re + 5000),
+                  "SettleGate: settle active again after Steam UI restart");
+            check(g3.seed_baseline(t_re + deckglide::BrightnessSettleGate::kSettleMs,
+                                   std::optional<long long>(600000)),
+                  "SettleGate: restart clears prior baseline so new settle seeds cleanly");
+            g3.exit_pause();
+            check(!g3.update_ui_ready(true, t_re + 20000),
+                  "SettleGate: update_ui_ready is a no-op while inactive");
+        }
     }
     std::filesystem::remove_all(root, ec);
+}
+
+void test_steam_watcher() {
+    const std::filesystem::path proc_root =
+        "/tmp/deckglide_test_proc_" + std::to_string(::getpid());
+    std::error_code ec;
+    std::filesystem::remove_all(proc_root, ec);
+    auto set_proc = [&](int pid, const std::string& comm) {
+        std::filesystem::create_directories(proc_root / std::to_string(pid), ec);
+        std::ofstream(proc_root / std::to_string(pid) / "comm") << comm << "\n";
+    };
+    auto rm_proc = [&](int pid) {
+        std::filesystem::remove_all(proc_root / std::to_string(pid), ec);
+    };
+
+    deckglide::SteamWatcher w(proc_root);
+    std::filesystem::create_directories(proc_root, ec);
+    check(!w.is_running(), "SteamWatcher: empty proc -> not running");
+    check(!w.is_webhelper_running(), "SteamWatcher: empty proc -> no webhelper");
+
+    // Updater-only phase (matches Dec 21 Steam self-update)
+    set_proc(100, "steam");
+    deckglide::SteamWatcher w2(proc_root);
+    check(w2.is_running(), "SteamWatcher: updater steam comm -> running");
+    check(!w2.is_webhelper_running(), "SteamWatcher: updater steam comm -> no webhelper yet");
+
+    // Real Steam UI spawns multiple steamwebhelper processes (unthrottled)
+    set_proc(201, "steamwebhelper");
+    set_proc(202, "steamwebhelper");
+    check(w2.is_webhelper_running(), "SteamWatcher: steamwebhelper detected");
+
+    // Cached PID exits while sibling survives -> stays true
+    rm_proc(201);
+    rm_proc(202);
+    set_proc(203, "steamwebhelper");
+    check(w2.is_webhelper_running(), "SteamWatcher: surviving sibling keeps webhelper true");
+
+    // All webhelpers exit (restart/shutdown) -> false
+    rm_proc(203);
+    check(!w2.is_webhelper_running(), "SteamWatcher: all webhelpers gone -> false");
+
+    std::filesystem::remove_all(proc_root, ec);
 }
 
 void test_double_tap_detector() {
@@ -1356,18 +1565,29 @@ void test_config_hardening() {
         auto ch2 = deckglide::load_config(tmp_cfg, &prevh);
         check(ch2.osk_one_hand == "right", "CfgHard: invalid osk_one_hand retains previous");
     }
-    // One-hand panel geometry: narrow layout keeps every key inside the panel.
+    // One-hand panel geometry: narrow v5 layout keeps every key inside the panel
+    // and mirrors the Macro Rail to the inner edge when Left-docked.
     {
         deckglide::osk::PanelRect lp3{}, rp3{};
         double gx3 = 0, gy3 = 0, gw3 = 0, gh3 = 0;
-        auto prects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3);
+        auto prects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3, false);
         bool inside = !prects.empty();
         for (const auto& r : prects) {
             if (r.x < gx3 || r.y < gy3 || r.x + r.w > gx3 + gw3 + 1.0 || r.y + r.h > gy3 + gh3 + 1.0) inside = false;
         }
         check(inside, "OneHand: all keys inside 640x360 panel grid");
         const double ymid = prects[0].y + prects[0].h * 0.5;
-        check(deckglide::osk::hit_test(prects, gx3 + gw3, ymid) == 11, "OneHand: right edge of panel hits last key");
+        const int edge_idx = deckglide::osk::hit_test(prects, gx3 + gw3, ymid);
+        check(edge_idx >= 0 && prects[edge_idx].def && prects[edge_idx].def->code == KEY_BACKSPACE,
+              "OneHand: right edge of right-docked panel hits Bksp");
+
+        auto lrects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3, true);
+        const int ledge_idx = deckglide::osk::hit_test(lrects, gx3 + gw3, ymid);
+        check(ledge_idx >= 0 && lrects[ledge_idx].def && lrects[ledge_idx].def->code == KEY_ESC,
+              "OneHand: left-docked panel mirrors Macro Rail (Esc) to inner right edge");
+        double q_w = 0;
+        for (const auto& r : prects) if (r.def && r.def->code == KEY_Q) q_w = r.w;
+        check(q_w >= 48.0, "OneHand: 10-col QWERTY keys are >= 48px wide");
     }
 
     // Config version / migration: absent version loads as-is (no auto-edit).
@@ -1513,7 +1733,9 @@ void test_pr1_mmap_dictionary_zero_anon() {
     GlideEngine eng;
     check(eng.mmap_dictionary_file(tmp_bin), "PR1: mmap_dictionary_file maps words.bin");
     check(eng.is_mmapped(), "PR1: GlideEngine reports is_mmapped() == true");
-    check(eng.word_count() == 9963, "PR1: mapped dictionary contains the documented 9963 words");
+    check(eng.word_count() >= 10200, "PR1: mapped dictionary contains expanded wordlist (>=10200 words)");
+    check(eng.contains("systemd") && eng.contains("steamos") && eng.contains("deckglide"),
+          "PR1: expanded dictionary includes Linux/SteamOS terms");
     check(eng.contains("keyboard") && eng.contains("steam") && !eng.contains("kyeboard"),
           "PR1: O(log N) binary search contains() works on mmapped arena");
     check(eng.auto_correct("kyeboard") == "keyboard",
@@ -2128,6 +2350,7 @@ int main() {
     test_word_delete_and_config();
     test_regression_fixes();
     test_brightness_tracker();
+    test_steam_watcher();
     test_double_tap_detector();
     test_hold_both_detector();
     test_config_hardening();

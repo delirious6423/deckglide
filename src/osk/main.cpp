@@ -88,6 +88,7 @@ struct ShmBuffer {
     int        prev_lbar   = -1,    prev_rbar = -1;
     int        prev_focus  = -1,    prev_flash = -1;
     bool       had_glide   = false;
+    DamageBox  prev_glide_dmg{};
 
     void destroy() {
         if (buffer) { wl_buffer_destroy(buffer); buffer = nullptr; }
@@ -208,11 +209,37 @@ struct OskApp {
     std::vector<std::string> suggestions;
     size_t last_glide_chars = 0; // Length of last committed word + space (for suggestion replacement)
     bool   suggestions_from_prefix = false;
+    bool   suggestions_from_preview = false;
+    int64_t last_glide_preview_ms = -1;
     deckglide::osk::TypedHistory history;
     deckglide::osk::LastCommit last_commit;
     deckglide::osk::CorrectionUndo correction_undo;
     std::vector<deckglide::osk::BarItem> bar_items;
     std::vector<deckglide::osk::BarRect> bar_rects;
+
+    enum class BarMode : uint8_t { Normal, LayoutStrip, MacroPicker };
+    BarMode bar_mode = BarMode::Normal;
+    std::array<std::string, 3> macro_ids = {"copy", "sel_all", "paste"};
+    int macro_picker_slot = -1;
+    static constexpr int64_t kMacroHoldMs = 420;
+    int64_t macro_hold_since_ms = -1;
+    int macro_hold_slot = -1;
+    bool macro_hold_fired = false;
+
+    static int macro_slot_of(deckglide::osk::SpecialKey sp) {
+        if (sp == deckglide::osk::SpecialKey::MACRO_1) return 0;
+        if (sp == deckglide::osk::SpecialKey::MACRO_2) return 1;
+        if (sp == deckglide::osk::SpecialKey::MACRO_3) return 2;
+        return -1;
+    }
+
+    bool using_v5_rails() const { return !effective_split(); }
+    void layout_btn_geom(double& x, double& w) const {
+        if (width >= 920) { x = 12.0; w = 104.0; return; }
+        const bool rail_on_right = (one_hand == OneHandSide::Left);
+        w = 76.0;
+        x = rail_on_right ? (static_cast<double>(width) - 10.0 - w) : 10.0;
+    }
 
     // Layout & keyboard state
     std::vector<deckglide::osk::KeyRect> keys;
@@ -370,6 +397,12 @@ struct OskApp {
         glide_source = GlideSource::NONE;
         glide_len = 0.0;
         glide_last_key = -1;
+        last_glide_preview_ms = -1;
+        if (suggestions_from_preview) {
+            suggestions.clear();
+            suggestions_from_preview = false;
+            refresh_smart_bar();
+        }
         glide_trail.clear();
         apply_surface_mode();
         rebuild_layout();
@@ -406,6 +439,11 @@ struct OskApp {
         if (c.double_space_period != prev.double_space_period) double_space_period = c.double_space_period;
         if (c.double_space_ms != prev.double_space_ms) double_space_ms = c.double_space_ms;
         if (c.auto_correct != prev.auto_correct) auto_correct = c.auto_correct;
+        if (c.osk_macros != prev.osk_macros) {
+            macro_ids = deckglide::osk::parse_macro_slots(c.osk_macros);
+            ++plate_gen;
+            needs_redraw = true;
+        }
         return geom;
     }
 
@@ -488,16 +526,75 @@ struct OskApp {
     }
 
     void refresh_smart_bar() {
+        const bool pin_layout = using_v5_rails();
+        double lx = 0.0, lw = 0.0;
+        if (pin_layout) layout_btn_geom(lx, lw);
+
+        if (bar_mode == BarMode::LayoutStrip) {
+            bar_items.clear();
+            bar_items.reserve(9);
+            if (pin_layout)
+                bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::OPEN_LAYOUT, "Layout", {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_FULL,     "Full",     {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_SPLIT,    "Split",    {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_1H_LEFT,  "1H Left",  {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_1H_RIGHT, "1H Right", {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_MOVE,     top_anchored ? "Bottom" : "Top", {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::TOGGLE_GHOST,    "Ghost",    {}});
+            if (one_hand_active())
+                bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_CLOSE, "Close", {}});
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_DONE,     "Done",     {}});
+            bar_rects = deckglide::osk::compute_bar_rects(
+                bar_items, width, false, 0, 0, 0, 0, height, false, pin_layout, lx, lw);
+            ++plate_gen;
+            update_input_region();
+            needs_redraw = true;
+            return;
+        }
+
+        if (bar_mode == BarMode::MacroPicker) {
+            bar_items.clear();
+            bar_items.reserve(10);
+            if (pin_layout)
+                bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::OPEN_LAYOUT, "Layout", {}});
+            for (const auto& m : deckglide::osk::macro_catalog()) {
+                bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::MACRO_PICK, m.label, m.id});
+            }
+            bar_items.push_back({deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::LAYOUT_DONE, "Done", {}});
+            bar_rects = deckglide::osk::compute_bar_rects(
+                bar_items, width, false, 0, 0, 0, 0, height, false, pin_layout, lx, lw);
+            ++plate_gen;
+            update_input_region();
+            needs_redraw = true;
+            return;
+        }
+
         bar_items = deckglide::osk::compute_smart_bar(shadow_history(), suggestions, last_commit, correction_undo);
         // compute_smart_bar always yields at least the persistent WORD_DELETE
-        // pill; a lone "word" means no typing context, so fall back to the idle
-        // macro bar (which leads with the same red WORD_DELETE pill).
+        // pill; a lone "del word" means no typing context, so fall back to the
+        // idle quick bar. In v5 side-rail modes the Left Macro Rail already
+        // holds Copy / Sel All / Paste, so the idle bar omits duplicates.
         if (bar_items.size() == 1 && bar_items[0].action == deckglide::osk::BarAction::WORD_DELETE) {
-            bar_items = deckglide::osk::compute_idle_macro_bar();
+            if (pin_layout) {
+                bar_items = {
+                    {deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::MACRO_TAB,    "Tab",      {}},
+                    {deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::MACRO_SLASH,  "/",        {}},
+                    {deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::MACRO_TILDE,  "~",        {}},
+                    {deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::TOGGLE_GHOST, "Ghost",    {}},
+                    {deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::WORD_DELETE,  "del word", {}},
+                };
+            } else {
+                bar_items = deckglide::osk::compute_idle_macro_bar();
+            }
+        }
+        if (pin_layout) {
+            bar_items.insert(bar_items.begin(),
+                {deckglide::osk::BarKind::ACTION, deckglide::osk::BarAction::OPEN_LAYOUT, "Layout", {}});
         }
         bar_rects = deckglide::osk::compute_bar_rects(
             bar_items, width, effective_split(),
-            left_panel.x, left_panel.w, right_panel.x, right_panel.w, height);
+            left_panel.x, left_panel.w, right_panel.x, right_panel.w, height, false,
+            pin_layout, lx, lw);
         ++plate_gen;
         update_input_region();
         needs_redraw = true;
@@ -529,8 +626,9 @@ struct OskApp {
     }
 
     void rebuild_layout() {
+        const bool rail_on_right = (one_hand == OneHandSide::Left);
         keys = deckglide::osk::compute_layout(width, height, effective_split(), left_panel, right_panel,
-                                              grid_x, grid_y, grid_w, grid_h);
+                                              grid_x, grid_y, grid_w, grid_h, rail_on_right);
         bksp_key_idx = -1;
         for (int i = 0; i < static_cast<int>(keys.size()); ++i) {
             if (keys[i].def && keys[i].def->code == KEY_BACKSPACE &&
@@ -670,6 +768,8 @@ struct OskApp {
                 if (aborted) { cmd_drop_happened_ = false; refresh_smart_bar(); return; }
                 const std::string orig = correction_undo.original;
                 correction_undo = {};
+                // Auto-learn kept word so future sessions don't re-correct it.
+                glide_engine.learn_word(orig, deckglide::osk::GlideEngine::default_user_words_path());
                 ext_capslock = deckglide::osk::read_system_capslock_led();
                 consume_all_latches();
                 type_word(orig, false, false);
@@ -701,17 +801,79 @@ struct OskApp {
             suggestions_from_prefix = false;
             update_prefix_suggestions();
         } else if (item.kind == deckglide::osk::BarKind::ACTION) {
-            if (item.action != deckglide::osk::BarAction::MACRO_PASTE &&
-                item.action != deckglide::osk::BarAction::TOGGLE_GHOST)
-                consume_all_latches();
             switch (item.action) {
+                case deckglide::osk::BarAction::OPEN_LAYOUT:
+                    bar_mode = (bar_mode == BarMode::LayoutStrip) ? BarMode::Normal : BarMode::LayoutStrip;
+                    macro_picker_slot = -1;
+                    refresh_smart_bar();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_DONE:
+                    bar_mode = BarMode::Normal;
+                    macro_picker_slot = -1;
+                    refresh_smart_bar();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_FULL:
+                    bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
+                    one_hand = OneHandSide::Off;
+                    split_mode = false;
+                    apply_surface_mode();
+                    rebuild_layout();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_SPLIT:
+                    bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
+                    one_hand = OneHandSide::Off;
+                    split_mode = true;
+                    apply_surface_mode();
+                    rebuild_layout();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_1H_LEFT:
+                    bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
+                    split_mode = false;
+                    one_hand = OneHandSide::Left;
+                    apply_surface_mode();
+                    rebuild_layout();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_1H_RIGHT:
+                    bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
+                    split_mode = false;
+                    one_hand = OneHandSide::Right;
+                    apply_surface_mode();
+                    rebuild_layout();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_MOVE:
+                    toggle_anchor();
+                    refresh_smart_bar();
+                    return;
+                case deckglide::osk::BarAction::LAYOUT_CLOSE:
+                    std::cerr << "[deckglide-osk] closing: Layout strip Close\n";
+                    g_running = false;
+                    return;
+                case deckglide::osk::BarAction::MACRO_PICK:
+                    if (macro_picker_slot >= 0 && macro_picker_slot < 3 && !item.payload.empty()) {
+                        const auto& m = deckglide::osk::find_macro_by_id(item.payload);
+                        macro_ids[static_cast<size_t>(macro_picker_slot)] = m.id;
+                        deckglide::persist_config_key(
+                            deckglide::default_config_path(), "osk_macros",
+                            deckglide::osk::join_macro_slots(macro_ids));
+                    }
+                    bar_mode = BarMode::Normal;
+                    macro_picker_slot = -1;
+                    refresh_smart_bar();
+                    return;
                 case deckglide::osk::BarAction::MACRO_TAB:
+                    consume_all_latches();
                     send_key_flags(KEY_TAB, 0);
                     break;
                 case deckglide::osk::BarAction::MACRO_CTRL_C:
+                    consume_all_latches();
                     send_key_flags(KEY_C, deckglide::OSK_MOD_CTRL);
                     break;
                 case deckglide::osk::BarAction::MACRO_CTRL_R:
+                    consume_all_latches();
                     send_key_flags(KEY_R, deckglide::OSK_MOD_CTRL);
                     break;
                 case deckglide::osk::BarAction::MACRO_PASTE:
@@ -726,9 +888,11 @@ struct OskApp {
                     shift_mod.on_key_emitted();
                     break;
                 case deckglide::osk::BarAction::MACRO_SLASH:
+                    consume_all_latches();
                     send_key(KEY_SLASH, false);
                     break;
                 case deckglide::osk::BarAction::MACRO_TILDE:
+                    consume_all_latches();
                     send_key(KEY_GRAVE, true);
                     break;
                 case deckglide::osk::BarAction::TOGGLE_GHOST:
@@ -757,6 +921,9 @@ struct OskApp {
         touch_bs_fired = false;
         touch_word_repeater.reset();
         touch_word_fired = false;
+        macro_hold_since_ms = -1;
+        macro_hold_slot = -1;
+        macro_hold_fired = false;
         return true;
     }
 
@@ -782,7 +949,22 @@ struct OskApp {
                 if (glide_len >= 28.0) send_haptic(haptic_pad, 150);
                 glide_last_key = hit;
             }
-            if (glide_len >= 28.0) needs_redraw = true;
+            if (glide_len >= 28.0) {
+                needs_redraw = true;
+                // Live glide preview: show top candidates while dragging (throttled ~70ms).
+                const int64_t pnow = now_ms_of(Clock::now());
+                if (last_glide_preview_ms < 0 || pnow - last_glide_preview_ms >= 70) {
+                    last_glide_preview_ms = pnow;
+                    auto preview = glide_engine.match(glide_trail, 3);
+                    if (!preview.empty() && preview != suggestions) {
+                        suggestions = std::move(preview);
+                        suggestions_from_prefix = false;
+                        suggestions_from_preview = true;
+                        last_glide_chars = 0;
+                        refresh_smart_bar();
+                    }
+                }
+            }
         }
     }
 
@@ -793,6 +975,12 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
+        last_glide_preview_ms = -1;
+        if (suggestions_from_preview) {
+            suggestions.clear();
+            suggestions_from_preview = false;
+            refresh_smart_bar();
+        }
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
@@ -823,9 +1011,11 @@ struct OskApp {
                 activate_bar_item(bar_idx, haptic_pad, emit_haptic);
             } else if (bar_idx < 0) {
                 int hit = deckglide::osk::resolve_key_hover(keys, x, y, -1, grid_y, 0.0);
-                if (hit >= 0 && !(hit == bksp_key_idx && touch_bs_fired)) {
-                    // Bksp hold-repeats already deleted during this hold;
-                    // firing the release tap too would over-delete by one.
+                const bool macro_long_fired = macro_hold_fired && hit >= 0 && keys[hit].def &&
+                    macro_slot_of(keys[hit].def->special) == macro_hold_slot;
+                if (hit >= 0 && !(hit == bksp_key_idx && touch_bs_fired) && !macro_long_fired) {
+                    // Bksp hold-repeats / macro long-press picker already fired;
+                    // firing the release tap too would over-delete or send the old macro.
                     trigger_key(hit, haptic_pad, emit_haptic);
                 }
             }
@@ -833,7 +1023,13 @@ struct OskApp {
             flush_cmd_queue(0); // drop stale entries before cap/shadow decisions
             // Glide swipe: match top candidate words
             auto matches = glide_engine.match(glide_trail, 3);
+            last_glide_preview_ms = -1;
             if (!matches.empty()) {
+                suggestions_from_preview = false;
+                if (bar_mode != BarMode::Normal) {
+                    bar_mode = BarMode::Normal;
+                    macro_picker_slot = -1;
+                }
                 correction_undo = {};
                 cmd_drop_happened_ = false;
                 suggestions_from_prefix = false;
@@ -855,12 +1051,50 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
+        last_glide_preview_ms = -1;
+        if (suggestions_from_preview) {
+            suggestions.clear();
+            suggestions_from_preview = false;
+            refresh_smart_bar();
+        }
         touch_bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_bs_since_ms = -1;
         touch_bs_fired = false;
         touch_word_repeater.reset();
         touch_word_fired = false;
+        macro_hold_since_ms = -1;
+        macro_hold_slot = -1;
+        macro_hold_fired = false;
         refresh_smart_bar();
+    }
+
+    // Main-loop tick for long-pressing a left/inner-rail macro key (420ms)
+    // to open the inline SmartBar MacroPicker for that slot.
+    void tick_touch_macro_hold() {
+        int slot = -1;
+        if (glide_active && glide_len < 28.0 && glide_last_key >= 0 &&
+            glide_last_key < static_cast<int>(keys.size()) && keys[glide_last_key].def) {
+            slot = macro_slot_of(keys[glide_last_key].def->special);
+        }
+        if (slot < 0) {
+            macro_hold_since_ms = -1;
+            macro_hold_slot = -1;
+            return;
+        }
+        const int64_t now = now_ms_of(Clock::now());
+        if (slot != macro_hold_slot || macro_hold_since_ms < 0) {
+            macro_hold_slot = slot;
+            macro_hold_since_ms = now;
+            return;
+        }
+        if (!macro_hold_fired && now - macro_hold_since_ms >= kMacroHoldMs) {
+            macro_hold_fired = true;
+            macro_picker_slot = slot;
+            bar_mode = BarMode::MacroPicker;
+            send_haptic((glide_source == GlideSource::TRIG_L ||
+                         (glide_source == GlideSource::PAD && pad_glide_side == 1)) ? 1 : 0, 420);
+            refresh_smart_bar();
+        }
     }
 
     // Main-loop tick for on-screen Bksp hold-to-repeat. Active only while a
@@ -987,10 +1221,12 @@ struct OskApp {
     }
 
     void tick_idle_invalidation() {
-        if (last_type_ms_ < 0) return;
-        if (now_ms_of(Clock::now()) - last_type_ms_ < 2000) return;
+        // Keep word suggestions, autocorrect "keep", and "undo" pills visible
+        // permanently while the OSK stays open and idle: casual Steam Deck
+        // users can step away mid-sentence and still pick or undo when back.
+        // Real context changes (cursor moves, Esc/Enter, pointer leave,
+        // suspend, reconnect, or closing the OSK) still clear state.
         last_type_ms_ = -1;
-        invalidate_history_state();
     }
 
     // Tear down every in-progress gesture (layout/mode switches, config
@@ -1001,6 +1237,12 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
+        last_glide_preview_ms = -1;
+        if (suggestions_from_preview) {
+            suggestions.clear();
+            suggestions_from_preview = false;
+            refresh_smart_bar();
+        }
         pad_glide_side = -1;
         pad_glide_locked = false;
         pad_glide_vx = pad_glide_vy = 0.0;
@@ -1012,6 +1254,9 @@ struct OskApp {
         bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_word_repeater.reset();
         touch_word_fired = false;
+        macro_hold_since_ms = -1;
+        macro_hold_slot = -1;
+        macro_hold_fired = false;
         nav_dir_x = nav_dir_y = 0;
         nav_wait_release = false;
         nav_next_repeat_ms = 0;
@@ -1030,6 +1275,12 @@ struct OskApp {
         glide_trail.clear();
         glide_len = 0.0;
         glide_last_key = -1;
+        last_glide_preview_ms = -1;
+        if (suggestions_from_preview) {
+            suggestions.clear();
+            suggestions_from_preview = false;
+            refresh_smart_bar();
+        }
         lpad_active = rpad_active = false;
         lpad_key = rpad_key = -1;
         lpad_bar = rpad_bar = -1;
@@ -1043,6 +1294,9 @@ struct OskApp {
         touch_bs_fired = false;
         touch_word_repeater.reset();
         touch_word_fired = false;
+        macro_hold_since_ms = -1;
+        macro_hold_slot = -1;
+        macro_hold_fired = false;
         shift_mod.reset();
         ctrl_mod.reset();
         alt_mod.reset();
@@ -1256,17 +1510,26 @@ struct OskApp {
         } else {
             correction_undo = {};
             bool corrected_now = false;
-            if (auto_correct) {
-                const std::string raw_word(hist.current_word());
-                if (raw_word.size() >= 2) {
+            std::string prev_word_for_bigram;
+            const std::string raw_word(hist.current_word());
+            if (!raw_word.empty()) {
+                prev_word_for_bigram = raw_word;
+                for (char& ch : prev_word_for_bigram)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            const bool suppress_ac = deckglide::osk::GlideEngine::should_suppress_autocorrect(hist.view());
+            if (auto_correct && !suppress_ac) {
+                if (!raw_word.empty()) {
                     std::string lower = raw_word;
                     bool all_upper = true;
                     for (char& ch : lower) {
                         if (!std::isupper(static_cast<unsigned char>(ch))) all_upper = false;
                         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                     }
-                    const std::string guess = glide_engine.auto_correct(lower);
-                    if (!guess.empty() && guess != lower) {
+                    const std::string guess = (raw_word.size() >= 2 || lower == "i")
+                                                  ? glide_engine.auto_correct(lower)
+                                                  : std::string{};
+                    if (!guess.empty() && guess != raw_word && guess != lower) {
                         const bool cap_first = std::isupper(static_cast<unsigned char>(raw_word[0])) != 0;
                         bool aborted = false;
                         for (size_t i = 0; i < raw_word.size(); ++i) {
@@ -1280,6 +1543,9 @@ struct OskApp {
                                                   ? deckglide::osk::CorrectionUndo{}
                                                   : deckglide::osk::CorrectionUndo{true, raw_word, emitted};
                             cmd_drop_happened_ = false;
+                            prev_word_for_bigram = guess;
+                            for (char& ch : prev_word_for_bigram)
+                                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                         }
                         corrected_now = true; // suppress plain-space fallback on abort too
                     }
@@ -1287,6 +1553,16 @@ struct OskApp {
             }
             if (!corrected_now) {
                 send_key(KEY_SPACE, false);
+            }
+            // Populate bigram next-word suggestions right after Space.
+            if (!prev_word_for_bigram.empty()) {
+                auto next_words = deckglide::osk::GlideEngine::next_word_suggestions(prev_word_for_bigram, 3);
+                if (!next_words.empty()) {
+                    suggestions = std::move(next_words);
+                    suggestions_from_prefix = false;
+                    suggestions_from_preview = false;
+                    last_glide_chars = 0; // tapping appends next word (no backspace)
+                }
             }
         }
         consume_all_latches();
@@ -1315,8 +1591,10 @@ struct OskApp {
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::ALT:
-                if (symbols) meta_mod.on_keycap_tap(replay_now_ms(now_tp), true);
-                else         alt_mod.on_keycap_tap(replay_now_ms(now_tp), true);
+                if (symbols && k->sym && std::strcmp(k->sym, "Super") == 0)
+                    meta_mod.on_keycap_tap(replay_now_ms(now_tp), true);
+                else
+                    alt_mod.on_keycap_tap(replay_now_ms(now_tp), true);
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::SUPER:
@@ -1347,6 +1625,12 @@ struct OskApp {
                 glide_source = GlideSource::NONE;
                 glide_len = 0.0;
                 glide_last_key = -1;
+                last_glide_preview_ms = -1;
+                if (suggestions_from_preview) {
+                    suggestions.clear();
+                    suggestions_from_preview = false;
+                    refresh_smart_bar();
+                }
                 glide_trail.clear();
                 rebuild_layout();
                 return;
@@ -1357,8 +1641,43 @@ struct OskApp {
                 std::cerr << "[deckglide-osk] closing: Close key\n";
                 g_running = false;
                 return;
+            case deckglide::osk::SpecialKey::LAYOUT:
+                bar_mode = (bar_mode == BarMode::LayoutStrip) ? BarMode::Normal : BarMode::LayoutStrip;
+                macro_picker_slot = -1;
+                refresh_smart_bar();
+                return;
+            case deckglide::osk::SpecialKey::MACRO_1:
+            case deckglide::osk::SpecialKey::MACRO_2:
+            case deckglide::osk::SpecialKey::MACRO_3: {
+                const int slot = macro_slot_of(k->special);
+                if (slot >= 0 && slot < 3) {
+                    const auto& m = deckglide::osk::find_macro_by_id(macro_ids[static_cast<size_t>(slot)]);
+                    if (m.smart_paste) {
+                        if (ctrl_mod.is_active()) {
+                            ctrl_mod.on_key_emitted();
+                            send_key_flags(KEY_V, deckglide::OSK_MOD_CTRL);
+                        } else {
+                            send_key_flags(KEY_V, deckglide::OSK_MOD_CTRL | deckglide::OSK_MOD_SHIFT);
+                        }
+                        alt_mod.on_key_emitted();
+                        meta_mod.on_key_emitted();
+                        shift_mod.on_key_emitted();
+                    } else {
+                        consume_all_latches();
+                        send_key_flags(m.code, m.ctrl ? static_cast<uint8_t>(deckglide::OSK_MOD_CTRL) : uint8_t{0});
+                    }
+                    bar_mode = BarMode::Normal;
+                    macro_picker_slot = -1;
+                    refresh_smart_bar();
+                }
+                return;
+            }
             case deckglide::osk::SpecialKey::NONE:
                 break;
+        }
+        if (bar_mode != BarMode::Normal) {
+            bar_mode = BarMode::Normal;
+            macro_picker_slot = -1;
         }
 
         const uint16_t eff_code = symbols ? k->sym_code : k->code;
@@ -1521,8 +1840,15 @@ struct OskApp {
             needs_redraw = true;
         }
         if (rising(deckglide::OSK_BTN_R5)) {
-            if (!bar_items.empty() && bar_items[0].kind == deckglide::osk::BarKind::WORD) {
-                activate_bar_item(0, 0, true);
+            int first_word_idx = -1;
+            for (int i = 0; i < static_cast<int>(bar_items.size()); ++i) {
+                if (bar_items[static_cast<size_t>(i)].kind == deckglide::osk::BarKind::WORD) {
+                    first_word_idx = i;
+                    break;
+                }
+            }
+            if (first_word_idx >= 0) {
+                activate_bar_item(first_word_idx, 0, true);
             } else {
                 clear_suggestions();
                 handle_explicit_space(now);
@@ -1580,8 +1906,9 @@ struct OskApp {
 
         auto step_focus = [&](int sx, int sy) {
             if (keys.empty()) return;
-            const auto& rows = deckglide::osk::keyboard_rows();
-            const int nrows = static_cast<int>(rows.size());
+            int max_row = 0;
+            for (const auto& kr : keys) if (kr.row > max_row) max_row = kr.row;
+            const int nrows = max_row + 1;
             if (sy != 0) {
                 int old_idx = find_key_idx(focus_row, focus_col);
                 double old_center = keys[old_idx].x + keys[old_idx].w * 0.5;
@@ -1597,8 +1924,10 @@ struct OskApp {
                 focus_col = best_col;
             }
             if (sx != 0) {
-                int ncols = static_cast<int>(rows[focus_row].size());
-                focus_col = (focus_col + sx + ncols) % ncols;
+                int max_col = -1;
+                for (const auto& kr : keys) if (kr.row == focus_row && kr.col > max_col) max_col = kr.col;
+                const int ncols = max_col + 1;
+                if (ncols > 0) focus_col = (focus_col + sx + ncols) % ncols;
             }
             send_haptic(1, 200);
             needs_redraw = true;
@@ -1995,7 +2324,16 @@ struct OskApp {
             }
         }
         if (!g_running) { prev_btns = b; return; }
-        if (!was_split && !mode_changed_frame &&
+        bool rpad_blocked_by_mode = mode_changed_frame;
+        if (effective_split() != was_split || one_hand != frame_one_hand) {
+            // L-pad SmartBar Layout pill switched modes this frame: defer a held
+            // R-pad press to next frame under the rebuilt layout.
+            if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active)
+                pending_rpad_press = true;
+            eff_rising &= ~deckglide::OSK_BTN_RPAD_PRESS;
+            rpad_blocked_by_mode = true;
+        }
+        if (!was_split && !rpad_blocked_by_mode &&
             (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
             rpad_active && !glide_active) {
             if (!rising(deckglide::OSK_BTN_RPAD_PRESS)) snap_pad(false);
@@ -2152,7 +2490,16 @@ struct OskApp {
         const bool drawing_glide = (glide_active && glide_len >= 28.0 && glide_trail.size() >= 2);
 
         // Compute dirty damage bounding box when static plate state matches this buffer's last generation
-        const bool full_repaint = (sb->plate_gen != plate_gen) || drawing_glide || sb->had_glide;
+        DamageBox cur_glide_dmg{};
+        if (drawing_glide) {
+            const size_t total = glide_trail.size();
+            const size_t start_i = (total > 32) ? (total - 32) : 0;
+            for (size_t i = start_i; i < total; ++i) {
+                cur_glide_dmg.include_rect(glide_trail[i].x - 1.0, glide_trail[i].y - 1.0,
+                                           2.0, 2.0, width, height, 12);
+            }
+        }
+        const bool full_repaint = (sb->plate_gen != plate_gen);
         DamageBox dmg;
         if (full_repaint) {
             dmg = {0, 0, width, height};
@@ -2169,6 +2516,16 @@ struct OskApp {
                     dmg.include_rect(r.x, r.y, r.w, r.h, width, height, 4);
                 }
             };
+            if (sb->had_glide && !sb->prev_glide_dmg.empty()) {
+                dmg.include_rect(sb->prev_glide_dmg.x0, sb->prev_glide_dmg.y0,
+                                 sb->prev_glide_dmg.x1 - sb->prev_glide_dmg.x0,
+                                 sb->prev_glide_dmg.y1 - sb->prev_glide_dmg.y0, width, height, 0);
+            }
+            if (drawing_glide && !cur_glide_dmg.empty()) {
+                dmg.include_rect(cur_glide_dmg.x0, cur_glide_dmg.y0,
+                                 cur_glide_dmg.x1 - cur_glide_dmg.x0,
+                                 cur_glide_dmg.y1 - cur_glide_dmg.y0, width, height, 0);
+            }
             if (sb->had_lpad) dmg.include_rect(sb->prev_lcx - 25.0, sb->prev_lcy - 25.0, 50.0, 50.0, width, height, 2);
             if (lpad_active)  dmg.include_rect(lpad_cx - 25.0, lpad_cy - 25.0, 50.0, 50.0, width, height, 2);
             if (sb->had_rpad) dmg.include_rect(sb->prev_rcx - 25.0, sb->prev_rcy - 25.0, 50.0, 50.0, width, height, 2);
@@ -2246,41 +2603,64 @@ struct OskApp {
             const bool is_pad_hover = (i == lpad_key || i == rpad_key);
             const bool is_focus = (i == focused_idx && !lpad_active && !rpad_active);
             const bool is_shift_key = (kd->special == deckglide::osk::SpecialKey::SHIFT && !(symbols && kd->sym_code != 0));
+            const int macro_slot = macro_slot_of(kd->special);
+            const bool is_macro_key = (macro_slot >= 0);
+            const bool is_close_key = (kd->special == deckglide::osk::SpecialKey::CLOSE);
+            const bool is_macro_picking = (is_macro_key && bar_mode == BarMode::MacroPicker && macro_picker_slot == macro_slot);
             const bool is_active_mod =
                 (is_shift_key && upper_letters) ||
                 (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_active()) ||
-                (kd->special == deckglide::osk::SpecialKey::ALT && (symbols ? meta_mod.is_active() : alt_mod.is_active())) ||
+                (kd->special == deckglide::osk::SpecialKey::ALT &&
+                 ((symbols && kd->sym && std::strcmp(kd->sym, "Super") == 0) ? meta_mod.is_active() : alt_mod.is_active())) ||
                 (kd->special == deckglide::osk::SpecialKey::SUPER && meta_mod.is_active()) ||
                 (kd->special == deckglide::osk::SpecialKey::SYMBOLS && symbols) ||
                 (kd->special == deckglide::osk::SpecialKey::SPLIT && effective_split()) ||
-                (kd->special == deckglide::osk::SpecialKey::ONEHAND && one_hand_active());
+                (kd->special == deckglide::osk::SpecialKey::ONEHAND && one_hand_active()) ||
+                (kd->special == deckglide::osk::SpecialKey::LAYOUT && bar_mode == BarMode::LayoutStrip) ||
+                is_macro_picking;
 
-            // Key fill
+            // Key fill (v5 calm slate hierarchy)
             draw_rounded_rect(cr, kr.x, kr.y, kr.w, kr.h, 8.0);
             if (is_flash) {
-                cairo_set_source_rgba(cr, 0.22, 0.72, 1.0, is_ghost ? 0.75 : 0.95);
+                cairo_set_source_rgba(cr, 0.22, 0.56, 0.80, is_ghost ? 0.78 : 0.96);
             } else if (is_active_mod) {
-                cairo_set_source_rgba(cr, 0.10, 0.56, 0.95, is_ghost ? 0.55 : 0.90);
+                cairo_set_source_rgba(cr, 0.129, 0.376, 0.557, is_ghost ? 0.62 : 0.96);
             } else if (is_pad_hover) {
-                cairo_set_source_rgba(cr, 0.23, 0.35, 0.48, is_ghost ? 0.38 : (is_trans ? 0.74 : 0.98));
+                cairo_set_source_rgba(cr, 0.21, 0.31, 0.43, is_ghost ? 0.40 : (is_trans ? 0.74 : 0.98));
             } else if (is_focus) {
-                cairo_set_source_rgba(cr, 0.22, 0.32, 0.44, is_ghost ? 0.35 : (is_trans ? 0.70 : 0.98));
+                cairo_set_source_rgba(cr, 0.19, 0.28, 0.39, is_ghost ? 0.36 : (is_trans ? 0.70 : 0.98));
+            } else if (is_close_key) {
+                cairo_set_source_rgba(cr, 0.212, 0.125, 0.153, mod_alpha);
+            } else if (is_macro_key) {
+                cairo_set_source_rgba(cr, 0.129, 0.149, 0.239, mod_alpha);
             } else if (kd->is_mod) {
-                cairo_set_source_rgba(cr, 0.125, 0.15, 0.195, mod_alpha);
+                cairo_set_source_rgba(cr, 0.094, 0.118, 0.157, mod_alpha);
             } else {
-                cairo_set_source_rgba(cr, 0.17, 0.20, 0.255, key_alpha);
+                cairo_set_source_rgba(cr, 0.145, 0.173, 0.220, key_alpha);
             }
             cairo_fill_preserve(cr);
 
-            // Key border (crisp cyan/white wireframe outlines in Ghost mode)
+            // Key border
             if (is_focus || is_pad_hover) {
-                cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, 0.96);
-                cairo_set_line_width(cr, 2.2);
+                cairo_set_source_rgba(cr, 0.36, 0.72, 0.93, 0.96);
+                cairo_set_line_width(cr, 2.0);
+            } else if (is_active_mod) {
+                cairo_set_source_rgba(cr, 0.36, 0.72, 0.93, 0.92);
+                cairo_set_line_width(cr, 1.4);
             } else if (is_ghost) {
-                cairo_set_source_rgba(cr, 0.45, 0.82, 1.0, 0.55);
+                cairo_set_source_rgba(cr, 0.45, 0.78, 0.96, 0.55);
                 cairo_set_line_width(cr, 1.35);
+            } else if (is_close_key) {
+                cairo_set_source_rgba(cr, 0.549, 0.306, 0.365, is_trans ? 0.85 : 0.92);
+                cairo_set_line_width(cr, 1.15);
+            } else if (is_macro_key) {
+                cairo_set_source_rgba(cr, 0.353, 0.408, 0.651, is_trans ? 0.85 : 0.90);
+                cairo_set_line_width(cr, 1.15);
+            } else if (kd->is_mod) {
+                cairo_set_source_rgba(cr, 0.165, 0.204, 0.267, is_trans ? 0.85 : 0.95);
+                cairo_set_line_width(cr, 1.0);
             } else {
-                cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, is_trans ? 0.20 : 0.08);
+                cairo_set_source_rgba(cr, 0.220, 0.263, 0.337, is_trans ? 0.80 : 0.95);
                 cairo_set_line_width(cr, 1.0);
             }
             cairo_stroke(cr);
@@ -2288,19 +2668,58 @@ struct OskApp {
             // Label (or crisp Cairo vector arrows for arrow keys — zero font fallback issues)
             const bool key_upper = is_ascii_letter_key(kd) ? upper_letters : upper_other;
             const char* lbl = symbols ? kd->sym : (key_upper ? kd->upper : kd->lower);
-            if (is_shift_key && shift_mod.is_locked()) lbl = "CAPS";
-            else if (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_locked()) lbl = "CTRL*";
-            else if (kd->special == deckglide::osk::SpecialKey::ALT && !symbols && alt_mod.is_locked()) lbl = "ALT*";
-            else if (kd->special == deckglide::osk::SpecialKey::ALT && symbols && meta_mod.is_locked()) lbl = "SUP*";
+            if (is_macro_key) {
+                lbl = deckglide::osk::find_macro_by_id(macro_ids[static_cast<size_t>(macro_slot)]).label;
+            } else if (is_shift_key && shift_mod.is_locked()) {
+                lbl = "CAPS";
+            } else if (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_locked()) {
+                lbl = "CTRL*";
+            } else if (kd->special == deckglide::osk::SpecialKey::ALT &&
+                       !(symbols && kd->sym && std::strcmp(kd->sym, "Super") == 0) && alt_mod.is_locked()) {
+                lbl = "ALT*";
+            } else if (kd->special == deckglide::osk::SpecialKey::ALT &&
+                       symbols && kd->sym && std::strcmp(kd->sym, "Super") == 0 && meta_mod.is_locked()) {
+                lbl = "SUP*";
+            }
 
-            if (is_flash) cairo_set_source_rgb(cr, 0.05, 0.08, 0.12);
-            else          cairo_set_source_rgb(cr, 0.93, 0.95, 0.98);
+            // Decide whether and how to draw the top-right controller badge before
+            // fitting the main label, so narrow keys (one-hand / split mode) never
+            // overlap badge and label text.
+            const bool show_full_badge = (kd->badge != nullptr && kr.w >= 76.0);
+            const bool show_compact_badge = (kd->badge != nullptr && !show_full_badge && kr.w >= 54.0);
+            bool draw_badge = false;
+            double badge_fs = 10.5, badge_bh = 18.0, badge_bw = 18.0, badge_bx = 0.0, badge_by = 0.0;
+            double badge_inset_x = 6.0, badge_inset_y = 5.0;
+            cairo_text_extents_t bext{};
+            if (show_full_badge || show_compact_badge) {
+                badge_fs = show_full_badge ? 10.5 : 8.5;
+                badge_bh = show_full_badge ? 18.0 : 14.0;
+                badge_inset_x = show_full_badge ? 6.0 : 3.0;
+                badge_inset_y = show_full_badge ? 5.0 : 3.0;
+                cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+                cairo_set_font_size(cr, badge_fs);
+                cairo_text_extents(cr, kd->badge, &bext);
+                const bool single_char = (std::strlen(kd->badge) == 1);
+                badge_bw = single_char ? badge_bh
+                                       : std::max(show_full_badge ? 24.0 : 18.0,
+                                                  bext.width + (show_full_badge ? 10.0 : 6.0));
+                if (show_full_badge || badge_bw <= kr.w * 0.62) {
+                    badge_bx = kr.x + kr.w - badge_bw - badge_inset_x;
+                    badge_by = kr.y + badge_inset_y;
+                    draw_badge = true;
+                }
+            }
+
+            if (is_flash || is_macro_picking) cairo_set_source_rgb(cr, 0.96, 0.98, 1.0);
+            else if (is_close_key)            cairo_set_source_rgb(cr, 0.945, 0.831, 0.863);
+            else if (is_macro_key)            cairo_set_source_rgb(cr, 0.867, 0.890, 0.984);
+            else                              cairo_set_source_rgb(cr, 0.902, 0.922, 0.953);
 
             if (kd->code == KEY_LEFT || kd->code == KEY_RIGHT ||
                 kd->code == KEY_UP   || kd->code == KEY_DOWN) {
                 const double cx = kr.x + kr.w * 0.5;
                 const double cy = kr.y + kr.h * 0.5;
-                const double s = 7.0;
+                const double s = std::clamp(std::min(kr.w, kr.h) * 0.20, 4.0, 7.0);
                 cairo_new_path(cr);
                 if (kd->code == KEY_LEFT) {
                     cairo_move_to(cr, cx - s, cy);
@@ -2320,14 +2739,68 @@ struct OskApp {
                     cairo_line_to(cr, cx + s * 0.85, cy - s * 0.7);
                 }
                 cairo_close_path(cr);
+                if (is_ghost && !is_flash) {
+                    cairo_set_source_rgba(cr, 0.02, 0.04, 0.07, 0.88);
+                    cairo_set_line_width(cr, 2.6);
+                    cairo_stroke_preserve(cr);
+                    cairo_set_source_rgb(cr, 0.92, 0.96, 1.0);
+                }
                 cairo_fill(cr);
+            } else if (kd->special == deckglide::osk::SpecialKey::SUPER) {
+                // Crisp Cairo 2x2 rounded-square OS/Super icon (no Unicode tofu,
+                // instantly recognizable to Windows, Linux, and ChromeOS users).
+                const double cx = kr.x + kr.w * 0.5;
+                const double cy = kr.y + kr.h * 0.5;
+                const double cell = std::clamp(std::min(kr.w, kr.h) * 0.145, 5.5, 7.5);
+                const double gap = 2.4;
+                const double total = cell * 2.0 + gap;
+                const double x0 = cx - total * 0.5;
+                const double y0 = cy - total * 0.5;
+                cairo_new_path(cr);
+                for (int ri = 0; ri < 2; ++ri) {
+                    for (int ci = 0; ci < 2; ++ci) {
+                        draw_rounded_rect(cr, x0 + ci * (cell + gap), y0 + ri * (cell + gap), cell, cell, 1.3);
+                        if (is_ghost && !is_flash) {
+                            cairo_set_source_rgba(cr, 0.02, 0.04, 0.07, 0.88);
+                            cairo_set_line_width(cr, 2.4);
+                            cairo_stroke_preserve(cr);
+                            cairo_set_source_rgb(cr, 0.92, 0.96, 1.0);
+                        }
+                        cairo_fill(cr);
+                    }
+                }
+                if (meta_mod.is_locked()) {
+                    cairo_set_source_rgb(cr, 0.96, 0.98, 1.0);
+                    cairo_arc(cr, x0 + total + 5.0, y0 + 2.0, 2.0, 0.0, 6.283185);
+                    cairo_fill(cr);
+                }
             } else {
                 const double base_fs = (height <= 300) ? 18.0 : 20.0;
-                cairo_set_font_size(cr, std::strlen(lbl) > 2 ? (base_fs - 4.5) : base_fs);
+                double fs = std::strlen(lbl) > 2 ? (base_fs - 4.5) : base_fs;
+                cairo_set_font_size(cr, fs);
                 cairo_text_extents_t ext{};
                 cairo_text_extents(cr, lbl, &ext);
+                // Auto-fit label strictly inside the key rect (handles one-hand & split widths).
+                const double max_tw = std::max(8.0, kr.w - 8.0);
+                const double badge_reserve = (draw_badge && !show_full_badge) ? (badge_bh * 0.65) : 0.0;
+                const double max_th = std::max(8.0, kr.h - 10.0 - badge_reserve);
+                double scale = 1.0;
+                if (ext.width > max_tw && ext.width > 0.0)
+                    scale = std::min(scale, max_tw / ext.width);
+                if (ext.height > max_th && ext.height > 0.0)
+                    scale = std::min(scale, max_th / ext.height);
+                if (scale < 1.0) {
+                    fs = std::max(7.5, fs * scale * 0.96);
+                    cairo_set_font_size(cr, fs);
+                    cairo_text_extents(cr, lbl, &ext);
+                }
+                const double label_cy = kr.y + kr.h * 0.5 + badge_reserve * 0.5;
                 double tx = kr.x + (kr.w - ext.width) * 0.5 - ext.x_bearing;
-                double ty = kr.y + (kr.h - ext.height) * 0.5 - ext.y_bearing;
+                double ty = label_cy - ext.height * 0.5 - ext.y_bearing;
+                cairo_save(cr);
+                cairo_rectangle(cr, kr.x + 2.0, kr.y + 2.0,
+                                std::max(0.0, kr.w - 4.0), std::max(0.0, kr.h - 4.0));
+                cairo_clip(cr);
                 if (is_ghost && !is_flash) {
                     cairo_move_to(cr, tx, ty);
                     cairo_text_path(cr, lbl);
@@ -2340,79 +2813,134 @@ struct OskApp {
                     cairo_move_to(cr, tx, ty);
                     cairo_show_text(cr, lbl);
                 }
+                cairo_restore(cr);
+                if (is_macro_key) {
+                    // Subtle bottom-right "···" hint for long-press macro swap
+                    cairo_set_source_rgba(cr, 0.867, 0.890, 0.984, 0.42);
+                    for (int di = 0; di < 3; ++di) {
+                        cairo_new_sub_path(cr);
+                        cairo_arc(cr, kr.x + kr.w - 8.5 - di * 4.5, kr.y + kr.h - 6.0, 1.15, 0.0, 6.283185);
+                    }
+                    cairo_fill(cr);
+                }
             }
 
             // Draw Steam Deck-style controller button badge in the top-right corner of the key
-            if (kd->badge) {
+            if (draw_badge) {
                 cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-                cairo_set_font_size(cr, 10.5);
-                cairo_text_extents_t bext{};
-                cairo_text_extents(cr, kd->badge, &bext);
+                cairo_set_font_size(cr, badge_fs);
                 const bool single_char = (std::strlen(kd->badge) == 1);
-                const double bh = 18.0;
-                const double bw = single_char ? bh : std::max(24.0, bext.width + 10.0);
-                const double bx = kr.x + kr.w - bw - 6.0;
-                const double by = kr.y + 5.0;
-
-                draw_rounded_rect(cr, bx, by, bw, bh, single_char ? (bh * 0.5) : 5.0);
+                draw_rounded_rect(cr, badge_bx, badge_by, badge_bw, badge_bh,
+                                  single_char ? (badge_bh * 0.5) : 5.0);
                 cairo_set_source_rgba(cr, 0.88, 0.92, 0.96, is_flash ? 0.35 : 0.90);
                 cairo_fill(cr);
 
                 cairo_set_source_rgb(cr, 0.08, 0.10, 0.14);
-                cairo_move_to(cr, bx + (bw - bext.width) * 0.5 - bext.x_bearing,
-                              by + (bh - bext.height) * 0.5 - bext.y_bearing);
+                cairo_move_to(cr, badge_bx + (badge_bw - bext.width) * 0.5 - bext.x_bearing,
+                              badge_by + (badge_bh - bext.height) * 0.5 - bext.y_bearing);
                 cairo_show_text(cr, kd->badge);
             }
         }
 
-        // Draw top SmartBar (WORD suggestions in blue, contextual ACTION pills with amber outline;
-        // the persistent WORD_DELETE pill is reserved red in every bar)
+        // Draw top SmartBar (v5 cohesive slate palette: cerulean words, teal keep/undo,
+        // indigo macro picker, muted dusty-rose del word / Close)
         if (!bar_items.empty() && bar_items.size() == bar_rects.size()) {
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 16.0);
+            cairo_set_font_size(cr, 15.0);
+            const size_t first_word_idx = [&]() {
+                for (size_t k = 0; k < bar_items.size(); ++k)
+                    if (bar_items[k].kind == deckglide::osk::BarKind::WORD) return k;
+                return bar_items.size();
+            }();
             for (size_t i = 0; i < bar_items.size(); ++i) {
                 const auto& item = bar_items[i];
                 const auto& r = bar_rects[i];
                 const bool bar_hovered = (static_cast<int>(i) == lpad_bar || static_cast<int>(i) == rpad_bar);
-                draw_rounded_rect(cr, r.x, r.y, r.w, r.h, 14.0);
-                if (item.kind == deckglide::osk::BarKind::ACTION &&
-                    item.action == deckglide::osk::BarAction::WORD_DELETE) {
-                    // Reserved red: only the persistent delete-word pill uses it,
-                    // in both the typing SmartBar and the idle macro bar.
-                    if (bar_hovered) cairo_set_source_rgba(cr, 0.55, 0.11, 0.12, 0.98);
-                    else             cairo_set_source_rgba(cr, 0.38, 0.07, 0.08, 0.95);
+                const bool is_layout_active = (item.action == deckglide::osk::BarAction::OPEN_LAYOUT && bar_mode == BarMode::LayoutStrip);
+                const bool is_mode_active =
+                    (item.action == deckglide::osk::BarAction::LAYOUT_FULL && !effective_split() && !one_hand_active()) ||
+                    (item.action == deckglide::osk::BarAction::LAYOUT_SPLIT && effective_split()) ||
+                    (item.action == deckglide::osk::BarAction::LAYOUT_1H_LEFT && one_hand == OneHandSide::Left) ||
+                    (item.action == deckglide::osk::BarAction::LAYOUT_1H_RIGHT && one_hand == OneHandSide::Right) ||
+                    (item.action == deckglide::osk::BarAction::MACRO_PICK && macro_picker_slot >= 0 && macro_picker_slot < 3 &&
+                     item.payload == macro_ids[static_cast<size_t>(macro_picker_slot)]);
+                const bool is_del_or_close =
+                    item.action == deckglide::osk::BarAction::WORD_DELETE ||
+                    item.action == deckglide::osk::BarAction::LAYOUT_CLOSE;
+                const bool is_ctx =
+                    item.action == deckglide::osk::BarAction::KEEP_ORIGINAL ||
+                    item.action == deckglide::osk::BarAction::UNDO_COMMIT;
+                const bool is_macro_pill = (item.action == deckglide::osk::BarAction::MACRO_PICK);
+
+                draw_rounded_rect(cr, r.x, r.y, r.w, r.h, 12.0);
+                if (item.kind == deckglide::osk::BarKind::ACTION && is_del_or_close) {
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.30, 0.165, 0.205, 0.98);
+                    else             cairo_set_source_rgba(cr, 0.212, 0.125, 0.153, 0.96);
                     cairo_fill_preserve(cr);
-                    cairo_set_source_rgba(cr, 1.0, 0.25, 0.25, 0.90);
+                    cairo_set_source_rgba(cr, 0.549, 0.306, 0.365, 0.95);
+                    cairo_set_line_width(cr, 1.25);
+                    cairo_stroke(cr);
+                    cairo_set_source_rgb(cr, 0.945, 0.831, 0.863);
+                } else if (is_layout_active || is_mode_active) {
+                    cairo_set_source_rgba(cr, bar_hovered ? 0.18 : 0.129, bar_hovered ? 0.45 : 0.376, bar_hovered ? 0.65 : 0.557, 0.98);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, 0.361, 0.722, 0.933, 0.96);
                     cairo_set_line_width(cr, 1.5);
                     cairo_stroke(cr);
-                    cairo_set_source_rgb(cr, 1.0, 0.82, 0.80);
-                } else if (item.kind == deckglide::osk::BarKind::ACTION) {
-                    if (bar_hovered) cairo_set_source_rgba(cr, 0.36, 0.26, 0.12, 0.98);
-                    else             cairo_set_source_rgba(cr, 0.22, 0.16, 0.08, 0.94);
+                    cairo_set_source_rgb(cr, 0.957, 0.980, 1.0);
+                } else if (item.kind == deckglide::osk::BarKind::ACTION && is_ctx) {
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.135, 0.27, 0.29, 0.98);
+                    else             cairo_set_source_rgba(cr, 0.094, 0.200, 0.212, 0.96);
                     cairo_fill_preserve(cr);
-                    cairo_set_source_rgba(cr, 1.0, 0.68, 0.20, 0.90);
-                    cairo_set_line_width(cr, 1.5);
+                    cairo_set_source_rgba(cr, 0.271, 0.557, 0.576, 0.92);
+                    cairo_set_line_width(cr, 1.25);
                     cairo_stroke(cr);
-                    cairo_set_source_rgb(cr, 1.0, 0.88, 0.68);
-                } else {
-                    if (bar_hovered) cairo_set_source_rgba(cr, 0.22, 0.58, 0.88, 0.96);
-                    else if (i == 0) cairo_set_source_rgba(cr, 0.14, 0.45, 0.72, 0.85);
-                    else             cairo_set_source_rgba(cr, 0.16, 0.19, 0.25, 0.95);
+                    cairo_set_source_rgb(cr, 0.804, 0.922, 0.929);
+                } else if (item.kind == deckglide::osk::BarKind::ACTION && is_macro_pill) {
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.18, 0.21, 0.34, 0.98);
+                    else             cairo_set_source_rgba(cr, 0.129, 0.149, 0.239, 0.96);
                     cairo_fill_preserve(cr);
-                    cairo_set_source_rgba(cr, 0.30, 0.78, 1.0, i == 0 ? 0.85 : 0.30);
+                    cairo_set_source_rgba(cr, 0.353, 0.408, 0.651, 0.92);
                     cairo_set_line_width(cr, 1.2);
                     cairo_stroke(cr);
-                    cairo_set_source_rgb(cr, 0.94, 0.96, 0.99);
+                    cairo_set_source_rgb(cr, 0.867, 0.890, 0.984);
+                } else if (item.kind == deckglide::osk::BarKind::ACTION) {
+                    if (bar_hovered) cairo_set_source_rgba(cr, 0.16, 0.21, 0.28, 0.98);
+                    else             cairo_set_source_rgba(cr, 0.098, 0.122, 0.165, 0.96);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, 0.204, 0.243, 0.310, 0.92);
+                    cairo_set_line_width(cr, 1.15);
+                    cairo_stroke(cr);
+                    cairo_set_source_rgb(cr, 0.902, 0.922, 0.953);
+                } else {
+                    const bool is_top_word = (i == first_word_idx);
+                    if (bar_hovered)     cairo_set_source_rgba(cr, 0.18, 0.46, 0.66, 0.98);
+                    else if (is_top_word) cairo_set_source_rgba(cr, 0.129, 0.376, 0.557, 0.96);
+                    else                 cairo_set_source_rgba(cr, 0.102, 0.188, 0.267, 0.96);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgba(cr, is_top_word ? 0.361 : 0.235, is_top_word ? 0.722 : 0.478, is_top_word ? 0.933 : 0.651, 0.95);
+                    cairo_set_line_width(cr, is_top_word ? 1.5 : 1.15);
+                    cairo_stroke(cr);
+                    if (is_top_word) cairo_set_source_rgb(cr, 0.957, 0.980, 1.0);
+                    else             cairo_set_source_rgb(cr, 0.859, 0.918, 0.969);
                 }
 
                 const char* w = item.label.c_str();
+                const bool show_r5 = (i == first_word_idx && item.kind == deckglide::osk::BarKind::WORD && r.w >= 96.0);
+                const double text_shift = show_r5 ? -10.0 : 0.0;
+                const double max_pw = std::max(12.0, r.w - (show_r5 ? 36.0 : 12.0));
+                double pfs = 16.0;
+                cairo_set_font_size(cr, pfs);
                 cairo_text_extents_t wext{};
                 cairo_text_extents(cr, w, &wext);
+                if (wext.width > max_pw && wext.width > 0.0) {
+                    pfs = std::max(10.0, pfs * (max_pw / wext.width) * 0.96);
+                    cairo_set_font_size(cr, pfs);
+                    cairo_text_extents(cr, w, &wext);
+                }
                 cairo_save(cr);
                 cairo_rectangle(cr, r.x + 6.0, r.y, std::max(0.0, r.w - 12.0), r.h);
                 cairo_clip(cr);
-                const bool show_r5 = (i == 0 && item.kind == deckglide::osk::BarKind::WORD && r.w >= 96.0);
-                const double text_shift = show_r5 ? -10.0 : 0.0;
                 cairo_move_to(cr, r.x + (r.w - wext.width) * 0.5 - wext.x_bearing + text_shift,
                               r.y + (r.h - wext.height) * 0.5 - wext.y_bearing);
                 cairo_show_text(cr, w);
@@ -2496,6 +3024,7 @@ struct OskApp {
         sb->prev_focus = eff_focus;
         sb->prev_flash = flash_key;
         sb->had_glide  = drawing_glide;
+        sb->prev_glide_dmg = cur_glide_dmg;
 
         const int dx = dmg.x0, dy = dmg.y0, dw = dmg.x1 - dmg.x0, dh = dmg.y1 - dmg.y0;
         if (use_x11) {
@@ -2717,6 +3246,13 @@ int main(int argc, char** argv) {
     app.double_space_period = cfg.double_space_period;
     app.double_space_ms     = cfg.double_space_ms;
     app.auto_correct        = cfg.auto_correct;
+    app.macro_ids           = deckglide::osk::parse_macro_slots(cfg.osk_macros);
+    // Pre-allocate small dynamic vectors to avoid repeated reallocs while typing/gliding.
+    app.keys.reserve(80);
+    app.bar_items.reserve(8);
+    app.bar_rects.reserve(8);
+    app.suggestions.reserve(8);
+    app.glide_trail.reserve(256);
     app.ext_capslock = deckglide::osk::read_system_capslock_led();
     app.glide_engine.load_dictionary();
     const bool force_x11 = (std::getenv("DECKGLIDE_FORCE_X11") != nullptr &&
@@ -2808,6 +3344,7 @@ int main(int argc, char** argv) {
         if (app.cmd_queue.empty()) app.cmd_drop_happened_ = false;
         app.tick_touch_backspace();
         app.tick_touch_word_delete();
+        app.tick_touch_macro_hold();
         app.tick_idle_invalidation();
         if (app.flash_key >= 0 && Clock::now() >= app.flash_until) {
             app.flash_key = -1;
@@ -2854,6 +3391,7 @@ int main(int argc, char** argv) {
 
         const int timeout_ms = (app.needs_redraw || app.flash_key >= 0 || app.bs_repeater.holding ||
                                 app.touch_bs_repeater.holding || app.touch_word_repeater.holding ||
+                                app.macro_hold_slot >= 0 ||
                                 (app.glide_active && app.bksp_key_idx >= 0 &&
                                  app.glide_last_key == app.bksp_key_idx) ||
                                 app.nav_dir_x || app.nav_dir_y) ? 16 : 100;

@@ -219,10 +219,10 @@ public:
             pop();
             return;
         }
-        // Cursor navigation / Delete invalidates our local tail assumption.
+        // Cursor navigation / Delete / Escape invalidates our local tail assumption.
         if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN ||
             code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
-            code == KEY_DELETE) {
+            code == KEY_DELETE || code == KEY_ESC) {
             clear();
             return;
         }
@@ -277,6 +277,15 @@ enum class BarAction : uint8_t {
     MACRO_SLASH,   // Idle terminal quick-pill: /
     MACRO_TILDE,   // Idle terminal quick-pill: ~
     TOGGLE_GHOST,  // Cycle Solid -> Translucent -> Ghost Wireframe overlay
+    OPEN_LAYOUT,   // Toggle inline SmartBar Layout Strip (pinned above Esc)
+    LAYOUT_FULL,   // Switch to Full side-rail layout
+    LAYOUT_SPLIT,  // Switch to Split layout
+    LAYOUT_1H_LEFT,  // Switch to One-Hand left-docked layout
+    LAYOUT_1H_RIGHT, // Switch to One-Hand right-docked layout
+    LAYOUT_MOVE,   // Toggle top / bottom anchor
+    LAYOUT_CLOSE,  // Dismiss OSK (useful in One-Hand mode)
+    LAYOUT_DONE,   // Close inline SmartBar strip
+    MACRO_PICK,    // Assign payload macro ID to active long-pressed rail slot
 };
 
 struct BarItem {
@@ -333,25 +342,25 @@ inline std::vector<BarItem> compute_smart_bar(
     // It sends Ctrl+Backspace, so the target app deletes its own last word --
     // including text inserted externally (dictation, paste) that never passed
     // through send_key() and therefore never entered TypedHistory.
-    items.push_back({BarKind::ACTION, BarAction::WORD_DELETE, "word", {}});
+    items.push_back({BarKind::ACTION, BarAction::WORD_DELETE, "del word", {}});
 
     return items;
 }
 
 // Clickable terminal & shell quick-pills rendered in the SmartBar whenever no typing suggestions are active.
 // WORD_DELETE trails the bar (pinned to the right edge by compute_bar_rects,
-// beside Backspace) so the persistent delete-word pill (red, like in the typing
+// beside Backspace) so the persistent delete-word pill (muted rose, like in the typing
 // SmartBar) is present even with empty OSK history: fresh open, >2s idle, or
 // after dictating text externally.
 inline std::vector<BarItem> compute_idle_macro_bar() {
     return {
-        {BarKind::ACTION, BarAction::MACRO_TAB,    "Tab",    {}},
-        {BarKind::ACTION, BarAction::MACRO_CTRL_C, "Ctrl+C", {}},
-        {BarKind::ACTION, BarAction::MACRO_CTRL_R, "Ctrl+R", {}},
-        {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",  {}},
-        {BarKind::ACTION, BarAction::MACRO_SLASH,  "/",      {}},
-        {BarKind::ACTION, BarAction::TOGGLE_GHOST, "Ghost",  {}},
-        {BarKind::ACTION, BarAction::WORD_DELETE,  "word",   {}},
+        {BarKind::ACTION, BarAction::MACRO_TAB,    "Tab",      {}},
+        {BarKind::ACTION, BarAction::MACRO_CTRL_C, "Ctrl+C",   {}},
+        {BarKind::ACTION, BarAction::MACRO_CTRL_R, "Ctrl+R",   {}},
+        {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",    {}},
+        {BarKind::ACTION, BarAction::MACRO_SLASH,  "/",        {}},
+        {BarKind::ACTION, BarAction::TOGGLE_GHOST, "Ghost",    {}},
+        {BarKind::ACTION, BarAction::WORD_DELETE,  "del word", {}},
     };
 }
 
@@ -368,14 +377,18 @@ inline std::vector<BarRect> compute_bar_rects(
     bool split_mode = false,
     double left_x = 0.0, double left_w = 0.0,
     double right_x = 0.0, double right_w = 0.0,
-    int surface_h = 360) {
+    int surface_h = 360,
+    bool pin_left_macros = false,
+    bool pin_layout_btn = false,
+    double layout_btn_x = 0.0, double layout_btn_w = 0.0) {
 
     std::vector<BarRect> rects;
     if (items.empty() || width <= 0) return rects;
 
     const bool compact = (surface_h <= 300);
-    const double pill_h = compact ? 24.0 : 40.0; // phone-sized touch target when not compact
-    const double py     = compact ? 5.0  : 6.0;
+    const bool one_hand_bar = (!split_mode && width < 920 && !compact);
+    const double pill_h = one_hand_bar ? 34.0 : (compact ? 24.0 : 40.0);
+    const double py     = one_hand_bar ? 8.0  : (compact ? 5.0  : 8.0);
     auto pill_w_for = [&](size_t idx) {
         const auto& it = items[idx];
         return (it.kind == BarKind::WORD)
@@ -424,18 +437,57 @@ inline std::vector<BarRect> compute_bar_rects(
     // box is too narrow to reserve a slot (tiny surfaces).
     auto layout_with_pin = [&](const std::vector<size_t>& idxs, double box_x, double box_w, double gap) {
         int wd = -1;
+        std::vector<size_t> left_pins;
         for (size_t idx : idxs) {
-            if (items[idx].kind == BarKind::ACTION && items[idx].action == BarAction::WORD_DELETE) {
+            const auto& it = items[idx];
+            if (it.kind == BarKind::ACTION && it.action == BarAction::WORD_DELETE) {
                 wd = static_cast<int>(idx);
-                break;
+            } else if (pin_left_macros && it.kind == BarKind::ACTION &&
+                       (it.action == BarAction::MACRO_CTRL_C ||
+                        it.action == BarAction::MACRO_CTRL_R ||
+                        it.action == BarAction::MACRO_PASTE)) {
+                left_pins.push_back(idx);
             }
         }
-        if (wd < 0) { layout_group(idxs, box_x, box_w, gap); return; }
+        double left_used = 0.0;
+        if (!left_pins.empty()) {
+            double total_lp = 0.0;
+            for (size_t k = 0; k < left_pins.size(); ++k) {
+                total_lp += pill_w_for(left_pins[k]) + (k > 0 ? gap : 0.0);
+            }
+            const double right_reserve = (wd >= 0) ? (pill_w_for(static_cast<size_t>(wd)) + gap) : 0.0;
+            if (box_w >= total_lp + right_reserve + gap + 120.0) {
+                double lx = box_x;
+                for (size_t idx : left_pins) {
+                    const double lw = pill_w_for(idx);
+                    rects[idx] = {lx, py, lw, pill_h};
+                    lx += lw + gap;
+                }
+                left_used = total_lp + gap;
+            } else {
+                left_pins.clear(); // too narrow to pin safely; fall back to centered layout
+            }
+        }
+        auto is_left_pin = [&](size_t idx) {
+            for (size_t lp : left_pins) if (lp == idx) return true;
+            return false;
+        };
+        if (wd < 0) {
+            std::vector<size_t> rest;
+            for (size_t idx : idxs) if (!is_left_pin(idx)) rest.push_back(idx);
+            layout_group(rest, box_x + left_used, std::max(0.0, box_w - left_used), gap);
+            return;
+        }
         const double pw = pill_w_for(static_cast<size_t>(wd));
-        if (box_w < pw + gap + 80.0) { layout_group(idxs, box_x, box_w, gap); return; }
+        if (box_w - left_used < pw + gap + 80.0) {
+            layout_group(idxs, box_x, box_w, gap);
+            return;
+        }
         std::vector<size_t> rest;
-        for (size_t idx : idxs) if (static_cast<int>(idx) != wd) rest.push_back(idx);
-        layout_group(rest, box_x, box_w - pw - gap, gap);
+        for (size_t idx : idxs) {
+            if (static_cast<int>(idx) != wd && !is_left_pin(idx)) rest.push_back(idx);
+        }
+        layout_group(rest, box_x + left_used, std::max(0.0, box_w - left_used - pw - gap), gap);
         rects[static_cast<size_t>(wd)] = {box_x + box_w - pw, py, pw, pill_h};
     };
 
@@ -471,9 +523,27 @@ inline std::vector<BarRect> compute_bar_rects(
             layout_with_pin(action_idxs, right_x + pad, std::max(0.0, right_w - 2.0 * pad), 8.0);
         }
     } else {
-        std::vector<size_t> all_idxs(items.size());
-        for (size_t i = 0; i < items.size(); ++i) all_idxs[i] = i;
-        layout_with_pin(all_idxs, 14.0, std::max(0.0, static_cast<double>(width) - 28.0), 10.0);
+        std::vector<size_t> all_idxs;
+        all_idxs.reserve(items.size());
+        int layout_idx = -1;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (pin_layout_btn && layout_btn_w > 0.0 &&
+                items[i].kind == BarKind::ACTION &&
+                items[i].action == BarAction::OPEN_LAYOUT) {
+                layout_idx = static_cast<int>(i);
+            } else {
+                all_idxs.push_back(i);
+            }
+        }
+        if (layout_idx >= 0) {
+            rects[static_cast<size_t>(layout_idx)] = {layout_btn_x, py, layout_btn_w, pill_h};
+            const bool on_right = (layout_btn_x + layout_btn_w * 0.5 > width * 0.5);
+            const double box_x = on_right ? 10.0 : (layout_btn_x + layout_btn_w + 14.0);
+            const double box_r = on_right ? (layout_btn_x - 10.0) : (width - 12.0);
+            layout_with_pin(all_idxs, box_x, std::max(0.0, box_r - box_x), 10.0);
+        } else {
+            layout_with_pin(all_idxs, 14.0, std::max(0.0, static_cast<double>(width) - 28.0), 10.0);
+        }
     }
     return rects;
 }

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 namespace deckglide {
 
@@ -106,6 +107,7 @@ struct Config {
     bool   double_space_period = true;  // Double-tap Space within window inserts ". "
     int    double_space_ms     = 500;   // Double-tap Space window in ms (100..1000)
     bool   auto_correct        = true;  // Auto-correct unknown words on Space (with 'keep' undo pill)
+    std::string osk_macros     = "copy,sel_all,paste"; // 3 customizable left-rail macro slots
     std::string osk_command =
         "if pkill -x deckglide-osk 2>/dev/null; then :; else \"$HOME/.local/bin/deckglide-osk\"; fi";
     std::string osk_close_command =
@@ -151,6 +153,79 @@ inline std::filesystem::path default_config_path() {
         return std::filesystem::path(home) / ".config" / "deckglide" / "config.ini";
     }
     return {};
+}
+
+// Atomically updates (or inserts under [General]) a single key in config.ini.
+inline bool persist_config_key(const std::filesystem::path& path,
+                               const std::string& key,
+                               const std::string& value) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(path, ec);
+    std::ifstream in(path);
+    if (existed && !in) return false; // never overwrite an existing file we failed to read
+    std::vector<std::string> lines;
+    std::string line;
+    bool in_general = false;
+    bool saw_general = false;
+    bool replaced = false;
+    size_t general_insert_at = 0;
+    if (in) {
+        while (std::getline(in, line)) {
+            std::string trimmed = line;
+            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
+            if (!trimmed.empty() && trimmed.front() == '[') {
+                if (in_general) general_insert_at = lines.size();
+                in_general = (trimmed.rfind("[General]", 0) == 0);
+                if (in_general) saw_general = true;
+            } else if (!trimmed.empty() && trimmed.front() != '#' && trimmed.front() != ';') {
+                const size_t eq = trimmed.find('=');
+                if (eq != std::string::npos) {
+                    std::string k = trimmed.substr(0, eq);
+                    while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
+                    if (k == key) {
+                        lines.push_back(key + " = " + value);
+                        replaced = true;
+                        continue;
+                    }
+                }
+            }
+            lines.push_back(line);
+        }
+        if (in_general) general_insert_at = lines.size();
+    }
+    if (!replaced) {
+        if (saw_general) {
+            lines.insert(lines.begin() + static_cast<ptrdiff_t>(general_insert_at), key + " = " + value);
+        } else {
+            lines.push_back("[General]");
+            lines.push_back(key + " = " + value);
+        }
+    }
+    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
+    const auto tmp = path.string() + ".tmp." + std::to_string(::getpid());
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp, rm_ec);
+            return false;
+        }
+        for (const auto& l : lines) out << l << "\n";
+        out.flush();
+        if (!out) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp, rm_ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        return false;
+    }
+    return true;
 }
 
 inline double parse_double(const std::string& val, double lo, double hi, double fallback) {
@@ -233,6 +308,7 @@ inline void write_default_config(const std::filesystem::path& path) {
         << "double_space_period = " << (def.double_space_period ? "true" : "false") << "\n"
         << "double_space_ms = " << def.double_space_ms << "\n"
         << "auto_correct = " << (def.auto_correct ? "true" : "false") << "\n"
+        << "osk_macros = " << def.osk_macros << "   # 3 left-rail macro slots (copy,paste,sel_all,undo,refresh,find,ctrl_c,ctrl_r)\n"
         << "osk_command = " << def.osk_command << "\n"
         << "osk_close_command = " << def.osk_close_command << "\n\n"
         << "[Bindings]\n"
@@ -423,7 +499,9 @@ inline Config load_config(const std::filesystem::path& path, const Config* previ
             else if (key == "osk_auto_capitalize") cfg.osk_auto_capitalize = parse_bool(val, (assigned_keys.find(" osk_auto_capitalize ") != std::string::npos ? cfg.osk_auto_capitalize : prev.osk_auto_capitalize));
             else if (key == "double_space_period") cfg.double_space_period = parse_bool(val, (assigned_keys.find(" double_space_period ") != std::string::npos ? cfg.double_space_period : prev.double_space_period));
             else if (key == "double_space_ms")     cfg.double_space_ms     = parse_int(val, 100, 1000, (assigned_keys.find(" double_space_ms ") != std::string::npos ? cfg.double_space_ms : prev.double_space_ms));
-            else if (key == "auto_correct")        cfg.auto_correct        = parse_bool(val, (assigned_keys.find(" auto_correct ") != std::string::npos ? cfg.auto_correct : prev.auto_correct));            else if (key == "osk_command")         cfg.osk_command         = val;
+            else if (key == "auto_correct")        cfg.auto_correct        = parse_bool(val, (assigned_keys.find(" auto_correct ") != std::string::npos ? cfg.auto_correct : prev.auto_correct));
+            else if (key == "osk_macros")          cfg.osk_macros          = val;
+            else if (key == "osk_command")         cfg.osk_command         = val;
             else if (key == "osk_close_command")   cfg.osk_close_command   = val;
             else if (key == "dpad_up") apply_binding(cfg.bind.dpad_up, (assigned_keys.find(" dpad_up ") != std::string::npos ? cfg.bind.dpad_up : prev.bind.dpad_up));
             else if (key == "dpad_down") apply_binding(cfg.bind.dpad_down, (assigned_keys.find(" dpad_down ") != std::string::npos ? cfg.bind.dpad_down : prev.bind.dpad_down));

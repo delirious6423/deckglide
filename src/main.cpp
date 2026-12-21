@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "brightness.hpp"
 #include "config.hpp"
+#include "dbus_client.hpp"
 #include "double_tap.hpp"
 #include "hid_deck.hpp"
 #include "osk_ipc.hpp"
@@ -626,6 +627,8 @@ int main(int argc, char** argv) {
     auto fire_desktop_switch = [](bool next) {
         const char* name = next ? "DeckGlide: Next Desktop" : "DeckGlide: Previous Desktop";
         const char* fb = next ? "nextDesktop" : "previousDesktop";
+        if (deckglide::shared_dbus_client().invoke_kwin_shortcut(name, fb)) return;
+        // Fallback when libsystemd.so.0 / sd-bus is unavailable.
         // invokeShortcut exits 0 even for unknown shortcuts, so gate on shortcutNames.
         spawn_command(std::string("if /usr/bin/qdbus6 org.kde.kglobalaccel /component/kwin "
                                   "org.kde.kglobalaccel.Component.shortcutNames 2>/dev/null | /usr/bin/grep -qxF \"") +
@@ -635,6 +638,7 @@ int main(int argc, char** argv) {
     };
     auto fire_desktop_delete = []() {
         const char* name = "DeckGlide: Remove Current Desktop";
+        if (deckglide::shared_dbus_client().invoke_kwin_shortcut(name, nullptr)) return;
         spawn_command(std::string("if /usr/bin/qdbus6 org.kde.kglobalaccel /component/kwin "
                                   "org.kde.kglobalaccel.Component.shortcutNames 2>/dev/null | /usr/bin/grep -qxF \"") +
                       name + "\"; then /usr/bin/qdbus6 org.kde.kglobalaccel /component/kwin "
@@ -653,8 +657,9 @@ int main(int argc, char** argv) {
         // fresh Gamescope-session daemon cannot capture before the gate.)
         if (bright_gate.active() && !bright_gate.elapsed(bright_now_ms())) {
             if (debug_bright)
-                std::cout << "[deckglide] brightness: capture skipped (Steam-entry settle)\n"
-                          << std::flush;
+                std::cout << "[deckglide] brightness: capture skipped ("
+                          << (bright_gate.ui_ready() ? "Steam-entry settle" : "waiting for Steam UI")
+                          << ")\n" << std::flush;
             return false;
         }
         if (bright_resume_pending) {
@@ -777,6 +782,7 @@ int main(int argc, char** argv) {
     auto last_dev_retry   = Clock::time_point{};
     auto last_steam_check = Clock::time_point{};
     auto last_lizard_keep = Clock::now();
+    auto last_hid_activity = Clock::now();
     int64_t last_boot_ms  = boottime_ms();
 
     // Buttons whose KEY-level bindings must not leak after OSK close/reset until released.
@@ -960,8 +966,9 @@ int main(int argc, char** argv) {
                     } else if (!bright_resume_pending) {
                         if (bright_gate.active() && !bright_gate.elapsed(bright_now_ms())) {
                             if (debug_bright)
-                                std::cout << "[deckglide] brightness: poll adoption skipped (Steam-entry settle)\n"
-                                          << std::flush;
+                                std::cout << "[deckglide] brightness: poll adoption skipped ("
+                                          << (bright_gate.ui_ready() ? "Steam-entry settle" : "waiting for Steam UI")
+                                          << ")\n" << std::flush;
                         } else {
                             // Paused/coexisting after settle: seed the baseline
                             // on the first post-settle poll, then adopt only
@@ -1089,9 +1096,15 @@ int main(int argc, char** argv) {
                     // Gamescope session Steam may already have applied its
                     // entry brightness, and capturing it here would overwrite
                     // the memorised Desktop value before the gate ever sees it.
+                    // Wait for steamwebhelper before counting down 12s so a
+                    // slow Steam self-update cannot expire the gate early.
                     // (Desktop changes are saved by the 1s poll while unpaused;
                     // a sub-second poll-gap change is the only casualty.)
-                    bright_gate.enter_pause(bright_now_ms());
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    bright_gate.enter_pause(bright_now_ms(), wh_up);
+                    if (debug_bright && !wh_up)
+                        std::cout << "[deckglide] brightness: waiting for Steam UI (steamwebhelper) before settle\n"
+                                  << std::flush;
                     if (!bright_resume_pending) capture_brightness_if_user_won();
                     bright_saved_during_pause = false;
                     bright_saved_at_pause = backlight.load_saved();
@@ -1104,6 +1117,11 @@ int main(int argc, char** argv) {
                     gamepad_dev.close_device();
                     hid.close_device(false);
                     paused_for_steam = true;
+                } else if (steam_up && paused_for_steam) {
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    if (bright_gate.update_ui_ready(wh_up, bright_now_ms()) && debug_bright)
+                        std::cout << "[deckglide] brightness: Steam UI detected — starting settle window\n"
+                                  << std::flush;
                 } else if (!steam_up && paused_for_steam) {
                     std::cout << "[deckglide] Steam exited — resuming controls\n" << std::flush;
                     paused_for_steam = false;
@@ -1169,7 +1187,16 @@ int main(int argc, char** argv) {
                     reset_all_inputs();
                     gamepad_dev.close_device();
                     steam_osk_coexist = true;
-                    bright_gate.enter_pause(bright_now_ms());
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    bright_gate.enter_pause(bright_now_ms(), wh_up);
+                    if (debug_bright && !wh_up)
+                        std::cout << "[deckglide] brightness: waiting for Steam UI (steamwebhelper) before settle\n"
+                                  << std::flush;
+                } else if (steam_up && steam_osk_coexist) {
+                    const bool wh_up = steam_watcher.is_webhelper_running();
+                    if (bright_gate.update_ui_ready(wh_up, bright_now_ms()) && debug_bright)
+                        std::cout << "[deckglide] brightness: Steam UI detected — starting settle window\n"
+                                  << std::flush;
                 } else if (!steam_up && steam_osk_coexist) {
                     std::cout << "[deckglide] Steam exited — restoring full Desktop Mode controls\n" << std::flush;
                     steam_osk_coexist = false;
@@ -1184,7 +1211,16 @@ int main(int argc, char** argv) {
         }
 
         if (paused_for_steam) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const int spfd = steam_watcher.steam_pidfd();
+            if (spfd >= 0) {
+                pollfd pfd{};
+                pfd.fd = spfd;
+                pfd.events = POLLIN;
+                const int pr = ::poll(&pfd, 1, 250);
+                if (pr > 0) last_steam_check = Clock::time_point{}; // wake immediately on Steam exit
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
             continue;
         }
 
@@ -1258,14 +1294,57 @@ int main(int argc, char** argv) {
             last_lizard_keep = now;
         }
 
+        // Adaptive idle pacing: after 2s of complete inactivity in Desktop Mode,
+        // sleep ~20ms between non-blocking hidraw drains (50Hz instead of 250Hz)
+        // while keeping the OSK socket immediately wakeable. Any non-idle frame
+        // snaps straight back to zero-latency 250Hz; hidraw's 64-report kernel
+        // ring buffer and poll_state's edge-preserving drain ensure no press is lost.
+        const bool can_idle_pace =
+            !need_hid_frame_sync && !gamepad_mode && !steam_osk_coexist &&
+            !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
+            !steam_held && !menu_holding && !hold_both.active() &&
+            !rpad.soft_pressed && !lpad.soft_pressed &&
+            rpad.dx == 0.0 && rpad.dy == 0.0 &&
+            lpad.dx == 0.0 && lpad.dy == 0.0 && lpad.ang_vel == 0.0 &&
+            apply_deadzone(st.rstick_x, cfg.stick_deadzone) == 0.0 &&
+            apply_deadzone(st.rstick_y, cfg.stick_deadzone) == 0.0 &&
+            apply_deadzone(st.lstick_x, cfg.stick_deadzone) == 0.0 &&
+            apply_deadzone(st.lstick_y, cfg.stick_deadzone) == 0.0 &&
+            (now - last_hid_activity) >= std::chrono::seconds(2);
 
         bool payload_changed = true;
         bool osk_accept_ready = false;
         bool osk_client_ready = false;
-        int rc = hid.poll_state(st, 50, payload_changed,
+        int rc = 0;
+        if (can_idle_pace) {
+            pollfd pfds[2]{};
+            int nfds = 0;
+            const int lfd = osk_server.listen_fd();
+            const int cfd = osk_server.client_fd();
+            if (lfd >= 0) { pfds[nfds++] = {lfd, POLLIN, 0}; }
+            if (cfd >= 0) { pfds[nfds++] = {cfd, POLLIN, 0}; }
+            if (nfds > 0) {
+                const int pr = ::poll(pfds, nfds, 20);
+                if (pr > 0) {
+                    int idx = 0;
+                    if (lfd >= 0) { if (pfds[idx].revents & POLLIN) osk_accept_ready = true; ++idx; }
+                    if (cfd >= 0) { if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) osk_client_ready = true; }
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (!osk_accept_ready && !osk_client_ready) {
+                rc = hid.poll_state(st, 0, payload_changed,
+                                    osk_server.listen_fd(), &osk_accept_ready,
+                                    osk_server.client_fd(), &osk_client_ready,
+                                    true);
+            }
+        } else {
+            rc = hid.poll_state(st, 50, payload_changed,
                                 osk_server.listen_fd(), &osk_accept_ready,
                                 osk_server.client_fd(), &osk_client_ready,
                                 !gamepad_mode);
+        }
         {
             const bool osk_client_expected = opening_buffer || osk_maybe_open ||
                                              osk_launcher.is_builtin_alive();
@@ -1392,7 +1471,13 @@ int main(int argc, char** argv) {
 
         // Idle fast-path: skip all math & key-loop work when the 250Hz HID frame is identical
         // and no inertia, stick motion, holds, or OSK session are active.
-        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
+        const bool any_digital_held =
+            st.a || st.b || st.x || st.y || st.l1 || st.r1 || st.l2 || st.r2 ||
+            st.dpad_up || st.dpad_down || st.dpad_left || st.dpad_right ||
+            st.menu || st.options || st.steam || st.quick_access ||
+            st.l3 || st.r3 || st.l4 || st.r4 || st.l5 || st.r5 ||
+            st.lpad_press || st.rpad_press || st.lpad_touch || st.rpad_touch;
+        if (!payload_changed && !any_digital_held && !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
             !steam_held && !menu_holding && !hold_both.active() &&
             !rpad.soft_pressed && !lpad.soft_pressed &&
             rpad.dx == 0.0 && rpad.dy == 0.0 && lpad.dx == 0.0 && lpad.dy == 0.0 && lpad.ang_vel == 0.0 &&
@@ -1403,6 +1488,28 @@ int main(int argc, char** argv) {
 
         const bool l2_pulled = ltrig.update(st.l2, st.l_trigg, cfg.trigger_click_threshold);
         const bool r2_pulled = rtrig.update(st.r2, st.r_trigg, cfg.trigger_click_threshold);
+        // Gate idle-pacing wakeup on actual effective input rather than raw
+        // payload_changed: real Deck sticks often rest slightly above hidraw's
+        // 0.8% analog_quiet threshold while still well inside stick_deadzone.
+        const bool any_effective_input =
+            st.a || st.b || st.x || st.y || st.l1 || st.r1 || st.l2 || st.r2 ||
+            st.dpad_up || st.dpad_down || st.dpad_left || st.dpad_right ||
+            st.menu || st.options || st.steam || st.quick_access ||
+            st.l3 || st.r3 || st.l4 || st.r4 || st.l5 || st.r5 ||
+            st.lpad_press || st.rpad_press || st.lpad_touch || st.rpad_touch ||
+            l2_pulled || r2_pulled ||
+            apply_deadzone(st.lstick_x, cfg.stick_deadzone) != 0.0 ||
+            apply_deadzone(st.lstick_y, cfg.stick_deadzone) != 0.0 ||
+            apply_deadzone(st.rstick_x, cfg.stick_deadzone) != 0.0 ||
+            apply_deadzone(st.rstick_y, cfg.stick_deadzone) != 0.0 ||
+            osk_server.is_connected() || was_osk_connected || opening_buffer ||
+            steam_held || menu_holding || hold_both.active() ||
+            rpad.soft_pressed || lpad.soft_pressed ||
+            rpad.dx != 0.0 || rpad.dy != 0.0 ||
+            lpad.dx != 0.0 || lpad.dy != 0.0 || lpad.ang_vel != 0.0;
+        if (any_effective_input) {
+            last_hid_activity = now;
+        }
 
         auto build_osk_frame = [&](bool lpad_press, bool rpad_press) {
             deckglide::OskInputFrame frm{};
@@ -2028,16 +2135,16 @@ int main(int argc, char** argv) {
                 apply_deadzone(st.lstick_y, cfg.stick_deadzone) != 0.0 ||
                 rsx != 0.0 || rsy != 0.0 ||
                 lsx != 0.0 || lsy != 0.0;
-            const bool rpad_motion = std::hypot(rpad.dx, rpad.dy) > 0.01;
-            const bool lpad_scroll_activity = scroll_ticks > 0 ||
-                std::abs(lpad.ang_vel) > 0.001 || std::abs(lpad.dx) > 0.01 || std::abs(lpad.dy) > 0.01;
+            // Trackpad motion/scroll is intentionally excluded so users can
+            // double-tap L1/R1 while positioning the cursor or scrolling.
+            // Button chords, trackpad clicks, and stick arrows still dirty taps.
             const bool other_input =
                 st.a || st.b || st.x || st.y ||
                 st.dpad_up || st.dpad_down || st.dpad_left || st.dpad_right ||
                 l2_pulled || r2_pulled || st.l3 || st.r3 || st.l4 || st.r4 || st.l5 || st.r5 ||
                 st.menu || st.options || st.quick_access ||
                 lpad_clicked || rpad_clicked || st.lpad_press || st.rpad_press ||
-                rpad_motion || lpad_scroll_activity || stick_deflected;
+                stick_deflected;
             const int64_t now_ms = boottime_ms();
             const bool l1_guard = cfg.bind.l1.kind == deckglide::ActionBinding::Kind::KEY &&
                                   cfg.bind.l1.code == KEY_LEFTCTRL;

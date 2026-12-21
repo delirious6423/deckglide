@@ -2,6 +2,27 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **OSK v5 Side-Rail ANSI layout (Full):** `104 px` Macro Rail (`Esc`, 3 customizable slots, `Ctrl [L5]`), uniform `13.5u` ANSI center (`66.7 × 52.8 px` at `360 px`), `154 px` Nav Rail (`PgUp|PgDn`, `Home|End`, `Del`, `47.3 px` arrows). `Super` (2×2 Cairo icon) + `Close [B]` moved to Row 4 away from `Bksp`.
+- **Inline `Layout` strip & Macro Picker:** Top-left `Layout` button above `Esc` opens mode/anchor/Ghost controls in the SmartBar. Long-press (`420 ms`) any macro slot to swap (`Copy`, `Paste`, `Sel All`, `Undo`, `Refresh`, `Find`, `^C Stop`, `^R Hist`), saved atomically to `osk_macros` (default `copy,sel_all,paste`).
+- **One-Hand v5 (`640×360`):** 10-column iPhone-style grid (+19% key area), `76 px` Macro Rail mirrored to the inner edge, 6-key bottom row, and responsive label/badge auto-fit.
+- **Persistent lazy `sd-bus` client (`src/dbus_client.hpp`):** Zero-subprocess brightness and KWin calls with 2 s timeout, reconnect, and `busctl`/`qdbus6` fallback.
+- **Dictionary & typing upgrades:** Expanded `data/words.txt` to **10,453 lines** (including Linux/SteamOS, dev, gaming, and **+143 agent-harness / vibe-coding words** like `handoff`, `swarm`, `subagent`, `worktree`, `mcp`, `claude`, `gemini`, `codex`, `refactor`, `evals`), alpha-bucketed autocorrect, 32 contractions + `"i"`→`"I"`, shell/path/URL suppression, extra suffixes, `keep <word>` auto-learn to `user_words.txt`, 91-entry bigram next-word predictor (`"I"` capitalized), and live glide preview.
+
+### Changed
+- **Calm slate palette & permanent pills:** Cerulean word pills, teal `keep`/`undo`, indigo macros (`···` hint), dusty-rose `Close`/`del word` (renamed from `"word"`). Word/undo pills stay visible while idle until a real context change (`Esc`, `Enter`, cursor arrows, pointer leave, suspend, reconnect, close).
+- **Daemon & build optimizations:** `pread()` backlight reads, raw `/proc` + `pidfd_open()` Steam watch, 20 ms idle pacing (gated on effective input and no held buttons), `-flto=auto` + `--gc-sections` + `strip` (`976 KB` daemon, `1.1 MB` OSK), OSK `.reserve()`, and glide dirty-rect damage.
+- **Dynamic D-Pad/stick focus:** `step_focus()` derives row/column counts from the active layout.
+
+### Fixed
+- **Game Mode brightness settle:** Waits for `steamwebhelper` (including slow updater launches/re-execs) before starting the `12 s` countdown; `SteamWatcher` rescans `/proc` immediately when a cached PID exits.
+- **L1/R1 desktop switching:** Trackpad motion/scroll no longer marks taps dirty.
+- **Review fixes & polish:** `R5` selects the first `WORD` pill after `Layout`; Full v5 `Alt` stays `Alt` on the Symbols layer; same-frame L-pad `Layout` tap cancels gestures and defers R-pad; `persist_config_key()` guards read errors, replaces keys in any section, and uses a PID-scoped temp file; `Esc` clears `TypedHistory`; unmatched glides clear stale preview pills; `osk_macros` hot-reload repaints; restored glide trail and Ghost vector under-strokes.
+
+---
+
 ## [v0.6.5] - 2026-12-15
 
 ### Changed

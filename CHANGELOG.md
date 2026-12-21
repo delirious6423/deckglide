@@ -5,67 +5,21 @@ All notable changes to **DeckGlide** are documented in this file.
 ## [Unreleased]
 
 ### Added
-- **OSK v5 Asymmetric Side-Rail ANSI Layout (Full Mode).** `104 px` Left Macro
-  Rail (`Esc`, 3 customizable macro slots, `Ctrl [L5]`), uniform `13.5u` ANSI
-  center grid (`1u = 66.7 × 52.8 px`, `1.26:1` at `360 px`), and `154 px` Right
-  Nav Rail (`PgUp | PgDn`, `Home | End`, `Del`, widened `47.3 px` inverted-T
-  arrow vectors). `Super` (custom 2×2 rounded-square Cairo icon) and `Close [B]`
-  sit on Row 4 bottom-right, 4 rows away from `Bksp`.
-- **Inline `Layout` Strip & Long-Press Macro Picker.** Top-left `Layout` button
-  pinned directly above `Esc` opens an in-surface SmartBar strip (`Full`,
-  `Split`, `1H Left`, `1H Right`, `Top`/`Bottom`, `Ghost`, `Close` in One-Hand,
-  `Done`). Holding any macro slot (`420 ms`) opens an inline picker (`Copy`,
-  `Paste`, `Sel All`, `Undo`, `Refresh`, `Find`, `^C Stop`, `^R Hist`) and
-  persists the choice to `osk_macros` in `config.ini` (default
-  `copy,sel_all,paste`).
-- **One-Hand v5 10-column iPhone-style layout.** `76 px` Macro Rail mirrored to
-  the inner edge (left when right-docked, right when left-docked) so QWERTY
-  always hugs the physical bezel (+19% letter-key area), freeing Row 4 down to
-  6 roomy keys (`Alt`, `Space`, arrows). Added responsive key-label and
-  controller-badge auto-fitting plus scaled vector arrow triangles.
-- **Persistent lazy `sd-bus` D-Bus client (`src/dbus_client.hpp`).** Loads
-  `libsystemd.so.0` lazily for zero-subprocess `ScreenBrightness` restores and
-  KWin virtual desktop shortcuts, with automatic reconnect and `qdbus6`/`busctl`
-  fallback.
-- **Dictionary, autocorrect & SmartBar upgrades:**
-  - Expanded `data/words.txt` from 10,000 to **10,310 words** (+310 Linux,
-    SteamOS, dev, gaming, and everyday terms; `words.bin` `187 KB`).
-  - Alpha-bucketed `auto_correct()` (~15–20× faster), 33 unambiguous
-    contractions + standalone `"i"` → `"I"`, shell/path/URL/identifier
-    suppression, extended suffixes (`-ness`, `-ment`, `-able`, `-ible`, `-ful`,
-    `-less`, `-tion`, `-ation`), and auto-learn on `keep <word>` tap into
-    `~/.config/deckglide/user_words.txt`.
-  - 91-entry static sorted bigram next-word predictor shown after Space.
-  - Live glide candidate preview while dragging (~70 ms throttle).
+- **OSK v5 Side-Rail ANSI layout (Full):** `104 px` Macro Rail (`Esc`, 3 customizable slots, `Ctrl [L5]`), uniform `13.5u` ANSI center (`66.7 × 52.8 px` at `360 px`), `154 px` Nav Rail (`PgUp|PgDn`, `Home|End`, `Del`, `47.3 px` arrows). `Super` (2×2 Cairo icon) + `Close [B]` moved to Row 4 away from `Bksp`.
+- **Inline `Layout` strip & Macro Picker:** Top-left `Layout` button above `Esc` opens mode/anchor/Ghost controls in the SmartBar. Long-press (`420 ms`) any macro slot to swap (`Copy`, `Paste`, `Sel All`, `Undo`, `Refresh`, `Find`, `^C Stop`, `^R Hist`), saved atomically to `osk_macros` (default `copy,sel_all,paste`).
+- **One-Hand v5 (`640×360`):** 10-column iPhone-style grid (+19% key area), `76 px` Macro Rail mirrored to the inner edge, 6-key bottom row, and responsive label/badge auto-fit.
+- **Persistent lazy `sd-bus` client (`src/dbus_client.hpp`):** Zero-subprocess brightness and KWin calls with 2 s timeout, reconnect, and `busctl`/`qdbus6` fallback.
+- **Dictionary & typing upgrades:** Expanded `data/words.txt` to **10,453 lines** (including Linux/SteamOS, dev, gaming, and **+143 agent-harness / vibe-coding words** like `handoff`, `swarm`, `subagent`, `worktree`, `mcp`, `claude`, `gemini`, `codex`, `refactor`, `evals`), alpha-bucketed autocorrect, 32 contractions + `"i"`→`"I"`, shell/path/URL suppression, extra suffixes, `keep <word>` auto-learn to `user_words.txt`, 91-entry bigram next-word predictor (`"I"` capitalized), and live glide preview.
 
 ### Changed
-- **Cohesive OSK dark-slate palette.** Charcoal typing keys, deep slate
-  mods/nav, cerulean sky-blue word suggestion pills, muted teal `keep`/`undo`,
-  soft indigo Macro Rail (with subtle `···` swap dots), and muted dusty-rose
-  `Close` / `del word` (renamed from `"word"`).
-- **Permanent word suggestion & undo pills while idle.** Idle timeout no longer
-  wipes suggestions/undo/history mid-thought; real context changes (cursor
-  arrows, `Esc`/`Enter`, pointer leave, suspend, reconnect, closing OSK) still
-  clear state.
-- **Daemon Tier 1 + Tier 2 optimizations:** Cached `pread()` backlight reads,
-  raw `/proc` scan + `pidfd_open()` Steam/webhelper exit wakeup, adaptive 20 ms
-  idle pacing (gated on effective input), `-flto=auto` + `--gc-sections` +
-  `strip --strip-unneeded` (binaries ~50% smaller: `976 KB` daemon, `1.1 MB`
-  OSK), OSK vector `.reserve()` calls, and dirty-rect glide trail damage.
-- **Dynamic gamepad navigation.** `step_focus()` now derives row/column counts
-  from the active layout (Full v5 / One-Hand v5 / Split).
+- **Calm slate palette & permanent pills:** Cerulean word pills, teal `keep`/`undo`, indigo macros (`···` hint), dusty-rose `Close`/`del word` (renamed from `"word"`). Word/undo pills stay visible while idle until a real context change (`Esc`, `Enter`, cursor arrows, pointer leave, suspend, reconnect, close).
+- **Daemon & build optimizations:** `pread()` backlight reads, raw `/proc` + `pidfd_open()` Steam watch, 20 ms idle pacing (gated on effective input and no held buttons), `-flto=auto` + `--gc-sections` + `strip` (`976 KB` daemon, `1.1 MB` OSK), OSK `.reserve()`, and glide dirty-rect damage.
+- **Dynamic D-Pad/stick focus:** `step_focus()` derives row/column counts from the active layout.
 
 ### Fixed
-- **Game Mode brightness settle gate (`steamwebhelper` readiness).** The 12s
-  settle countdown now waits until `steamwebhelper` is running (including
-  slow Steam updater launches and post-update re-execs) instead of starting on
-  the updater process and expiring too early.
-- **L1/R1 virtual desktop switching during trackpad use.** Trackpad motion and
-  scroll inertia no longer mark L1/R1 double-taps (or L1+R1 hold-delete) dirty.
-- **Glide-typing trace disappearance.** Fixed zero-size `DamageBox::include_rect`
-  skipping previous glide trail points.
-- **Ghost Wireframe vector icon contrast.** Added `2.6 px` dark under-strokes to
-  Cairo arrow triangles and the new 2×2 `Super` icon.
+- **Game Mode brightness settle:** Waits for `steamwebhelper` (including slow updater launches/re-execs) before starting the `12 s` countdown; `SteamWatcher` rescans `/proc` immediately when a cached PID exits.
+- **L1/R1 desktop switching:** Trackpad motion/scroll no longer marks taps dirty.
+- **Review fixes & polish:** `R5` selects the first `WORD` pill after `Layout`; Full v5 `Alt` stays `Alt` on the Symbols layer; same-frame L-pad `Layout` tap cancels gestures and defers R-pad; `persist_config_key()` guards read errors, replaces keys in any section, and uses a PID-scoped temp file; `Esc` clears `TypedHistory`; unmatched glides clear stale preview pills; `osk_macros` hot-reload repaints; restored glide trail and Ghost vector under-strokes.
 
 ---
 

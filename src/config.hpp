@@ -160,7 +160,10 @@ inline bool persist_config_key(const std::filesystem::path& path,
                                const std::string& key,
                                const std::string& value) {
     if (path.empty()) return false;
+    std::error_code ec;
+    const bool existed = std::filesystem::exists(path, ec);
     std::ifstream in(path);
+    if (existed && !in) return false; // never overwrite an existing file we failed to read
     std::vector<std::string> lines;
     std::string line;
     bool in_general = false;
@@ -175,7 +178,7 @@ inline bool persist_config_key(const std::filesystem::path& path,
                 if (in_general) general_insert_at = lines.size();
                 in_general = (trimmed.rfind("[General]", 0) == 0);
                 if (in_general) saw_general = true;
-            } else if (in_general && !trimmed.empty() && trimmed.front() != '#' && trimmed.front() != ';') {
+            } else if (!trimmed.empty() && trimmed.front() != '#' && trimmed.front() != ';') {
                 const size_t eq = trimmed.find('=');
                 if (eq != std::string::npos) {
                     std::string k = trimmed.substr(0, eq);
@@ -199,18 +202,30 @@ inline bool persist_config_key(const std::filesystem::path& path,
             lines.push_back(key + " = " + value);
         }
     }
-    std::error_code ec;
     if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
-    const auto tmp = path.string() + ".tmp";
+    const auto tmp = path.string() + ".tmp." + std::to_string(::getpid());
     {
         std::ofstream out(tmp, std::ios::trunc);
-        if (!out) return false;
+        if (!out) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp, rm_ec);
+            return false;
+        }
         for (const auto& l : lines) out << l << "\n";
         out.flush();
-        if (!out) return false;
+        if (!out) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp, rm_ec);
+            return false;
+        }
     }
     std::filesystem::rename(tmp, path, ec);
-    return !ec;
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        return false;
+    }
+    return true;
 }
 
 inline double parse_double(const std::string& val, double lo, double hi, double fallback) {

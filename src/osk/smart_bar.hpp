@@ -219,10 +219,10 @@ public:
             pop();
             return;
         }
-        // Cursor navigation / Delete invalidates our local tail assumption.
+        // Cursor navigation / Delete / Escape invalidates our local tail assumption.
         if (code == KEY_LEFT || code == KEY_RIGHT || code == KEY_UP || code == KEY_DOWN ||
             code == KEY_HOME || code == KEY_END || code == KEY_PAGEUP || code == KEY_PAGEDOWN ||
-            code == KEY_DELETE) {
+            code == KEY_DELETE || code == KEY_ESC) {
             clear();
             return;
         }

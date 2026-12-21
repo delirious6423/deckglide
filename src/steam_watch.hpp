@@ -53,7 +53,8 @@ public:
     int webhelper_pidfd() const { return cached_wh_pidfd_; }
 
     bool is_running() {
-        if (cached_pid_ > 0 && is_cached_alive(cached_pid_, cached_pidfd_, is_steam_comm)) {
+        const bool had_cached = (cached_pid_ > 0);
+        if (had_cached && is_cached_alive(cached_pid_, cached_pidfd_, is_steam_comm)) {
             return true;
         }
         clear_cached(cached_pid_, cached_pidfd_);
@@ -85,8 +86,9 @@ public:
             }
         }
 
-        // Full /proc scan only every 5th call (~10s) when ~/.steam/steam.pid is absent
-        if (++scan_ticks_ < 5 && did_initial_scan_) {
+        // Full /proc scan only every 5th call (~10s) when ~/.steam/steam.pid is absent;
+        // always scan immediately if a previously-cached Steam PID just exited (re-exec/sibling).
+        if (!had_cached && ++scan_ticks_ < 5 && did_initial_scan_) {
             return false;
         }
         scan_ticks_ = 0;

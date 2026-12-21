@@ -1471,7 +1471,13 @@ int main(int argc, char** argv) {
 
         // Idle fast-path: skip all math & key-loop work when the 250Hz HID frame is identical
         // and no inertia, stick motion, holds, or OSK session are active.
-        if (!payload_changed && !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
+        const bool any_digital_held =
+            st.a || st.b || st.x || st.y || st.l1 || st.r1 || st.l2 || st.r2 ||
+            st.dpad_up || st.dpad_down || st.dpad_left || st.dpad_right ||
+            st.menu || st.options || st.steam || st.quick_access ||
+            st.l3 || st.r3 || st.l4 || st.r4 || st.l5 || st.r5 ||
+            st.lpad_press || st.rpad_press || st.lpad_touch || st.rpad_touch;
+        if (!payload_changed && !any_digital_held && !osk_server.is_connected() && !was_osk_connected && !opening_buffer &&
             !steam_held && !menu_holding && !hold_both.active() &&
             !rpad.soft_pressed && !lpad.soft_pressed &&
             rpad.dx == 0.0 && rpad.dy == 0.0 && lpad.dx == 0.0 && lpad.dy == 0.0 && lpad.ang_vel == 0.0 &&

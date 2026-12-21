@@ -442,6 +442,7 @@ struct OskApp {
         if (c.osk_macros != prev.osk_macros) {
             macro_ids = deckglide::osk::parse_macro_slots(c.osk_macros);
             ++plate_gen;
+            needs_redraw = true;
         }
         return geom;
     }
@@ -813,6 +814,7 @@ struct OskApp {
                     return;
                 case deckglide::osk::BarAction::LAYOUT_FULL:
                     bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
                     one_hand = OneHandSide::Off;
                     split_mode = false;
                     apply_surface_mode();
@@ -820,6 +822,7 @@ struct OskApp {
                     return;
                 case deckglide::osk::BarAction::LAYOUT_SPLIT:
                     bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
                     one_hand = OneHandSide::Off;
                     split_mode = true;
                     apply_surface_mode();
@@ -827,6 +830,7 @@ struct OskApp {
                     return;
                 case deckglide::osk::BarAction::LAYOUT_1H_LEFT:
                     bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
                     split_mode = false;
                     one_hand = OneHandSide::Left;
                     apply_surface_mode();
@@ -834,6 +838,7 @@ struct OskApp {
                     return;
                 case deckglide::osk::BarAction::LAYOUT_1H_RIGHT:
                     bar_mode = BarMode::Normal;
+                    cancel_all_gestures();
                     split_mode = false;
                     one_hand = OneHandSide::Right;
                     apply_surface_mode();
@@ -1018,9 +1023,13 @@ struct OskApp {
             flush_cmd_queue(0); // drop stale entries before cap/shadow decisions
             // Glide swipe: match top candidate words
             auto matches = glide_engine.match(glide_trail, 3);
-            suggestions_from_preview = false;
             last_glide_preview_ms = -1;
             if (!matches.empty()) {
+                suggestions_from_preview = false;
+                if (bar_mode != BarMode::Normal) {
+                    bar_mode = BarMode::Normal;
+                    macro_picker_slot = -1;
+                }
                 correction_undo = {};
                 cmd_drop_happened_ = false;
                 suggestions_from_prefix = false;
@@ -1245,6 +1254,9 @@ struct OskApp {
         bs_repeater = deckglide::osk::BackspaceRepeater{};
         touch_word_repeater.reset();
         touch_word_fired = false;
+        macro_hold_since_ms = -1;
+        macro_hold_slot = -1;
+        macro_hold_fired = false;
         nav_dir_x = nav_dir_y = 0;
         nav_wait_release = false;
         nav_next_repeat_ms = 0;
@@ -1282,6 +1294,9 @@ struct OskApp {
         touch_bs_fired = false;
         touch_word_repeater.reset();
         touch_word_fired = false;
+        macro_hold_since_ms = -1;
+        macro_hold_slot = -1;
+        macro_hold_fired = false;
         shift_mod.reset();
         ctrl_mod.reset();
         alt_mod.reset();
@@ -1576,8 +1591,10 @@ struct OskApp {
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::ALT:
-                if (symbols) meta_mod.on_keycap_tap(replay_now_ms(now_tp), true);
-                else         alt_mod.on_keycap_tap(replay_now_ms(now_tp), true);
+                if (symbols && k->sym && std::strcmp(k->sym, "Super") == 0)
+                    meta_mod.on_keycap_tap(replay_now_ms(now_tp), true);
+                else
+                    alt_mod.on_keycap_tap(replay_now_ms(now_tp), true);
                 ++plate_gen;
                 return;
             case deckglide::osk::SpecialKey::SUPER:
@@ -1823,8 +1840,15 @@ struct OskApp {
             needs_redraw = true;
         }
         if (rising(deckglide::OSK_BTN_R5)) {
-            if (!bar_items.empty() && bar_items[0].kind == deckglide::osk::BarKind::WORD) {
-                activate_bar_item(0, 0, true);
+            int first_word_idx = -1;
+            for (int i = 0; i < static_cast<int>(bar_items.size()); ++i) {
+                if (bar_items[static_cast<size_t>(i)].kind == deckglide::osk::BarKind::WORD) {
+                    first_word_idx = i;
+                    break;
+                }
+            }
+            if (first_word_idx >= 0) {
+                activate_bar_item(first_word_idx, 0, true);
             } else {
                 clear_suggestions();
                 handle_explicit_space(now);
@@ -2300,7 +2324,16 @@ struct OskApp {
             }
         }
         if (!g_running) { prev_btns = b; return; }
-        if (!was_split && !mode_changed_frame &&
+        bool rpad_blocked_by_mode = mode_changed_frame;
+        if (effective_split() != was_split || one_hand != frame_one_hand) {
+            // L-pad SmartBar Layout pill switched modes this frame: defer a held
+            // R-pad press to next frame under the rebuilt layout.
+            if ((rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) && rpad_active)
+                pending_rpad_press = true;
+            eff_rising &= ~deckglide::OSK_BTN_RPAD_PRESS;
+            rpad_blocked_by_mode = true;
+        }
+        if (!was_split && !rpad_blocked_by_mode &&
             (rising(deckglide::OSK_BTN_RPAD_PRESS) || pending_rpad_press) &&
             rpad_active && !glide_active) {
             if (!rising(deckglide::OSK_BTN_RPAD_PRESS)) snap_pad(false);
@@ -2577,7 +2610,8 @@ struct OskApp {
             const bool is_active_mod =
                 (is_shift_key && upper_letters) ||
                 (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_active()) ||
-                (kd->special == deckglide::osk::SpecialKey::ALT && (symbols ? meta_mod.is_active() : alt_mod.is_active())) ||
+                (kd->special == deckglide::osk::SpecialKey::ALT &&
+                 ((symbols && kd->sym && std::strcmp(kd->sym, "Super") == 0) ? meta_mod.is_active() : alt_mod.is_active())) ||
                 (kd->special == deckglide::osk::SpecialKey::SUPER && meta_mod.is_active()) ||
                 (kd->special == deckglide::osk::SpecialKey::SYMBOLS && symbols) ||
                 (kd->special == deckglide::osk::SpecialKey::SPLIT && effective_split()) ||
@@ -2640,9 +2674,11 @@ struct OskApp {
                 lbl = "CAPS";
             } else if (kd->special == deckglide::osk::SpecialKey::CTRL && ctrl_mod.is_locked()) {
                 lbl = "CTRL*";
-            } else if (kd->special == deckglide::osk::SpecialKey::ALT && !symbols && alt_mod.is_locked()) {
+            } else if (kd->special == deckglide::osk::SpecialKey::ALT &&
+                       !(symbols && kd->sym && std::strcmp(kd->sym, "Super") == 0) && alt_mod.is_locked()) {
                 lbl = "ALT*";
-            } else if (kd->special == deckglide::osk::SpecialKey::ALT && symbols && meta_mod.is_locked()) {
+            } else if (kd->special == deckglide::osk::SpecialKey::ALT &&
+                       symbols && kd->sym && std::strcmp(kd->sym, "Super") == 0 && meta_mod.is_locked()) {
                 lbl = "SUP*";
             }
 

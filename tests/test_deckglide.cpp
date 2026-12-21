@@ -275,6 +275,29 @@ void test_typed_history_and_smart_bar() {
         auto slots = parse_macro_slots("copy, refresh, bogus");
         check(slots[0] == "copy" && slots[1] == "refresh" && slots[2] == "copy",
               "FullV5: parse_macro_slots trims whitespace and falls back cleanly");
+
+        // Verify persist_config_key replaces key even if placed outside [General]
+        const std::filesystem::path pcfg =
+            "/tmp/deckglide_persist_test_" + std::to_string(::getpid()) + ".ini";
+        {
+            std::ofstream out(pcfg);
+            out << "[General]\nosk_height = 360\n[Bindings]\nosk_macros = copy,undo,paste\n";
+        }
+        check(deckglide::persist_config_key(pcfg, "osk_macros", "copy,sel_all,paste"),
+              "PersistConfig: updates existing key atomically");
+        check(deckglide::load_config(pcfg).osk_macros == "copy,sel_all,paste",
+              "PersistConfig: updated key outside [General] wins on reload");
+        check(deckglide::load_config(pcfg).osk_height == 360,
+              "PersistConfig: preserves unrelated keys");
+        std::error_code ec_rm;
+        std::filesystem::remove(pcfg, ec_rm);
+
+        // Verify KEY_ESC clears TypedHistory
+        TypedHistory eh;
+        eh.push_char('h');
+        eh.push_char('i');
+        eh.record_key(KEY_ESC, false);
+        check(eh.empty(), "TypedHistory: KEY_ESC clears typed history");
     }
 }
 

@@ -23,8 +23,9 @@ public:
     DbusClient& operator=(const DbusClient&) = delete;
 
     void close() {
-        if (bus_ && unref_) {
-            unref_(bus_);
+        if (bus_) {
+            if (close_unref_) close_unref_(bus_);
+            else if (unref_)  unref_(bus_);
         }
         bus_ = nullptr;
     }
@@ -128,7 +129,10 @@ private:
         if (!handle_) return false;
 
         open_user_ = reinterpret_cast<decltype(open_user_)>(::dlsym(handle_, "sd_bus_open_user"));
+        close_unref_ = reinterpret_cast<decltype(close_unref_)>(::dlsym(handle_, "sd_bus_flush_close_unref"));
         unref_ = reinterpret_cast<decltype(unref_)>(::dlsym(handle_, "sd_bus_unref"));
+        set_timeout_ = reinterpret_cast<decltype(set_timeout_)>(
+            ::dlsym(handle_, "sd_bus_set_method_call_timeout"));
         call_method_ = reinterpret_cast<decltype(call_method_)>(::dlsym(handle_, "sd_bus_call_method"));
         msg_enter_container_ = reinterpret_cast<decltype(msg_enter_container_)>(
             ::dlsym(handle_, "sd_bus_message_enter_container"));
@@ -138,8 +142,12 @@ private:
         msg_unref_ = reinterpret_cast<decltype(msg_unref_)>(::dlsym(handle_, "sd_bus_message_unref"));
         error_free_ = reinterpret_cast<decltype(error_free_)>(::dlsym(handle_, "sd_bus_error_free"));
 
-        loaded_ = open_user_ && unref_ && call_method_ && msg_enter_container_ &&
+        loaded_ = open_user_ && (close_unref_ || unref_) && call_method_ && msg_enter_container_ &&
                   msg_exit_container_ && msg_read_ && msg_unref_ && error_free_;
+        if (!loaded_) {
+            ::dlclose(handle_);
+            handle_ = nullptr;
+        }
         return loaded_;
     }
 
@@ -150,6 +158,7 @@ private:
             bus_ = nullptr;
             return false;
         }
+        if (set_timeout_) set_timeout_(bus_, 2000000ULL); // cap synchronous call hang at 2s
         return true;
     }
 
@@ -166,7 +175,9 @@ private:
     bool loaded_ = false;
 
     int (*open_user_)(sd_bus**) = nullptr;
+    sd_bus* (*close_unref_)(sd_bus*) = nullptr;
     sd_bus* (*unref_)(sd_bus*) = nullptr;
+    int (*set_timeout_)(sd_bus*, uint64_t) = nullptr;
     int (*call_method_)(sd_bus*, const char*, const char*, const char*, const char*,
                         sd_bus_error*, sd_bus_message**, const char*, ...) = nullptr;
     int (*msg_enter_container_)(sd_bus_message*, char, const char*) = nullptr;

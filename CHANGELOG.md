@@ -2,6 +2,73 @@
 
 All notable changes to **DeckGlide** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **OSK v5 Asymmetric Side-Rail ANSI Layout (Full Mode).** `104 px` Left Macro
+  Rail (`Esc`, 3 customizable macro slots, `Ctrl [L5]`), uniform `13.5u` ANSI
+  center grid (`1u = 66.7 × 52.8 px`, `1.26:1` at `360 px`), and `154 px` Right
+  Nav Rail (`PgUp | PgDn`, `Home | End`, `Del`, widened `47.3 px` inverted-T
+  arrow vectors). `Super` (custom 2×2 rounded-square Cairo icon) and `Close [B]`
+  sit on Row 4 bottom-right, 4 rows away from `Bksp`.
+- **Inline `Layout` Strip & Long-Press Macro Picker.** Top-left `Layout` button
+  pinned directly above `Esc` opens an in-surface SmartBar strip (`Full`,
+  `Split`, `1H Left`, `1H Right`, `Top`/`Bottom`, `Ghost`, `Close` in One-Hand,
+  `Done`). Holding any macro slot (`420 ms`) opens an inline picker (`Copy`,
+  `Paste`, `Sel All`, `Undo`, `Refresh`, `Find`, `^C Stop`, `^R Hist`) and
+  persists the choice to `osk_macros` in `config.ini` (default
+  `copy,sel_all,paste`).
+- **One-Hand v5 10-column iPhone-style layout.** `76 px` Macro Rail mirrored to
+  the inner edge (left when right-docked, right when left-docked) so QWERTY
+  always hugs the physical bezel (+19% letter-key area), freeing Row 4 down to
+  6 roomy keys (`Alt`, `Space`, arrows). Added responsive key-label and
+  controller-badge auto-fitting plus scaled vector arrow triangles.
+- **Persistent lazy `sd-bus` D-Bus client (`src/dbus_client.hpp`).** Loads
+  `libsystemd.so.0` lazily for zero-subprocess `ScreenBrightness` restores and
+  KWin virtual desktop shortcuts, with automatic reconnect and `qdbus6`/`busctl`
+  fallback.
+- **Dictionary, autocorrect & SmartBar upgrades:**
+  - Expanded `data/words.txt` from 10,000 to **10,310 words** (+310 Linux,
+    SteamOS, dev, gaming, and everyday terms; `words.bin` `187 KB`).
+  - Alpha-bucketed `auto_correct()` (~15–20× faster), 33 unambiguous
+    contractions + standalone `"i"` → `"I"`, shell/path/URL/identifier
+    suppression, extended suffixes (`-ness`, `-ment`, `-able`, `-ible`, `-ful`,
+    `-less`, `-tion`, `-ation`), and auto-learn on `keep <word>` tap into
+    `~/.config/deckglide/user_words.txt`.
+  - 91-entry static sorted bigram next-word predictor shown after Space.
+  - Live glide candidate preview while dragging (~70 ms throttle).
+
+### Changed
+- **Cohesive OSK dark-slate palette.** Charcoal typing keys, deep slate
+  mods/nav, cerulean sky-blue word suggestion pills, muted teal `keep`/`undo`,
+  soft indigo Macro Rail (with subtle `···` swap dots), and muted dusty-rose
+  `Close` / `del word` (renamed from `"word"`).
+- **Permanent word suggestion & undo pills while idle.** Idle timeout no longer
+  wipes suggestions/undo/history mid-thought; real context changes (cursor
+  arrows, `Esc`/`Enter`, pointer leave, suspend, reconnect, closing OSK) still
+  clear state.
+- **Daemon Tier 1 + Tier 2 optimizations:** Cached `pread()` backlight reads,
+  raw `/proc` scan + `pidfd_open()` Steam/webhelper exit wakeup, adaptive 20 ms
+  idle pacing (gated on effective input), `-flto=auto` + `--gc-sections` +
+  `strip --strip-unneeded` (binaries ~50% smaller: `976 KB` daemon, `1.1 MB`
+  OSK), OSK vector `.reserve()` calls, and dirty-rect glide trail damage.
+- **Dynamic gamepad navigation.** `step_focus()` now derives row/column counts
+  from the active layout (Full v5 / One-Hand v5 / Split).
+
+### Fixed
+- **Game Mode brightness settle gate (`steamwebhelper` readiness).** The 12s
+  settle countdown now waits until `steamwebhelper` is running (including
+  slow Steam updater launches and post-update re-execs) instead of starting on
+  the updater process and expiring too early.
+- **L1/R1 virtual desktop switching during trackpad use.** Trackpad motion and
+  scroll inertia no longer mark L1/R1 double-taps (or L1+R1 hold-delete) dirty.
+- **Glide-typing trace disappearance.** Fixed zero-size `DamageBox::include_rect`
+  skipping previous glide trail points.
+- **Ghost Wireframe vector icon contrast.** Added `2.6 px` dark under-strokes to
+  Cairo arrow triangles and the new 2×2 `Super` icon.
+
+---
+
 ## [v0.6.5] - 2026-12-15
 
 ### Changed

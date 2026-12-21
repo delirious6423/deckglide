@@ -281,54 +281,293 @@ public:
                 return std::string(stem.substr(0, stem.size() - 1));
             return std::string(stem);
         };
+        auto try_stem_variants = [&](std::string_view b, bool allow_y_i = true) {
+            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
+                try_stem(std::string(b) + "e"))
+                return true;
+            if (allow_y_i && !b.empty() && b.back() == 'i' &&
+                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
+                return true;
+            return false;
+        };
         if (ends("ies") && try_stem(std::string(w.substr(0, w.size() - 3)) + "y")) return true;
         if (ends("ied") && try_stem(std::string(w.substr(0, w.size() - 3)) + "y")) return true;
         if (ends("ing")) {
             const std::string_view b = w.substr(0, w.size() - 3);
-            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
-                try_stem(std::string(b) + "e"))
-                return true;
+            if (try_stem_variants(b, false)) return true;
             // -ie verbs: dying -> die (stem regains the i dropped before -ing)
             if (!b.empty() && b.back() == 'y' &&
                 try_stem(std::string(b.substr(0, b.size() - 1)) + "ie"))
                 return true;
         }
-        if (ends("ed")) {
-            const std::string_view b = w.substr(0, w.size() - 2);
-            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
-                try_stem(std::string(b) + "e"))
-                return true;
-        }
+        if (ends("ed") && try_stem_variants(w.substr(0, w.size() - 2), false)) return true;
         if (ends("ly")) {
             const std::string_view b = w.substr(0, w.size() - 2);
             if (try_stem(std::string(b))) return true;
-            // -ily from -y stems: happily -> happy
             if (!b.empty() && b.back() == 'i' &&
                 try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
                 return true;
         }
-        if (ends("est")) {
-            const std::string_view b = w.substr(0, w.size() - 3);
-            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
-                try_stem(std::string(b) + "e"))
-                return true;
-            if (!b.empty() && b.back() == 'i' &&
-                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
-                return true;
+        if (ends("est") && try_stem_variants(w.substr(0, w.size() - 3))) return true;
+        if (ends("er") && try_stem_variants(w.substr(0, w.size() - 2))) return true;
+        if (ends("ness") && try_stem_variants(w.substr(0, w.size() - 4))) return true;
+        if (ends("ment") && try_stem_variants(w.substr(0, w.size() - 4))) return true;
+        if (ends("able") && try_stem_variants(w.substr(0, w.size() - 4))) return true;
+        if (ends("ible") && try_stem_variants(w.substr(0, w.size() - 4))) return true;
+        if (ends("ful") && try_stem_variants(w.substr(0, w.size() - 3))) return true;
+        if (ends("less") && try_stem_variants(w.substr(0, w.size() - 4))) return true;
+        if (ends("ation")) {
+            const std::string_view b = w.substr(0, w.size() - 5);
+            if (try_stem_variants(b) || try_stem(std::string(b) + "ate")) return true;
         }
-        if (ends("er")) {
-            const std::string_view b = w.substr(0, w.size() - 2);
-            if (try_stem(std::string(b)) || try_stem(undoubled(b)) ||
-                try_stem(std::string(b) + "e"))
-                return true;
-            if (!b.empty() && b.back() == 'i' &&
-                try_stem(std::string(b.substr(0, b.size() - 1)) + "y"))
-                return true;
+        if (ends("tion")) {
+            const std::string_view b = w.substr(0, w.size() - 4);
+            if (try_stem_variants(b) || try_stem(std::string(b) + "te")) return true;
         }
         if (ends("es") && try_stem(std::string(w.substr(0, w.size() - 2)))) return true;
         if (ends("s") && !ends("ss") && try_stem(std::string(w.substr(0, w.size() - 1))))
             return true;
         return false;
+    }
+
+    // Unambiguous contraction expansions (plus standalone "i" -> "I").
+    // Checked before contains() because words like "dont"/"cant"/"im" appear
+    // in top-10k web-corpus wordlists without apostrophes. User-learned words
+    // in user_words_ override this map so tapping "keep dont" sticks.
+    static std::string_view lookup_contraction(std::string_view lower_word) {
+        struct Pair { std::string_view from, to; };
+        static constexpr Pair kTable[] = {
+            {"i", "I"},
+            {"im", "I'm"},
+            {"ive", "I've"},
+            {"dont", "don't"},
+            {"cant", "can't"},
+            {"wont", "won't"},
+            {"aint", "ain't"},
+            {"didnt", "didn't"},
+            {"doesnt", "doesn't"},
+            {"isnt", "isn't"},
+            {"wasnt", "wasn't"},
+            {"arent", "aren't"},
+            {"werent", "weren't"},
+            {"havent", "haven't"},
+            {"hasnt", "hasn't"},
+            {"hadnt", "hadn't"},
+            {"wouldnt", "wouldn't"},
+            {"couldnt", "couldn't"},
+            {"shouldnt", "shouldn't"},
+            {"youre", "you're"},
+            {"youve", "you've"},
+            {"youll", "you'll"},
+            {"youd", "you'd"},
+            {"theyre", "they're"},
+            {"theyve", "they've"},
+            {"theyll", "they'll"},
+            {"theyd", "they'd"},
+            {"thats", "that's"},
+            {"whats", "what's"},
+            {"whos", "who's"},
+            {"wheres", "where's"},
+            {"heres", "here's"},
+            {"theres", "there's"},
+        };
+        for (const auto& p : kTable) {
+            if (p.from == lower_word) return p.to;
+        }
+        return {};
+    }
+
+    // Suppress autocorrect inside shell commands, flags, file paths, or URLs.
+    static bool should_suppress_autocorrect(std::string_view hist_view) {
+        if (hist_view.empty()) return false;
+        // Find start of current word at the tail of history.
+        size_t wstart = hist_view.size();
+        while (wstart > 0 && std::isalpha(static_cast<unsigned char>(hist_view[wstart - 1]))) {
+            --wstart;
+        }
+        // Preceded directly by path/flag/URL/identifier syntax.
+        if (wstart > 0) {
+            const char prev = hist_view[wstart - 1];
+            if (prev == '/' || prev == '-' || prev == '_' || prev == '.' ||
+                prev == ':' || prev == '@' || prev == '~' || prev == '$' ||
+                prev == '\\') {
+                return true;
+            }
+        }
+        // Check if current word is preceded by a shell command keyword + space.
+        if (wstart >= 2 && hist_view[wstart - 1] == ' ') {
+            size_t p_end = wstart - 1;
+            size_t p_start = p_end;
+            while (p_start > 0 && !std::isspace(static_cast<unsigned char>(hist_view[p_start - 1]))) {
+                --p_start;
+            }
+            const std::string_view prev_tok = hist_view.substr(p_start, p_end - p_start);
+            if (prev_tok.find("://") != std::string_view::npos) return true;
+            static constexpr std::string_view kShellCmds[] = {
+                "sudo", "git", "cd", "ls", "cp", "mv", "rm", "cat", "grep",
+                "ssh", "scp", "curl", "wget", "podman", "docker", "systemctl",
+                "journalctl", "chmod", "chown", "mkdir", "pacman", "pip",
+                "python", "make", "distrobox", "qdbus6", "busctl"
+            };
+            for (const auto cmd : kShellCmds) {
+                if (prev_tok == cmd) return true;
+            }
+        }
+        return false;
+    }
+
+    static std::filesystem::path default_user_words_path() {
+        if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+            return std::filesystem::path(xdg) / "deckglide/user_words.txt";
+        }
+        if (const char* home = std::getenv("HOME"); home && *home) {
+            return std::filesystem::path(home) / ".config/deckglide/user_words.txt";
+        }
+        return {};
+    }
+
+    // Add a user-kept word to memory immediately and optionally persist it so
+    // future OSK sessions stop autocorrecting it.
+    bool learn_word(const std::string& raw_word, const std::filesystem::path& persist_path = {}) {
+        std::string w = raw_word;
+        if (!sanitize_dict_word(w)) return false;
+        for (const auto& u : user_words_) {
+            if (u.word == w) return false;
+        }
+        user_words_.push_back({w, compute_char_mask(w)});
+        if (!persist_path.empty()) {
+            std::error_code ec;
+            if (!persist_path.parent_path().empty()) {
+                std::filesystem::create_directories(persist_path.parent_path(), ec);
+            }
+            std::ofstream out(persist_path, std::ios::app);
+            if (out) {
+                out << w << "\n";
+                out.flush();
+            }
+        }
+        return true;
+    }
+
+    // Zero-RssAnon static bigram next-word predictor (sorted for binary search).
+    static std::vector<std::string> next_word_suggestions(std::string_view prev_lower_word,
+                                                          int top_n = 3) {
+        std::vector<std::string> out;
+        if (top_n <= 0 || prev_lower_word.empty()) return out;
+        struct Bigram {
+            std::string_view prev;
+            std::string_view next[3];
+        };
+        // Keep sorted lexicographically by `prev`.
+        static constexpr Bigram kBigrams[] = {
+            {"a",        {"lot", "few", "good"}},
+            {"about",    {"the", "it", "that"}},
+            {"all",      {"the", "good", "right"}},
+            {"am",       {"not", "going", "here"}},
+            {"and",      {"the", "i", "it"}},
+            {"are",      {"you", "we", "they"}},
+            {"as",       {"well", "soon", "a"}},
+            {"at",       {"the", "least", "all"}},
+            {"be",       {"able", "there", "sure"}},
+            {"but",      {"i", "it", "the"}},
+            {"by",       {"the", "now", "way"}},
+            {"can",      {"you", "i", "we"}},
+            {"can't",    {"wait", "believe", "find"}},
+            {"could",    {"you", "be", "not"}},
+            {"did",      {"you", "not", "it"}},
+            {"didn't",   {"mean", "know", "work"}},
+            {"do",       {"you", "not", "it"}},
+            {"don't",    {"know", "think", "have"}},
+            {"for",      {"the", "you", "me"}},
+            {"from",     {"the", "my", "here"}},
+            {"get",      {"it", "back", "the"}},
+            {"go",       {"to", "back", "ahead"}},
+            {"going",    {"to", "out", "on"}},
+            {"good",     {"morning", "idea", "luck"}},
+            {"got",      {"it", "to", "a"}},
+            {"great",    {"idea", "job", "work"}},
+            {"had",      {"a", "to", "the"}},
+            {"has",      {"a", "been", "to"}},
+            {"have",     {"a", "to", "been"}},
+            {"he",       {"is", "was", "will"}},
+            {"here",     {"is", "are", "you"}},
+            {"how",      {"are", "to", "much"}},
+            {"i",        {"am", "have", "think"}},
+            {"i'm",      {"not", "going", "sorry"}},
+            {"i've",     {"been", "got", "had"}},
+            {"if",       {"you", "it", "i"}},
+            {"in",       {"the", "a", "this"}},
+            {"is",       {"a", "the", "not"}},
+            {"it",       {"is", "was", "will"}},
+            {"it's",     {"a", "not", "just"}},
+            {"just",     {"a", "want", "got"}},
+            {"know",     {"what", "if", "how"}},
+            {"let",      {"me", "us", "you"}},
+            {"like",     {"a", "the", "to"}},
+            {"looks",    {"like", "good", "great"}},
+            {"make",     {"it", "sure", "a"}},
+            {"me",       {"know", "a", "the"}},
+            {"more",     {"than", "info", "time"}},
+            {"my",       {"own", "way", "best"}},
+            {"need",     {"to", "a", "help"}},
+            {"nice",     {"to", "one", "work"}},
+            {"no",       {"problem", "worries", "way"}},
+            {"not",      {"sure", "a", "the"}},
+            {"of",       {"the", "course", "all"}},
+            {"on",       {"the", "my", "it"}},
+            {"one",      {"of", "more", "second"}},
+            {"or",       {"not", "the", "maybe"}},
+            {"out",      {"of", "the", "there"}},
+            {"please",   {"let", "check", "send"}},
+            {"really",   {"good", "like", "need"}},
+            {"right",    {"now", "back", "there"}},
+            {"see",      {"you", "if", "what"}},
+            {"should",   {"be", "i", "we"}},
+            {"so",       {"i", "good", "we"}},
+            {"sounds",   {"good", "great", "like"}},
+            {"thank",    {"you", "", ""}},
+            {"thanks",   {"for", "a", "so"}},
+            {"that",     {"is", "was", "would"}},
+            {"that's",   {"a", "good", "right"}},
+            {"the",      {"same", "best", "first"}},
+            {"there",    {"is", "are", "was"}},
+            {"they",     {"are", "were", "will"}},
+            {"they're",  {"not", "going", "here"}},
+            {"think",    {"it", "so", "we"}},
+            {"this",     {"is", "was", "will"}},
+            {"to",       {"the", "be", "do"}},
+            {"try",      {"to", "it", "again"}},
+            {"up",       {"to", "with", "for"}},
+            {"want",     {"to", "a", "you"}},
+            {"was",      {"a", "the", "not"}},
+            {"we",       {"can", "are", "should"}},
+            {"well",     {"i", "that", "done"}},
+            {"what",     {"is", "are", "do"}},
+            {"when",     {"i", "you", "we"}},
+            {"where",    {"is", "are", "did"}},
+            {"why",      {"not", "is", "are"}},
+            {"will",     {"be", "have", "do"}},
+            {"with",     {"the", "you", "a"}},
+            {"would",    {"like", "be", "you"}},
+            {"you",      {"are", "can", "want"}},
+            {"you're",   {"welcome", "right", "not"}},
+        };
+        const size_t n = sizeof(kBigrams) / sizeof(kBigrams[0]);
+        size_t lo = 0, hi = n;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (kBigrams[mid].prev < prev_lower_word) lo = mid + 1;
+            else if (kBigrams[mid].prev > prev_lower_word) hi = mid;
+            else {
+                for (int k = 0; k < 3 && static_cast<int>(out.size()) < top_n; ++k) {
+                    if (!kBigrams[mid].next[k].empty()) {
+                        out.emplace_back(kBigrams[mid].next[k]);
+                    }
+                }
+                break;
+            }
+        }
+        return out;
     }
 
     // QWERTY neighbour test for the fat-finger substitution model: a typed
@@ -352,10 +591,18 @@ public:
     // Damerau-Levenshtein auto-correct with 26-bit character-mask pruning.
     // Returns empty string if lower_word is already valid or no close match exists.
     std::string auto_correct(const std::string& lower_word) const {
-        if (lower_word.size() < 2 || lower_word.size() > 24 || word_count() == 0) return {};
+        if (lower_word.empty() || lower_word.size() > 24) return {};
         for (char ch : lower_word) {
             if (ch < 'a' || ch > 'z') return {};
         }
+        // User-learned words always win (including overriding contractions).
+        for (const auto& uw : user_words_) {
+            if (uw.word == lower_word) return {};
+        }
+        if (auto c = lookup_contraction(lower_word); !c.empty()) {
+            return std::string(c);
+        }
+        if (lower_word.size() < 2 || word_count() == 0) return {};
         if (contains(lower_word)) return {};
 
         // Distance is capped at 1: at tap-typing accuracies a distance-2
@@ -424,8 +671,14 @@ public:
             eval_candidate(user_words_[i].word, user_words_[i].char_mask, static_cast<double>(i), -0.5);
         }
         if (hdr_) {
+            // Scan only the matching first-letter bucket via alpha_offsets:
+            // eval_candidate rejects w[0] != lower_word[0], so this gives
+            // identical results ~15-20x faster and scales to larger dicts.
+            const uint32_t c0 = static_cast<uint32_t>(lower_word[0] - 'a');
+            const uint32_t lo = hdr_->alpha_offsets[c0];
+            const uint32_t hi = hdr_->alpha_offsets[c0 + 1];
             const double rank_off = static_cast<double>(user_words_.size());
-            for (uint32_t i = 0; i < hdr_->word_count; ++i) {
+            for (uint32_t i = lo; i < hi; ++i) {
                 const DictEntry& e = entries_[i];
                 if (std::abs(static_cast<int>(e.len) - n) > max_dist) continue;
                 if (__builtin_popcount(q_mask ^ e.char_mask) > max_mask_diff) continue;

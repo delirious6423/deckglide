@@ -175,7 +175,7 @@ void test_typed_history_and_smart_bar() {
     TypedHistory empty_h;
     LastCommit no_commit;
     auto empty_bar = compute_smart_bar(empty_h, {}, no_commit);
-    check(empty_bar.size() == 1 && empty_bar[0].action == BarAction::WORD_DELETE && empty_bar[0].label == "word",
+    check(empty_bar.size() == 1 && empty_bar[0].action == BarAction::WORD_DELETE && empty_bar[0].label == "del word",
           "SmartBar: persistent word-delete pill present even with empty history");
 
     // SmartBar: ranking order correction-undo > undo-commit > delete-word (trailing, pinned right)
@@ -192,7 +192,7 @@ void test_typed_history_and_smart_bar() {
           "SmartBar: rank 1 action is correction-undo");
     check(items[3].kind == BarKind::ACTION && items[3].action == BarAction::UNDO_COMMIT && items[3].label == "undo",
           "SmartBar: rank 2 action is undo-commit");
-    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::WORD_DELETE && items[4].label == "word",
+    check(items[4].kind == BarKind::ACTION && items[4].action == BarAction::WORD_DELETE && items[4].label == "del word",
           "SmartBar: delete-word pill trails (pinned right, beside Backspace)");
 
     auto rects = compute_bar_rects(items, 1280);
@@ -231,16 +231,50 @@ void test_typed_history_and_smart_bar() {
     check(actions_in_right, "SmartBar split: all ACTION pills stay inside right panel");
     check(rects[0].y + rects[0].h + 6.0 < gy, "SmartBar: pill hit area ends above number row (grid_y)");
 
-    // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key.
+    // hit_test grid-edge tolerance: clamped cursor at exact right edge hits last key (PgDn on Full v5).
     {
         PanelRect lp2{}, rp2{};
         double gx2 = 0, gy2 = 0, gw2 = 0, gh2 = 0;
         auto lrects = compute_layout(1280, 360, false, lp2, rp2, gx2, gy2, gw2, gh2);
         const double ymid = lrects[0].y + lrects[0].h * 0.5;
-        check(hit_test(lrects, gx2 + gw2, ymid) == 11,
-              "HitTest: exact right grid edge hits last key in row");
+        const int edge_idx = hit_test(lrects, gx2 + gw2, ymid);
+        check(edge_idx >= 0 && lrects[edge_idx].def && lrects[edge_idx].def->code == KEY_PAGEDOWN,
+              "HitTest: exact right grid edge hits last key in row (PgDn)");
         check(hit_test(lrects, gx2 + gw2 + 5.0, ymid) == -1,
               "HitTest: beyond right edge (outside tolerance) misses");
+
+        // Verify v5 Full asymmetric rails, ANSI uniform pitch, arrows, TKL nav cluster, Super, Close, and Macro slots
+        double q_w = 0, a_w = 0, z_w = 0, left_arrow_w = 0, pgup_w = 0, home_w = 0;
+        bool has_home = false, has_end = false, has_del = false, has_pgup = false, has_pgdn = false, has_super = false;
+        int close_row = -1, bksp_row = -1;
+        int macro_count = 0;
+        for (const auto& kr : lrects) {
+            if (!kr.def) continue;
+            if (kr.def->code == KEY_Q) q_w = kr.w;
+            if (kr.def->code == KEY_A) a_w = kr.w;
+            if (kr.def->code == KEY_Z) z_w = kr.w;
+            if (kr.def->code == KEY_LEFT) left_arrow_w = kr.w;
+            if (kr.def->code == KEY_PAGEUP) { has_pgup = true; pgup_w = kr.w; }
+            if (kr.def->code == KEY_PAGEDOWN) has_pgdn = true;
+            if (kr.def->code == KEY_HOME) { has_home = true; home_w = kr.w; }
+            if (kr.def->code == KEY_END) has_end = true;
+            if (kr.def->code == KEY_DELETE) has_del = true;
+            if (kr.def->code == KEY_BACKSPACE) bksp_row = kr.row;
+            if (kr.def->special == SpecialKey::SUPER) has_super = true;
+            if (kr.def->special == SpecialKey::CLOSE) close_row = kr.row;
+            if (kr.def->special == SpecialKey::MACRO_1 ||
+                kr.def->special == SpecialKey::MACRO_2 ||
+                kr.def->special == SpecialKey::MACRO_3) ++macro_count;
+        }
+        check(std::abs(q_w - a_w) < 0.05 && std::abs(a_w - z_w) < 0.05 && q_w > 65.0 && q_w < 68.0,
+              "FullV5: uniform ANSI 1u key width across q/a/z rows (~66.7px)");
+        check(left_arrow_w >= 46.5, "FullV5: right-rail arrow width widened to >= 46.5px");
+        check(has_pgup && has_pgdn && std::abs(pgup_w - home_w) < 0.05 &&
+              has_home && has_end && has_del && has_super && close_row == 4 && bksp_row == 0 && macro_count == 3,
+              "FullV5: PgUp/PgDn match Home/End on nav rail; Super + Close sit on Row 4 away from Bksp");
+        auto slots = parse_macro_slots("copy, refresh, bogus");
+        check(slots[0] == "copy" && slots[1] == "refresh" && slots[2] == "copy",
+              "FullV5: parse_macro_slots trims whitespace and falls back cleanly");
     }
 }
 
@@ -520,6 +554,57 @@ void test_auto_correct_and_keep() {
     auto items = compute_smart_bar(h, {}, LastCommit{}, cu);
     check(!items.empty() && items[0].action == BarAction::KEEP_ORIGINAL && items[0].label == "keep teh",
           "AutoCorrect: SmartBar surfaces 'keep teh' first");
+
+    // Contraction expansion + standalone "i" -> "I" + user-learned override
+    GlideEngine eng_c;
+    eng_c.load_words({"dont", "cant", "im", "the", "happy", "move", "use", "help", "create", "fear"});
+    check(eng_c.auto_correct("dont") == "don't", "AutoCorrect: 'dont' -> \"don't\"");
+    check(eng_c.auto_correct("cant") == "can't", "AutoCorrect: 'cant' -> \"can't\"");
+    check(eng_c.auto_correct("im") == "I'm", "AutoCorrect: 'im' -> \"I'm\"");
+    check(eng_c.auto_correct("i") == "I", "AutoCorrect: standalone 'i' -> \"I\"");
+    check(eng_c.learn_word("dont"), "AutoCorrect: learn_word('dont') accepts new word");
+    check(eng_c.auto_correct("dont").empty(), "AutoCorrect: learned word overrides contraction");
+
+    // Extended suffix stems in contains()
+    check(eng_c.contains("happiness"), "Contains: -ness suffix (happiness->happy)");
+    check(eng_c.contains("movement"), "Contains: -ment suffix (movement->move)");
+    check(eng_c.contains("usable"), "Contains: -able suffix (usable->use)");
+    check(eng_c.contains("helpful"), "Contains: -ful suffix (helpful->help)");
+    check(eng_c.contains("creation"), "Contains: -tion suffix (creation->create)");
+    check(eng_c.contains("fearless"), "Contains: -less suffix (fearless->fear)");
+
+    // Shell / path / URL suppression
+    check(GlideEngine::should_suppress_autocorrect("/usr/bin/gti"), "Suppress: path component");
+    check(GlideEngine::should_suppress_autocorrect("ls --hel"), "Suppress: CLI flag");
+    check(GlideEngine::should_suppress_autocorrect("sudo sytemctl"), "Suppress: shell command arg");
+    check(GlideEngine::should_suppress_autocorrect("https://exmple"), "Suppress: URL");
+    check(!GlideEngine::should_suppress_autocorrect("hello teh"), "Suppress: normal prose allowed");
+
+    // Bigram next-word suggestions
+    auto b_thank = GlideEngine::next_word_suggestions("thank", 3);
+    check(b_thank.size() == 1 && b_thank[0] == "you", "Bigram: 'thank' -> {'you'}");
+    auto b_going = GlideEngine::next_word_suggestions("going", 3);
+    check(b_going.size() == 3 && b_going[0] == "to", "Bigram: 'going' -> starts with 'to'");
+    check(GlideEngine::next_word_suggestions("zzzzz", 3).empty(), "Bigram: unknown -> empty");
+
+    // Pinned left macro pills + centered suggestions + pinned right word-delete
+    {
+        std::vector<BarItem> pinned = {
+            {BarKind::ACTION, BarAction::MACRO_CTRL_C, "Ctrl+C", {}},
+            {BarKind::ACTION, BarAction::MACRO_CTRL_R, "Ctrl+R", {}},
+            {BarKind::ACTION, BarAction::MACRO_PASTE,  "Paste",  {}},
+            {BarKind::WORD,   BarAction::NONE,         "hello",  "hello"},
+            {BarKind::WORD,   BarAction::NONE,         "help",   "help"},
+            {BarKind::ACTION, BarAction::WORD_DELETE,  "word",   {}},
+        };
+        auto pr = compute_bar_rects(pinned, 1280, false, 0, 0, 0, 0, 360, true);
+        check(pr[0].x == 14.0 && pr[1].x > pr[0].x && pr[2].x > pr[1].x,
+              "SmartBar: pinned macros sit left-to-right at left edge");
+        check(pr[3].x > pr[2].x + pr[2].w && pr[4].x + pr[4].w < pr[5].x,
+              "SmartBar: word suggestions stay centered between left and right pins");
+        check(std::abs((pr[5].x + pr[5].w) - (1280.0 - 14.0)) < 0.5,
+              "SmartBar: WORD_DELETE stays pinned to right edge");
+    }
 }
 
 
@@ -576,12 +661,12 @@ void test_word_delete_and_config() {
     // can delete externally inserted (dictated/pasted) text too.
     TypedHistory h;
     auto empty_items = compute_smart_bar(h, {}, LastCommit{});
-    check(empty_items.size() == 1 && empty_items[0].action == BarAction::WORD_DELETE && empty_items[0].label == "word",
+    check(empty_items.size() == 1 && empty_items[0].action == BarAction::WORD_DELETE && empty_items[0].label == "del word",
           "WordDelete: shown even when history is empty (dictation-safe)");
 
     for (char c : std::string("hello world ")) h.push_char(c);
     auto items = compute_smart_bar(h, {}, LastCommit{});
-    check(items.size() == 1 && items[0].action == BarAction::WORD_DELETE && items[0].label == "word",
+    check(items.size() == 1 && items[0].action == BarAction::WORD_DELETE && items[0].label == "del word",
           "WordDelete: shown when history is non-empty");
     h.pop_word();
     check(h.view() == "hello ", "WordDelete: pop_word trims trailing spaces and last word");
@@ -1457,18 +1542,29 @@ void test_config_hardening() {
         auto ch2 = deckglide::load_config(tmp_cfg, &prevh);
         check(ch2.osk_one_hand == "right", "CfgHard: invalid osk_one_hand retains previous");
     }
-    // One-hand panel geometry: narrow layout keeps every key inside the panel.
+    // One-hand panel geometry: narrow v5 layout keeps every key inside the panel
+    // and mirrors the Macro Rail to the inner edge when Left-docked.
     {
         deckglide::osk::PanelRect lp3{}, rp3{};
         double gx3 = 0, gy3 = 0, gw3 = 0, gh3 = 0;
-        auto prects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3);
+        auto prects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3, false);
         bool inside = !prects.empty();
         for (const auto& r : prects) {
             if (r.x < gx3 || r.y < gy3 || r.x + r.w > gx3 + gw3 + 1.0 || r.y + r.h > gy3 + gh3 + 1.0) inside = false;
         }
         check(inside, "OneHand: all keys inside 640x360 panel grid");
         const double ymid = prects[0].y + prects[0].h * 0.5;
-        check(deckglide::osk::hit_test(prects, gx3 + gw3, ymid) == 11, "OneHand: right edge of panel hits last key");
+        const int edge_idx = deckglide::osk::hit_test(prects, gx3 + gw3, ymid);
+        check(edge_idx >= 0 && prects[edge_idx].def && prects[edge_idx].def->code == KEY_BACKSPACE,
+              "OneHand: right edge of right-docked panel hits Bksp");
+
+        auto lrects = deckglide::osk::compute_layout(640, 360, false, lp3, rp3, gx3, gy3, gw3, gh3, true);
+        const int ledge_idx = deckglide::osk::hit_test(lrects, gx3 + gw3, ymid);
+        check(ledge_idx >= 0 && lrects[ledge_idx].def && lrects[ledge_idx].def->code == KEY_ESC,
+              "OneHand: left-docked panel mirrors Macro Rail (Esc) to inner right edge");
+        double q_w = 0;
+        for (const auto& r : prects) if (r.def && r.def->code == KEY_Q) q_w = r.w;
+        check(q_w >= 48.0, "OneHand: 10-col QWERTY keys are >= 48px wide");
     }
 
     // Config version / migration: absent version loads as-is (no auto-edit).
@@ -1614,7 +1710,9 @@ void test_pr1_mmap_dictionary_zero_anon() {
     GlideEngine eng;
     check(eng.mmap_dictionary_file(tmp_bin), "PR1: mmap_dictionary_file maps words.bin");
     check(eng.is_mmapped(), "PR1: GlideEngine reports is_mmapped() == true");
-    check(eng.word_count() == 9963, "PR1: mapped dictionary contains the documented 9963 words");
+    check(eng.word_count() >= 10200, "PR1: mapped dictionary contains expanded wordlist (>=10200 words)");
+    check(eng.contains("systemd") && eng.contains("steamos") && eng.contains("deckglide"),
+          "PR1: expanded dictionary includes Linux/SteamOS terms");
     check(eng.contains("keyboard") && eng.contains("steam") && !eng.contains("kyeboard"),
           "PR1: O(log N) binary search contains() works on mmapped arena");
     check(eng.auto_correct("kyeboard") == "keyboard",

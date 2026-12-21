@@ -1,12 +1,14 @@
 CXX       ?= g++
 CC        ?= gcc
-CXXFLAGS  ?= -std=c++20 -O2 -Wall -Wextra -pthread -static-libstdc++ -static-libgcc
+STRIP     ?= strip
+CXXFLAGS  ?= -std=c++20 -O2 -Wall -Wextra -pthread -ffunction-sections -fdata-sections -flto=auto -static-libstdc++ -static-libgcc
+LDFLAGS   ?= -Wl,--gc-sections
 CFLAGS    ?= -O2 -Wall
 TARGET    := build/deckglide
 OSK_BIN   := build/deckglide-osk
 WORDS_BIN := build/words.bin
 SRCS      := src/main.cpp
-HDRS      := src/keycodes.hpp src/config.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp src/brightness.hpp src/double_tap.hpp
+HDRS      := src/keycodes.hpp src/config.hpp src/dbus_client.hpp src/steam_watch.hpp src/uinput_device.hpp src/hid_deck.hpp src/osk_ipc.hpp src/pad_tracker.hpp src/brightness.hpp src/double_tap.hpp
 
 SYS_WLR_XML   := /usr/share/wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml
 SYS_XDG_XML   := /usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
@@ -29,7 +31,8 @@ all: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 
 $(TARGET): $(SRCS) $(HDRS)
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(SRCS) -o $(TARGET)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(SRCS) -ldl -o $(TARGET)
+	@command -v $(STRIP) >/dev/null 2>&1 && $(STRIP) --strip-unneeded $(TARGET) || true
 
 $(LAYER_H): $(WLR_LAYER_XML)
 	@mkdir -p $(GEN_DIR)
@@ -51,7 +54,8 @@ $(OSK_BIN): src/osk/main.cpp src/osk/layout.hpp src/osk/glide.hpp src/osk/smart_
 	@mkdir -p build
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(XDG_C) -o $(GEN_DIR)/xdg-shell.o
 	$(CC) $(CFLAGS) -I$(GEN_DIR) -c $(LAYER_C) -o $(GEN_DIR)/wlr-layer-shell.o
-	$(CXX) $(CXXFLAGS) -I$(GEN_DIR) $(OSK_CFLAGS) src/osk/main.cpp $(GEN_DIR)/xdg-shell.o $(GEN_DIR)/wlr-layer-shell.o $(OSK_LIBS) -ldl -o $(OSK_BIN)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -I$(GEN_DIR) $(OSK_CFLAGS) src/osk/main.cpp $(GEN_DIR)/xdg-shell.o $(GEN_DIR)/wlr-layer-shell.o $(OSK_LIBS) -ldl -o $(OSK_BIN)
+	@command -v $(STRIP) >/dev/null 2>&1 && $(STRIP) --strip-unneeded $(OSK_BIN) || true
 
 $(WORDS_BIN): $(OSK_BIN) data/words.txt
 	./$(OSK_BIN) --compile-dict data/words.txt $(WORDS_BIN)
@@ -94,9 +98,9 @@ test: $(TEST_BIN)
 	@head_v=$$(sed -n 's/^## \[v\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1); \
 	if [ "$$head_v" != "$(VERSION)" ]; then echo "test: CHANGELOG top version ($$head_v) != kDeckGlideVersion ($(VERSION))" >&2; exit 1; fi
 
-$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk/cmd_queue.hpp src/brightness.hpp src/double_tap.hpp src/steam_watch.hpp src/uinput_device.hpp
+$(TEST_BIN): $(TEST_SRCS) src/pad_tracker.hpp src/config.hpp src/keycodes.hpp src/osk_ipc.hpp src/osk/glide.hpp src/osk/layout.hpp src/osk/smart_bar.hpp src/osk/mod_state.hpp src/osk/pad_filter.hpp src/osk/repeat_curve.hpp src/osk/gamescope_x11.hpp src/osk/cmd_queue.hpp src/brightness.hpp src/dbus_client.hpp src/double_tap.hpp src/steam_watch.hpp src/uinput_device.hpp
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(TEST_SRCS) -ldl -o $(TEST_BIN)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(TEST_SRCS) -ldl -o $(TEST_BIN)
 
 memcheck: $(TARGET)
 	@set -eu; \

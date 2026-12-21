@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "dbus_client.hpp"
+
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -134,23 +138,68 @@ public:
         discover();
     }
 
+    ~BacklightTracker() { close_cur_fd(); }
+    BacklightTracker(const BacklightTracker&) = delete;
+    BacklightTracker& operator=(const BacklightTracker&) = delete;
+    BacklightTracker(BacklightTracker&& o) noexcept
+        : base_path_(std::move(o.base_path_)),
+          state_path_(std::move(o.state_path_)),
+          device_name_(std::move(o.device_name_)),
+          cur_fd_(o.cur_fd_),
+          cached_max_(o.cached_max_),
+          logged_hw_fail_(o.logged_hw_fail_),
+          logged_state_fail_(o.logged_state_fail_) {
+        o.cur_fd_ = -1;
+    }
+
     const std::filesystem::path& state_path() const { return state_path_; }
     const std::string& device_name() const { return device_name_; }
 
     std::optional<long long> read_current() const {
-        return device_name_.empty() ? std::nullopt : read_long(device_path() / "brightness");
+        if (device_name_.empty()) return std::nullopt;
+        if (cur_fd_ < 0) {
+            cur_fd_ = ::open((device_path() / "brightness").c_str(), O_RDONLY | O_CLOEXEC);
+            if (cur_fd_ < 0) return std::nullopt;
+        }
+        auto val = pread_long(cur_fd_);
+        if (!val) {
+            close_cur_fd();
+            // Retry once with a fresh open (handles device reset/hotplug).
+            cur_fd_ = ::open((device_path() / "brightness").c_str(), O_RDONLY | O_CLOEXEC);
+            if (cur_fd_ < 0) return std::nullopt;
+            val = pread_long(cur_fd_);
+            if (!val) close_cur_fd();
+        }
+        return val;
     }
     std::optional<long long> read_max() const {
-        return device_name_.empty() ? std::nullopt : read_long(device_path() / "max_brightness");
+        if (device_name_.empty()) return std::nullopt;
+        if (base_path_ == "/sys/class/backlight" && cached_max_) return cached_max_;
+        auto val = read_long(device_path() / "max_brightness");
+        if (val && *val > 0 && base_path_ == "/sys/class/backlight") cached_max_ = val;
+        return val;
     }
 
     std::optional<Saved> load_saved() const {
         if (state_path_.empty()) return std::nullopt;
-        std::ifstream in(state_path_);
-        if (!in) return std::nullopt;
-        long long raw = 0, mx = 0;
+        int fd = ::open(state_path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return std::nullopt;
+        char buf[64];
+        ssize_t n = 0;
+        do { n = ::read(fd, buf, sizeof(buf) - 1); } while (n < 0 && errno == EINTR);
+        ::close(fd);
+        if (n <= 0) return std::nullopt;
+        buf[n] = '\0';
+        char* end1 = nullptr;
+        errno = 0;
+        long long raw = std::strtoll(buf, &end1, 10);
+        if (end1 == buf || errno == ERANGE) return std::nullopt;
+        char* end2 = nullptr;
+        errno = 0;
+        long long mx = std::strtoll(end1, &end2, 10);
+        if (end2 == end1 || errno == ERANGE) return std::nullopt;
         // Bound like read_long: absurd values would overflow the scaling cast in restore_outcome.
-        if (!(in >> raw >> mx) || raw < 0 || mx <= 0 || raw > 100000000LL || mx > 100000000LL)
+        if (raw < 0 || mx <= 0 || raw > 100000000LL || mx > 100000000LL)
             return std::nullopt;
         return Saved{raw, mx};
     }
@@ -206,15 +255,45 @@ public:
 private:
     std::filesystem::path device_path() const { return base_path_ / device_name_; }
 
-    static std::optional<long long> read_long(const std::filesystem::path& p) {
-        std::ifstream in(p);
-        if (!in) return std::nullopt;
-        long long v = 0;
-        if (!(in >> v) || v < 0 || v > 100000000LL) return std::nullopt;
+    void close_cur_fd() const {
+        if (cur_fd_ >= 0) {
+            ::close(cur_fd_);
+            cur_fd_ = -1;
+        }
+    }
+
+    static std::optional<long long> parse_long_buf(const char* buf) {
+        char* end = nullptr;
+        errno = 0;
+        long long v = std::strtoll(buf, &end, 10);
+        if (end == buf || errno == ERANGE || v < 0 || v > 100000000LL) return std::nullopt;
         return v;
     }
 
+    static std::optional<long long> pread_long(int fd) {
+        char buf[32];
+        ssize_t n = 0;
+        do { n = ::pread(fd, buf, sizeof(buf) - 1, 0); } while (n < 0 && errno == EINTR);
+        if (n <= 0) return std::nullopt;
+        buf[n] = '\0';
+        return parse_long_buf(buf);
+    }
+
+    static std::optional<long long> read_long(const std::filesystem::path& p) {
+        int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return std::nullopt;
+        char buf[32];
+        ssize_t n = 0;
+        do { n = ::read(fd, buf, sizeof(buf) - 1); } while (n < 0 && errno == EINTR);
+        ::close(fd);
+        if (n <= 0) return std::nullopt;
+        buf[n] = '\0';
+        return parse_long_buf(buf);
+    }
+
     void discover() {
+        close_cur_fd();
+        cached_max_.reset();
         try {
             std::error_code ec;
             std::vector<std::string> names;
@@ -262,23 +341,34 @@ private:
 
     bool try_screen_brightness(long long value) {
         if (base_path_ != "/sys/class/backlight" || device_name_.empty()) return false;
+        // Skip KDE ScreenBrightness quickly outside KDE (e.g. Game Mode) so we
+        // don't burn a subprocess or 500ms sysfs poll before falling back.
+        const char* xdg_desk = std::getenv("XDG_CURRENT_DESKTOP");
+        if (xdg_desk && *xdg_desk && std::string(xdg_desk).find("KDE") == std::string::npos)
+            return false;
         auto mx = read_max();
         if (!mx || *mx <= 0) return false;
         const long long pct = (value * 10000 + *mx / 2) / *mx;
-        const std::string cmd =
-            "timeout 3 busctl --user call org.kde.ScreenBrightness "
-            "/org/kde/ScreenBrightness/display0 org.kde.ScreenBrightness.Display "
-            "SetBrightness iu " +
-            std::to_string(pct) + " 0 2>/dev/null";
-        FILE* pipe = ::popen(cmd.c_str(), "r");
-        if (!pipe) return false;
-        char buf[256];
-        while (std::fgets(buf, sizeof(buf), pipe)) {
+        const auto drc = shared_dbus_client().set_screen_brightness(static_cast<int32_t>(pct));
+        if (drc == DbusClient::BrightnessResult::Failed) {
+            return false; // D-Bus reachable but PowerDevil/ScreenBrightness absent or errored
         }
-        (void)::pclose(pipe);
+        if (drc == DbusClient::BrightnessResult::Unavailable) {
+            const std::string cmd =
+                "timeout 3 busctl --user call org.kde.ScreenBrightness "
+                "/org/kde/ScreenBrightness/display0 org.kde.ScreenBrightness.Display "
+                "SetBrightness iu " +
+                std::to_string(pct) + " 0 2>/dev/null";
+            FILE* pipe = ::popen(cmd.c_str(), "r");
+            if (!pipe) return false;
+            char buf[256];
+            while (std::fgets(buf, sizeof(buf), pipe)) {
+            }
+            (void)::pclose(pipe);
+        }
         const long long tol = std::max<long long>(1, *mx / 200);
         for (int i = 0; i < 10; ++i) {
-            auto now = read_long(device_path() / "brightness");
+            auto now = read_current();
             if (now && std::llabs(*now - value) <= tol) return true;
             ::usleep(50 * 1000);
         }
@@ -343,6 +433,8 @@ private:
     std::filesystem::path base_path_;
     std::filesystem::path state_path_;
     std::string device_name_;
+    mutable int cur_fd_ = -1;
+    mutable std::optional<long long> cached_max_;
     bool logged_hw_fail_ = false;
     bool logged_state_fail_ = false;
 };

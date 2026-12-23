@@ -1,0 +1,11 @@
+[Unit]
+Description=DeckGlide early-boot screen brightness restore
+After=dbus.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/deckglide --restore-brightness
+
+[Install]
+WantedBy=default.target

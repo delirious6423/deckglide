@@ -985,6 +985,37 @@ void test_brightness_tracker() {
         auto infoc = tc.restore();
         check(infoc && infoc->raw == 138001 && read_file(dev / "brightness") == "138001",
               "BrightnessGate: cold-boot restore writes saved 23% over firmware default");
+
+        // Cold-boot monotonic uptime regression: at 12s uptime (CLOCK_MONOTONIC < 30s)
+        // with last_try_ms == 0, the first startup restore attempt must fire immediately
+        // instead of stalling until uptime hits 30s.
+        check(deckglide::startup_brightness_restore_due(false, false, 0, 12000, 0),
+              "BrightnessStartup: first try fires immediately at 12s cold-boot uptime");
+        check(deckglide::startup_brightness_restore_due(false, false, 0, 500, 0),
+              "BrightnessStartup: first try fires immediately even at 0.5s uptime");
+        check(!deckglide::startup_brightness_restore_due(true, false, 0, 12000, 0),
+              "BrightnessStartup: already done never re-fires");
+        check(!deckglide::startup_brightness_restore_due(false, true, 0, 12000, 0),
+              "BrightnessStartup: paused/gated for Steam does not fire");
+        // Retry backoff after transient failure: 2s -> 5s -> 15s -> 30s, capped at max_tries.
+        check(!deckglide::startup_brightness_restore_due(false, false, 1, 13500, 12000),
+              "BrightnessStartup: retry #1 waits 2s");
+        check(deckglide::startup_brightness_restore_due(false, false, 1, 14000, 12000),
+              "BrightnessStartup: retry #1 due at +2s");
+        check(!deckglide::startup_brightness_restore_due(false, false, 2, 18999, 14000),
+              "BrightnessStartup: retry #2 waits 5s");
+        check(deckglide::startup_brightness_restore_due(false, false, 2, 19000, 14000),
+              "BrightnessStartup: retry #2 due at +5s");
+        check(!deckglide::startup_brightness_restore_due(false, false, 3, 33999, 19000),
+              "BrightnessStartup: retry #3 waits 15s");
+        check(deckglide::startup_brightness_restore_due(false, false, 3, 34000, 19000),
+              "BrightnessStartup: retry #3 due at +15s");
+        check(!deckglide::startup_brightness_restore_due(false, false, 4, 63999, 34000),
+              "BrightnessStartup: retry #4 waits 30s");
+        check(deckglide::startup_brightness_restore_due(false, false, 4, 64000, 34000),
+              "BrightnessStartup: retry #4 due at +30s");
+        check(!deckglide::startup_brightness_restore_due(false, false, 12, 999999, 0),
+              "BrightnessStartup: stops after max_tries");
     }
 
     // User-won during startup grace / Steam pause: polling captures the change, so a

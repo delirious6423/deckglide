@@ -17,6 +17,7 @@ All notable changes to **DeckGlide** are documented in this file.
 - **Dynamic D-Pad/stick focus:** `step_focus()` derives row/column counts from the active layout.
 
 ### Fixed
+- **Cold-boot brightness restore:** Fixed the `CLOCK_MONOTONIC < 30 s` stall where default-initialized `last_bright_try{}` delayed initial restore until 30 s after kernel boot; daemon now restores immediately once Steam state is checked (with `2 s → 5 s → 15 s → 30 s` retry backoff), and added `deckglide --restore-brightness` + `deckglide-brightness.service` (`default.target`) to dim the panel early before Plasma/PowerDevil finish starting.
 - **Game Mode brightness settle:** Waits for `steamwebhelper` (including slow updater launches/re-execs) before starting the `12 s` countdown; `SteamWatcher` rescans `/proc` immediately when a cached PID exits.
 - **L1/R1 desktop switching:** Trackpad motion/scroll no longer marks taps dirty.
 - **Review fixes & polish:** `R5` selects the first `WORD` pill after `Layout`; Full v5 `Alt` stays `Alt` on the Symbols layer; same-frame L-pad `Layout` tap cancels gestures and defers R-pad; `persist_config_key()` guards read errors, replaces keys in any section, and uses a PID-scoped temp file; `Esc` clears `TypedHistory`; unmatched glides clear stale preview pills; `osk_macros` hot-reload repaints; restored glide trail and Ghost vector under-strokes.

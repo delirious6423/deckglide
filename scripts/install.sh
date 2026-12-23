@@ -40,6 +40,8 @@ DATA_DIR="$SCRIPT_DIR"
 [ -f "$SCRIPT_DIR/../data/words.txt" ] && DATA_DIR="$SCRIPT_DIR/../data"
 SVC_FILE="$SCRIPT_DIR/deckglide.service"
 [ -f "$SCRIPT_DIR/../systemd/deckglide.service" ] && SVC_FILE="$SCRIPT_DIR/../systemd/deckglide.service"
+BRIGHT_SVC_FILE="$SCRIPT_DIR/deckglide-brightness.service"
+[ -f "$SCRIPT_DIR/../systemd/deckglide-brightness.service" ] && BRIGHT_SVC_FILE="$SCRIPT_DIR/../systemd/deckglide-brightness.service"
 
 [ -f "$SVC_FILE" ] || { echo "Error: service file not found: $SVC_FILE" >&2; exit 1; }
 
@@ -122,8 +124,15 @@ fi
 
 cp "$SVC_FILE" "$CONFIG_HOME/systemd/user/deckglide.service.new"
 mv -f "$CONFIG_HOME/systemd/user/deckglide.service.new" "$CONFIG_HOME/systemd/user/deckglide.service"
+if [ -f "$BRIGHT_SVC_FILE" ]; then
+    cp "$BRIGHT_SVC_FILE" "$CONFIG_HOME/systemd/user/deckglide-brightness.service.new"
+    mv -f "$CONFIG_HOME/systemd/user/deckglide-brightness.service.new" "$CONFIG_HOME/systemd/user/deckglide-brightness.service"
+fi
 systemctl --user daemon-reload || echo "Warning: 'systemctl --user daemon-reload' failed (no user session?); start the service manually with: systemctl --user restart deckglide" >&2
 systemctl --user enable deckglide.service || echo "Warning: 'systemctl --user enable deckglide.service' failed; enable it manually if needed." >&2
+if [ -f "$CONFIG_HOME/systemd/user/deckglide-brightness.service" ]; then
+    systemctl --user enable deckglide-brightness.service || echo "Warning: 'systemctl --user enable deckglide-brightness.service' failed; enable it manually if needed." >&2
+fi
 systemctl --user restart deckglide.service || echo "Warning: 'systemctl --user restart deckglide.service' failed; start it manually with: systemctl --user start deckglide" >&2
 
 echo "DeckGlide installed and running!"

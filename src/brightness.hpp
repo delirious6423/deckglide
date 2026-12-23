@@ -27,6 +27,29 @@ inline bool brightness_user_won(const std::optional<long long>& initial,
     return initial && current && *current != *initial;
 }
 
+// Startup brightness restore pacing: attempt immediately on the first try
+// (tries == 0) once not paused/gated for Steam, regardless of CLOCK_MONOTONIC
+// uptime on cold boot. Subsequent retries after a failure back off quickly.
+inline long long startup_brightness_retry_delay_ms(int tries) {
+    if (tries <= 0) return 0;
+    if (tries == 1) return 2000;
+    if (tries == 2) return 5000;
+    if (tries == 3) return 15000;
+    return 30000;
+}
+
+inline bool startup_brightness_restore_due(bool startup_restore_done,
+                                           bool paused_or_gated,
+                                           int tries,
+                                           long long now_ms,
+                                           long long last_try_ms,
+                                           int max_tries = 12) {
+    if (startup_restore_done || paused_or_gated || tries >= max_tries)
+        return false;
+    if (tries <= 0) return true;
+    return (now_ms - last_try_ms) >= startup_brightness_retry_delay_ms(tries);
+}
+
 // Settle gate for Steam/Gaming Mode entry. Steam reapplies its own stored
 // brightness shortly after the real Steam UI (steamwebhelper) starts; from
 // sysfs alone that automatic apply is indistinguishable from a deliberate
@@ -382,7 +405,7 @@ private:
                             (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
             if (!ok) return false;
         }
-        const std::string cmd = "timeout 5 pkexec /usr/bin/steamos-polkit-helpers/steamos-priv-write " +
+        const std::string cmd = "timeout 5 pkexec --disable-internal-agent /usr/bin/steamos-polkit-helpers/steamos-priv-write " +
                                 (device_path() / "brightness").string() + " " +
                                 std::to_string(value) + " 2>/dev/null";
         FILE* pipe = ::popen(cmd.c_str(), "r");

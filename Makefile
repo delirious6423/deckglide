@@ -73,11 +73,12 @@ dist: $(TARGET) $(OSK_BIN) $(WORDS_BIN)
 	cp $(OSK_BIN) $$STAGE/deckglide-osk; \
 	cp $(WORDS_BIN) $$STAGE/words.bin; \
 	cp systemd/deckglide.service $$STAGE/deckglide.service; \
+	cp systemd/deckglide-brightness.service $$STAGE/deckglide-brightness.service; \
 	cp data/words.txt $$STAGE/words.txt; \
 	cp -r data/kwin/deckglide-virtual-desktops $$STAGE/kwin/; \
 	cp scripts/install.sh scripts/uninstall.sh $$STAGE/; \
 	cp LICENSE NOTICE README.md CHANGELOG.md $$STAGE/; \
-	for f in deckglide deckglide-osk words.bin deckglide.service words.txt install.sh uninstall.sh LICENSE NOTICE README.md CHANGELOG.md \
+	for f in deckglide deckglide-osk words.bin deckglide.service deckglide-brightness.service words.txt install.sh uninstall.sh LICENSE NOTICE README.md CHANGELOG.md \
 	         kwin/deckglide-virtual-desktops/contents/code/main.js \
 	         kwin/deckglide-virtual-desktops/metadata.json; do \
 		test -f $$STAGE/$$f || { echo "dist: missing $$STAGE/$$f" >&2; exit 1; }; \

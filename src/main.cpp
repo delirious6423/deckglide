@@ -525,6 +525,22 @@ int run_doctor() {
     return failures == 0 ? 0 : 1;
 }
 
+int run_restore_brightness() {
+    const auto cfg_path = deckglide::default_config_path();
+    const deckglide::Config cfg = (!cfg_path.empty() && std::filesystem::exists(cfg_path))
+        ? deckglide::load_config(cfg_path) : deckglide::Config{};
+    if (!cfg.brightness_remember) return 0;
+
+    deckglide::BacklightTracker backlight;
+    auto outcome = backlight.restore_outcome();
+    if (outcome.info) {
+        std::cout << "[deckglide] backlight " << outcome.info->device << ": restored "
+                  << outcome.info->percent << "% (" << outcome.info->raw << "/" << outcome.info->max << ")\n"
+                  << std::flush;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -533,11 +549,14 @@ int main(int argc, char** argv) {
         if (arg == "-h" || arg == "--help") {
             std::cout << "deckglide " << deckglide::kDeckGlideVersion << " (Apache-2.0 License) — Lightweight Desktop Mode controller replacement for Steam Deck\n"
                       << "Config: " << deckglide::default_config_path() << "\n"
-                      << "Run 'deckglide --doctor' for read-only diagnostics.\n";
+                      << "Run 'deckglide --doctor' for read-only diagnostics, or '--restore-brightness' to apply saved brightness once.\n";
             return 0;
         }
         if (arg == "--doctor") {
             return run_doctor();
+        }
+        if (arg == "--restore-brightness") {
+            return run_restore_brightness();
         }
         if (arg == "-v" || arg == "--version") {
             std::cout << "deckglide " << deckglide::kDeckGlideVersion << "\n";
@@ -604,8 +623,8 @@ int main(int argc, char** argv) {
     std::optional<deckglide::BacklightTracker::Saved> bright_saved_at_start;
     std::optional<long long> bright_initial_current = backlight.read_current(); // startup baseline for user-won detection
     int bright_restore_tries = 0;
+    long long last_startup_bright_try_ms = 0;
     Clock::time_point last_bright_try{};
-    Clock::time_point bright_grace_since = loop_start; // (re)starts on brightness_remember enable
     bool bright_resume_pending = false; // resume restore failed; poll-save must not overwrite saved value
     bool bright_seeded_this_tick_ = false; // helper seeded the pending baseline this tick (defer restore)
     int bright_resume_tries = 0;        // exponential backoff for the resume retry
@@ -761,6 +780,7 @@ int main(int argc, char** argv) {
     bool gamepad_mode = false;
     bool paused_for_steam = false;
     bool steam_osk_coexist = false;
+    bool initial_steam_checked = (cfg.steam_mode == "ignore");
     bool coexist_chord_prev = false;
     bool osk_maybe_open = false;
 
@@ -1025,24 +1045,6 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!startup_restore_done && !paused_for_steam &&
-                    (now - bright_grace_since) >= std::chrono::seconds(3) &&
-                    bright_restore_tries < 12 &&
-                    (now - last_bright_try) >= std::chrono::seconds(30)) {
-                    ++bright_restore_tries;
-                    last_bright_try = now;
-                    // Re-check right before restoring: a change in the poll gap is user-won.
-                    auto cur = backlight.read_current();
-                    if (deckglide::brightness_user_won(bright_initial_current, cur)) {
-                        backlight.poll_and_save();
-                        startup_restore_done = true;
-                        if (paused_for_steam) bright_saved_during_pause = true;
-                    } else if (do_brightness_restore()) {
-                        startup_restore_done = true;
-                        backlight.poll_and_save();
-                        last_bright_poll_tick = now;
-                    }
-                }
             }
         }
 
@@ -1069,10 +1071,9 @@ int main(int argc, char** argv) {
                 bright_saved_during_pause = false;
                 bright_initial_current = backlight.read_current();
                 bright_restore_tries = 0;
-                last_bright_try = now - std::chrono::seconds(30); // grace governs first try
-                bright_grace_since = now;
+                last_startup_bright_try_ms = 0;
                 bright_resume_pending = false;
-                bright_gate.exit_pause();
+                if (!paused_for_steam && !steam_osk_coexist) bright_gate.exit_pause();
             }
             if (!cfg.auto_pause_steam && paused_for_steam) {
                 paused_for_steam = false;
@@ -1084,8 +1085,10 @@ int main(int argc, char** argv) {
                       << ", lpad_sens=" << cfg.lpad_scroll_sens << ")\n" << std::flush;
         }
 
-        // Check Steam running state every 2 seconds (yield | osk_only | ignore)
-        if (cfg.steam_mode != "ignore" && (now - last_steam_check) >= std::chrono::seconds(2)) {
+        // Check Steam running state immediately on first loop, then every 2 seconds (yield | osk_only | ignore)
+        if (cfg.steam_mode != "ignore" &&
+            (!initial_steam_checked || (now - last_steam_check) >= std::chrono::seconds(2))) {
+            initial_steam_checked = true;
             last_steam_check = now;
             const bool steam_up = steam_watcher.is_running();
             if (cfg.steam_mode == "yield") {
@@ -1205,9 +1208,33 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (cfg.steam_mode == "ignore") {
+            initial_steam_checked = true;
             paused_for_steam = false;
             steam_osk_coexist = false;
             bright_gate.exit_pause();
+        }
+
+        // Apply saved brightness immediately on startup once Steam state is known
+        // (no 3s grace delay and no 30s CLOCK_MONOTONIC cold-boot stall).
+        if (cfg.brightness_remember && initial_steam_checked &&
+            deckglide::startup_brightness_restore_due(startup_restore_done,
+                                                      paused_for_steam || bright_gate.active(),
+                                                      bright_restore_tries,
+                                                      bright_now_ms(),
+                                                      last_startup_bright_try_ms)) {
+            ++bright_restore_tries;
+            last_startup_bright_try_ms = bright_now_ms();
+            // Re-check right before restoring: a change since startup is user-won.
+            auto cur = backlight.read_current();
+            if (deckglide::brightness_user_won(bright_initial_current, cur)) {
+                backlight.poll_and_save();
+                startup_restore_done = true;
+            } else if (do_brightness_restore()) {
+                startup_restore_done = true;
+                backlight.poll_and_save();
+                last_bright_poll_tick = now;
+            }
+            last_boot_ms = boottime_ms(); // fresh read: restore may have blocked
         }
 
         if (paused_for_steam) {
